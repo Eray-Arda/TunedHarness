@@ -146,9 +146,5 @@ export function branchCommits(repoRoot: string, baseRef: string, branch: string)
 
 /** True when `branch` has no commits beyond what HEAD already contains. */
 export function hasNewCommits(repoRoot: string, branch: string): boolean {
-  try {
-    return Number(git(repoRoot, ["rev-list", "--count", `HEAD..${branch}`]).trim()) > 0;
-  } catch {
-    return false;
-  }
+  return Number(git(repoRoot, ["rev-list", "--count", `HEAD..${branch}`]).trim()) > 0;
 }

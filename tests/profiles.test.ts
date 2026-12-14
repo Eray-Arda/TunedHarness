@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildHelperLaunch, HELPER_PREAMBLE } from "../src/profiles.js";
+import { buildHelperLaunch, HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
 import { harnessHome } from "../src/paths.js";
 import { HarnessError } from "../src/errors.js";
 
@@ -11,14 +11,31 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "harness-home-"));
 });
 const GO = "https://opencode.ai/inference/go/anthropic";
-function build(profile: any, env: Record<string, string>, prompt = "do it", name = "p1") {
+function build(
+  profile: any,
+  env: Record<string, string>,
+  prompt = "do it",
+  name = "p1",
+  extra: { helper?: any; readOnly?: boolean } = {},
+) {
   return buildHelperLaunch({
     profileName: name,
     profile,
     worktree: "/wt/a b",
     prompt,
     env: { HARNESS_HOME: home, ...env } as NodeJS.ProcessEnv,
+    ...extra,
   });
+}
+const BASE_DISALLOWED = [
+  "Task", "Agent", "Workflow", "SendMessage", "ListAgents", "CronCreate", "CronDelete",
+  "CronList", "ScheduleWakeup", "RemoteTrigger", "EnterWorktree", "ExitWorktree",
+  "DesignSync", "Monitor", "Skill(orchestrate)",
+];
+function disallowedOf(l: { args: string[] }): string {
+  const i = l.args.indexOf("--disallowedTools");
+  expect(i).toBeGreaterThan(-1);
+  return l.args[i + 1];
 }
 function settingsOf(l: { args: string[] }) {
   const f = l.args[l.args.indexOf("--settings") + 1];
@@ -48,12 +65,19 @@ describe("buildHelperLaunch", () => {
     expect(s.json.env.ANTHROPIC_SMALL_FAST_MODEL).toBe("glm-5.3");
     expect(s.json.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("glm-5.3");
     expect(s.text).not.toContain('"k"');
-    expect(s.text).not.toContain("ANTHROPIC_AUTH_TOKEN");
     expect(s.json.sandbox).toEqual({
       enabled: true,
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
       autoAllowBashIfSandboxed: true,
+      network: { allowedDomains: [], strictAllowlist: true },
+      credentials: {
+        envVars: [
+          { name: "ANTHROPIC_AUTH_TOKEN", mode: "deny" },
+          { name: "ANTHROPIC_API_KEY", mode: "deny" },
+          { name: "OPENCODE_API_KEY", mode: "deny" },
+        ],
+      },
     });
     const hook = s.json.hooks.PreToolUse[0];
     expect(hook.matcher).toBe("Edit|Write|MultiEdit|NotebookEdit");
@@ -67,10 +91,14 @@ describe("buildHelperLaunch", () => {
     expect(l.bin).toBe("claude");
     expect(l.args[0]).toBe("-p");
     expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
-    expect(l.args.slice(2)).toEqual([
+    expect(l.args.slice(2, 11)).toEqual([
       "--settings", join(home, "profiles", "p1.json"), "--model", "glm-5.3",
       "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
     ]);
+    expect(l.args).toContain("--strict-mcp-config");
+    expect(l.args).not.toContain("--mcp-config");
+    expect(l.args).not.toContain("--max-turns");
+    expect(disallowedOf(l)).toBe([...BASE_DISALLOWED, "WebFetch", "WebSearch"].join(","));
   });
 
   it("bin from HARNESS_CLAUDE_BIN", () => {
@@ -109,7 +137,8 @@ describe("buildHelperLaunch", () => {
     expect(l.env.PATH).toBe("/usr/bin");
     const s = settingsOf(l);
     expect(s.text).not.toContain("ANTHROPIC_BASE_URL");
-    expect(s.text).not.toContain("ANTHROPIC_AUTH_TOKEN");
+    expect(s.text).not.toContain('"t"');
+    expect(s.text).not.toContain('"a"');
     expect(s.json.env.ANTHROPIC_SMALL_FAST_MODEL).toBe("sonnet");
   });
 
@@ -140,6 +169,73 @@ describe("buildHelperLaunch", () => {
     const s = settingsOf(l);
     expect(s.json.env.ANTHROPIC_BASE_URL).toBe("https://x.example/api");
     expect(s.text).not.toContain("secret9");
+    expect(s.json.sandbox.credentials.envVars.map((e: any) => e.name)).toEqual([
+      "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "MY_TOK",
+    ]);
+  });
+
+  it("custom tokenEnv equal to a default credential var is not duplicated", () => {
+    const l = build(
+      { backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "ANTHROPIC_API_KEY" },
+      { ANTHROPIC_API_KEY: "secret" },
+    );
+    const names = settingsOf(l).json.sandbox.credentials.envVars.map((e: any) => e.name);
+    expect(names).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"]);
+  });
+
+  it("helper defaults: no network domains, no web tools", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" });
+    const s = settingsOf(l);
+    expect(s.json.sandbox.network).toEqual({ allowedDomains: [], strictAllowlist: true });
+    expect(disallowedOf(l).split(",")).toContain("WebFetch");
+    expect(disallowedOf(l).split(",")).toContain("WebSearch");
+    expect(l.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
+  });
+
+  it("helper allowedDomains and web: true", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
+      helper: { timeoutMinutes: 30, allowedDomains: ["registry.npmjs.org", "example.com"], web: true },
+    });
+    const s = settingsOf(l);
+    expect(s.json.sandbox.network).toEqual({
+      allowedDomains: ["registry.npmjs.org", "example.com"],
+      strictAllowlist: true,
+    });
+    const d = disallowedOf(l).split(",");
+    expect(d).toEqual(BASE_DISALLOWED);
+  });
+
+  it("helper.maxTurns adds --max-turns", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
+      helper: { timeoutMinutes: 30, maxTurns: 60, allowedDomains: [], web: false },
+    });
+    const i = l.args.indexOf("--max-turns");
+    expect(i).toBeGreaterThan(-1);
+    expect(l.args[i + 1]).toBe("60");
+  });
+
+  it("maxTurns unset omits --max-turns", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
+      helper: { timeoutMinutes: 30, allowedDomains: [], web: false },
+    });
+    expect(l.args).not.toContain("--max-turns");
+  });
+
+  it("readOnly adds write tools to disallowedTools and uses read-only preamble", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { readOnly: true });
+    const d = disallowedOf(l).split(",");
+    for (const t of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) expect(d).toContain(t);
+    expect(l.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
+    expect(l.args[1]).toContain("Do not modify or commit anything");
+    expect(l.args[1]).not.toContain("Commit all of your work");
+  });
+
+  it("writable preamble says helper not orchestrator and ignore dispatch instructions", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" });
+    expect(HELPER_PREAMBLE).toContain("helper, not the orchestrator");
+    expect(HELPER_PREAMBLE).toContain("AGENTS.md or CLAUDE.md");
+    expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(disallowedOf(l).split(",")).not.toContain("Write");
   });
 
   it("custom missing token names tokenEnv", () => {

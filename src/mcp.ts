@@ -24,6 +24,7 @@ function compactJob(job: Job) {
     endedAt: job.endedAt,
     lastActivity: job.lastActivity,
     error: job.error,
+    permissionDenials: job.permissionDenials,
     task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
   };
 }

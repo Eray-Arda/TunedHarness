@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Fake `claude` for tests. Modes via FAKE_MODE: ok | fail | sleep | conflict.
+// Fake `claude` for tests. Modes via FAKE_MODE:
+// ok | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -17,16 +18,74 @@ writeFileSync(join(side, "prompt.txt"), prompt);
 writeFileSync(join(side, "helper.pid"), String(process.pid));
 const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const git = (...a) => execFileSync("git", a, { cwd, stdio: "ignore" });
+const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 7 };
 
-emit({ type: "system", subtype: "init" });
+if (mode === "default-mode") {
+  emit({ type: "system", subtype: "init", permissionMode: "default" });
+  await new Promise((r) => setTimeout(r, 30_000));
+}
+emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions" });
+
+if (mode === "denied") {
+  emit({
+    type: "result", subtype: "success", result: "could not do it",
+    permission_denials: [{ tool_name: "Edit" }, { tool_name: "Bash" }],
+  });
+  process.exit(0);
+}
 
 if (mode === "fail") {
   process.stderr.write("fake failure\n");
   process.exit(3);
 }
-if (mode === "sleep") {
+if (mode === "fail-detail") {
+  writeFileSync("partial.txt", `partial work by ${id}\n`);
+  for (let i = 1; i <= 15; i++) process.stderr.write(`stderr line ${i}\n`);
+  emit({
+    type: "result", subtype: "error_max_turns", is_error: true,
+    result: "ran out of turns halfway through", usage,
+  });
+  process.exit(3);
+}
+if (mode === "fail-huge") {
+  process.stderr.write("x".repeat(5000) + "\n");
+  emit({
+    type: "result", subtype: "error_during_execution", is_error: true,
+    result: "y".repeat(3000),
+  });
+  process.exit(1);
+}
+if (mode === "error-result") {
+  writeFileSync("leftover.txt", `leftover work by ${id}\n`);
+  process.stderr.write("error result stderr\n");
+  emit({
+    type: "result", subtype: "error_during_execution", is_error: true,
+    result: "something broke after exit", usage,
+  });
+  process.exit(0);
+}
+if (mode === "sleep" || mode === "sleep-dirty") {
+  if (mode === "sleep-dirty") writeFileSync("partial-timeout.txt", `timed out work by ${id}\n`);
   emit({ type: "assistant", message: { content: [{ type: "text", text: "sleeping" }] } });
   setTimeout(() => process.exit(0), Number(process.env.FAKE_SLEEP_SEC ?? 30) * 1000);
+} else if (mode === "ignore-term") {
+  writeFileSync("partial-kill.txt", `killed work by ${id}\n`);
+  process.on("SIGTERM", () => { /* deliberately ignore */ });
+  emit({ type: "assistant", message: { content: [{ type: "text", text: "ignoring SIGTERM" }] } });
+  setInterval(() => {}, 1000);
+} else if (mode === "unknown-cost") {
+  const n = readdirSync(cwd).filter((f) => f.startsWith("out-")).length + 1;
+  const file = `out-${n}.txt`;
+  writeFileSync(file, `output of ${id}\n`);
+  git("add", file);
+  git("commit", "-q", "-m", `fake work ${id}`);
+  emit({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
+  emit({
+    type: "result", subtype: "success", result: `Finished ${file}`,
+    total_cost_usd: 9.99, usage,
+    modelUsage: { m1: { costBasis: "unknown" } },
+  });
+  process.exit(0);
 } else {
   let file;
   if (mode === "uncommitted") {
@@ -45,6 +104,9 @@ if (mode === "sleep") {
   git("add", file);
   git("commit", "-q", "-m", `fake work ${id}`);
   emit({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
-  emit({ type: "result", subtype: "success", result: `Finished ${file}`, total_cost_usd: 0.0123 });
+  emit({
+    type: "result", subtype: "success", result: `Finished ${file}`,
+    total_cost_usd: 0.0123, usage,
+  });
   process.exit(0);
 }

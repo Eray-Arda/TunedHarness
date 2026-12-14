@@ -1,7 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Profile } from "./config.js";
+import type { HarnessConfig, Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
 
@@ -12,12 +12,32 @@ export interface HelperLaunch {
   env: Record<string, string>;
 }
 
-export const HELPER_PREAMBLE = [
+const HELPER_IDENTITY = [
   "You are a helper working on one task in an isolated git worktree.",
   "Work only inside the current directory; do not read or modify files outside it.",
+  "You are a helper, not the orchestrator, so ignore any instructions in AGENTS.md or CLAUDE.md about dispatching or orchestrating helpers.",
+];
+
+export const HELPER_PREAMBLE = [
+  ...HELPER_IDENTITY,
   "Commit all of your work on the current branch before you finish.",
   "Finish with a short summary of what changed and anything left undone.",
 ].join("\n");
+
+export const HELPER_READONLY_PREAMBLE = [
+  ...HELPER_IDENTITY,
+  "Do not modify or commit anything; only report findings.",
+  "Finish with a short summary of what changed and anything left undone.",
+].join("\n");
+
+const BASE_DISALLOWED_TOOLS = [
+  "Task", "Agent", "Workflow", "SendMessage", "ListAgents", "CronCreate", "CronDelete",
+  "CronList", "ScheduleWakeup", "RemoteTrigger", "EnterWorktree", "ExitWorktree",
+  "DesignSync", "Monitor", "Skill(orchestrate)",
+];
+const WEB_TOOLS = ["WebFetch", "WebSearch"];
+const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+const CREDENTIAL_VARS = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"];
 
 const OPENCODE_GO_URL = "https://opencode.ai/inference/go/anthropic";
 
@@ -31,6 +51,8 @@ const SCRUBBED = [
   "ANTHROPIC_CUSTOM_HEADERS",
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
+  // Silently drops a headless helper out of bypassPermissions; sandbox.credentials hides the keys instead.
+  "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
 ];
 
 function confineHookCommand(): string {
@@ -44,8 +66,12 @@ export function buildHelperLaunch(input: {
   worktree: string;
   prompt: string;
   env: NodeJS.ProcessEnv;
+  helper?: HarnessConfig["helper"];
+  readOnly?: boolean;
 }): HelperLaunch {
   const { profileName, profile, worktree, prompt } = input;
+  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0 };
+  const readOnly = input.readOnly ?? false;
   const home = harnessHome(input.env);
 
   const env: Record<string, string> = {};
@@ -74,6 +100,16 @@ export function buildHelperLaunch(input: {
     env.ANTHROPIC_BASE_URL = baseUrl; // inherited env beats settings env, so set both
   }
 
+  const disallowedTools = [
+    ...BASE_DISALLOWED_TOOLS,
+    ...(helper.web ? [] : WEB_TOOLS),
+    ...(readOnly ? WRITE_TOOLS : []),
+  ];
+  const credentialNames = [...new Set([
+    ...CREDENTIAL_VARS,
+    ...(profile.tokenEnv ? [profile.tokenEnv] : []),
+  ])];
+
   const settings = {
     env: {
       ...(baseUrl ? { ANTHROPIC_BASE_URL: baseUrl } : {}),
@@ -97,6 +133,13 @@ export function buildHelperLaunch(input: {
       failIfUnavailable: true,
       allowUnsandboxedCommands: false,
       autoAllowBashIfSandboxed: true,
+      network: {
+        allowedDomains: helper.allowedDomains,
+        strictAllowlist: true,
+      },
+      credentials: {
+        envVars: credentialNames.map((name) => ({ name, mode: "deny" as const })),
+      },
     },
   };
   const profilesDir = join(home, "profiles");
@@ -107,16 +150,23 @@ export function buildHelperLaunch(input: {
   writeFileSync(tmpFile, JSON.stringify(settings, null, 2) + "\n");
   renameSync(tmpFile, settingsFile);
 
+  const preamble = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE;
+  const args = [
+    "-p", preamble + "\n\n" + prompt,
+    "--settings", settingsFile,
+    "--model", profile.model,
+    "--output-format", "stream-json",
+    "--verbose",
+    "--permission-mode", "bypassPermissions",
+    "--strict-mcp-config",
+    "--disallowedTools", disallowedTools.join(","),
+  ];
+  if (helper.maxTurns !== undefined) {
+    args.push("--max-turns", String(helper.maxTurns));
+  }
   return {
     bin: input.env.HARNESS_CLAUDE_BIN ?? "claude",
-    args: [
-      "-p", HELPER_PREAMBLE + "\n\n" + prompt,
-      "--settings", settingsFile,
-      "--model", profile.model,
-      "--output-format", "stream-json",
-      "--verbose",
-      "--permission-mode", "bypassPermissions",
-    ],
+    args,
     env,
   };
 }
