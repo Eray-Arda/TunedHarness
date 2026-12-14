@@ -1,0 +1,36 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { harnessHome } from "./paths.js";
+
+export type Mode = "supervised" | "autonomous";
+
+export const HARNESS_TOOLS = ["dispatch", "status", "wait", "result", "merge", "cancel", "get_mode"] as const;
+export const ALWAYS_ALLOWED = ["status", "wait", "result", "get_mode"] as const;
+
+/** First 16 hex chars of sha256 of the repo's realpath. */
+export function repoKey(repoRoot: string): string {
+  return createHash("sha256").update(realpathSync(repoRoot)).digest("hex").slice(0, 16);
+}
+
+function stateFile(repoRoot: string): string {
+  return join(harnessHome(), "state", `${repoKey(repoRoot)}.json`);
+}
+
+/** Missing, unreadable or corrupt state fails safe to supervised. */
+export function getMode(repoRoot: string): Mode {
+  try {
+    const data = JSON.parse(readFileSync(stateFile(repoRoot), "utf8"));
+    return data?.mode === "autonomous" ? "autonomous" : "supervised";
+  } catch {
+    return "supervised";
+  }
+}
+
+export function setMode(repoRoot: string, mode: Mode): void {
+  const file = stateFile(repoRoot);
+  mkdirSync(join(harnessHome(), "state"), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ mode }) + "\n");
+  renameSync(tmp, file);
+}

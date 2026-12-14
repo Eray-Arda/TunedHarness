@@ -1,0 +1,57 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse, stringify } from "smol-toml";
+import { ALWAYS_ALLOWED, HARNESS_TOOLS, type Mode } from "./state.js";
+
+const PREFIX = "mcp__harness__";
+
+function readJson(file: string): Record<string, any> {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return {};
+    throw e;
+  }
+}
+
+/** Edits only permissions.allow in <repo>/.claude/settings.local.json. */
+export function applyClaudePermissions(repoRoot: string, mode: Mode): void {
+  const dir = join(repoRoot, ".claude");
+  const file = join(dir, "settings.local.json");
+  const settings = readJson(file);
+  const permissions = (settings.permissions ??= {});
+  const kept = ((permissions.allow ?? []) as string[]).filter((e) => !e.startsWith(PREFIX));
+  const tools = mode === "autonomous" ? HARNESS_TOOLS : ALWAYS_ALLOWED;
+  permissions.allow = [...kept, ...tools.map((t) => PREFIX + t)];
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
+}
+
+/**
+ * Codex supports per-MCP-tool approval (verified against the current docs):
+ * `mcp_servers.<id>.default_tools_approval_mode` and
+ * `mcp_servers.<id>.tools.<tool>.approval_mode`, values auto|prompt|writes|approve.
+ * https://developers.openai.com/codex/mcp  (-> learn.chatgpt.com/docs/extend/mcp)
+ * https://developers.openai.com/codex/config-reference
+ * Project-scoped <repo>/.codex/config.toml is read only for trusted projects.
+ */
+export function applyCodexPermissions(repoRoot: string, mode: Mode): { perTool: boolean } {
+  const dir = join(repoRoot, ".codex");
+  const file = join(dir, "config.toml");
+  let cfg: Record<string, any> = {};
+  try {
+    cfg = parse(readFileSync(file, "utf8"));
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+  const servers = (cfg.mcp_servers ??= {});
+  const server = (servers.harness ??= {});
+  server.default_tools_approval_mode = "prompt";
+  const approved = new Set<string>(mode === "autonomous" ? HARNESS_TOOLS : ALWAYS_ALLOWED);
+  server.tools = Object.fromEntries(
+    HARNESS_TOOLS.map((t) => [t, { approval_mode: approved.has(t) ? "approve" : "prompt" }]),
+  );
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, stringify(cfg) + "\n");
+  return { perTool: true };
+}
