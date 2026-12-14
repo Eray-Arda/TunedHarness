@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
-import { createWorktree, diffStat, isDirty, mergeBranch, removeWorktree } from "./git.js";
+import { createWorktree, diffStat, dirtyFiles, mergeBranch, removeWorktree } from "./git.js";
 import { withLock, withLockSync } from "./lock.js";
 import { buildHelperLaunch } from "./profiles.js";
 
@@ -246,16 +246,18 @@ export class JobManager {
   async merge(
     id: string,
     strategy: "merge" | "squash",
-  ): Promise<{ ok: true; commit: string } | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[] }> {
+  ): Promise<{ ok: true; commit: string } | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[] }> {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
       this.tick();
       const job = this.get(id);
       if (job.state !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
-      if (existsSync(job.worktree) && isDirty(job.worktree)) {
+      // In the helper's worktree untracked files count: removing the worktree would lose them.
+      if (existsSync(job.worktree) && dirtyFiles(job.worktree, { untracked: true }).length > 0) {
         return { ok: false as const, reason: "WORKTREE_DIRTY" as const };
       }
-      if (isDirty(this.repoRoot)) return { ok: false as const, reason: "DIRTY" as const };
+      const files = dirtyFiles(this.repoRoot, { untracked: false });
+      if (files.length > 0) return { ok: false as const, reason: "DIRTY" as const, files };
       let r;
       try {
         r = mergeBranch(this.repoRoot, job.branch, strategy);

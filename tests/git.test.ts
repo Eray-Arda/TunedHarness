@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   repoRootOf, createWorktree, prepareWorktree, removeWorktree, diffStat,
-  isDirty, mergeBranch, deleteBranch,
+  dirtyFiles, mergeBranch, deleteBranch,
 } from "../src/git.js";
 
 const dirs: string[] = [];
@@ -138,7 +138,7 @@ describe.each([["repo"], ["repo with space"]])("git ops (%s)", (name) => {
     const r = initRepo(name);
     mkdirSync(join(r, ".harness", "jobs", "x"), { recursive: true });
     writeFileSync(join(r, ".harness", "jobs", "x", "job.json"), "{}");
-    expect(isDirty(r)).toBe(false);
+    expect(dirtyFiles(r, { untracked: true }).length > 0).toBe(false);
   });
 
   it("dirty tree is refused and user changes survive", () => {
@@ -168,14 +168,35 @@ describe.each([["repo"], ["repo with space"]])("git ops (%s)", (name) => {
     });
   }
 
-  it("isDirty ignores .harness", () => {
+  it("dirtyFiles ignores .harness", () => {
     const r = initRepo(name);
     mkdirSync(join(r, ".harness", "jobs"), { recursive: true });
     writeFileSync(join(r, ".harness", "jobs", "x.json"), "{}");
-    expect(isDirty(r)).toBe(false);
+    expect(dirtyFiles(r, { untracked: true }).length > 0).toBe(false);
     writeFileSync(join(r, "a.txt"), "changed\n");
-    expect(isDirty(r)).toBe(true);
+    expect(dirtyFiles(r, { untracked: true }).length > 0).toBe(true);
   });
+
+  it("untracked files (as `harness init` leaves them) do not block a merge", () => {
+    const r = initRepo(name);
+    writeFileSync(join(r, "AGENTS.md"), "from init\n");
+    const wt = createWorktree(r, "j1", "HEAD");
+    commitIn(wt.path, "b.txt", "b\n", "add b");
+    expect(mergeBranch(r, wt.branch, "merge").ok).toBe(true);
+    expect(readFileSync(join(r, "AGENTS.md"), "utf8")).toBe("from init\n");
+  });
+
+  for (const strategy of ["merge", "squash"] as const) {
+    it(`an untracked file in the way (${strategy}) fails the merge and survives`, () => {
+      const r = initRepo(name);
+      const wt = createWorktree(r, "j1", "HEAD");
+      commitIn(wt.path, "b.txt", "theirs\n", "add b");
+      writeFileSync(join(r, "b.txt"), "mine untracked\n");
+      expect(() => mergeBranch(r, wt.branch, strategy))
+        .toThrow(expect.objectContaining({ code: "MERGE_FAILED" }));
+      expect(readFileSync(join(r, "b.txt"), "utf8")).toBe("mine untracked\n");
+    });
+  }
 
   it("diffStat, removeWorktree, deleteBranch", () => {
     const r = initRepo(name);

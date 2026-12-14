@@ -78,9 +78,13 @@ export function diffStat(wtPath: string, baseRef: string): string {
   return git(wtPath, ["diff", "--stat", `${baseRef}...HEAD`]);
 }
 
-export function isDirty(repoRoot: string): boolean {
-  const out = git(repoRoot, ["status", "--porcelain", "--", ".", ":(exclude).harness/jobs", ":(exclude).harness/worktrees"]);
-  return out.trim().length > 0;
+/** Uncommitted paths, ignoring the harness's own job and worktree directories. */
+export function dirtyFiles(repoRoot: string, opts: { untracked: boolean }): string[] {
+  const out = git(repoRoot, [
+    "status", "--porcelain", `--untracked-files=${opts.untracked ? "normal" : "no"}`,
+    "--", ".", ":(exclude).harness/jobs", ":(exclude).harness/worktrees",
+  ]);
+  return out.split("\n").filter(Boolean).map((l) => l.slice(3));
 }
 
 export function mergeBranch(
@@ -88,7 +92,8 @@ export function mergeBranch(
   branch: string,
   strategy: "merge" | "squash",
 ): { ok: true; commit: string } | { ok: false; conflicts: string[] } {
-  if (isDirty(repoRoot)) {
+  // Untracked files are left alone: git itself refuses a merge that would overwrite one.
+  if (dirtyFiles(repoRoot, { untracked: false }).length > 0) {
     throw new HarnessError(
       "DIRTY_TREE",
       "The main working tree has uncommitted changes. Commit or stash them before merging a helper branch.",

@@ -233,8 +233,8 @@ worktree:
     const m = mgr(repo);
     const { jobId } = await m.dispatch({ role: "coder", task: "x" });
     await m.wait([jobId], 20);
-    writeFileSync(join(repo, "dirty.txt"), "uncommitted");
-    expect(await m.merge(jobId, "merge")).toMatchObject({ ok: false, reason: "DIRTY" });
+    writeFileSync(join(repo, "shared.txt"), "uncommitted");
+    expect(await m.merge(jobId, "merge")).toMatchObject({ ok: false, reason: "DIRTY", files: ["shared.txt"] });
   });
 
   it("merge of a non-done job -> NOT_DONE", async () => {
