@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
-import { createWorktree, diffStat, dirtyFiles, mergeBranch, removeWorktree } from "./git.js";
+import { branchCommits, createWorktree, diffStat, dirtyFiles, hasNewCommits, headSha, mergeBranch, removeWorktree } from "./git.js";
 import { withLock, withLockSync } from "./lock.js";
 import { buildHelperLaunch } from "./profiles.js";
 
@@ -239,20 +239,25 @@ export class JobManager {
     }
   }
 
-  result(id: string): { job: Job; diffStat: string } {
+  result(id: string): { job: Job; diffStat: string; commits: string[]; noChanges?: true } {
     this.tick();
     const job = this.get(id);
     let stat = "";
     try {
       stat = diffStat(job.worktree, job.baseRef);
     } catch { /* worktree removed (merged) */ }
-    return { job, diffStat: stat };
+    const commits = branchCommits(this.repoRoot, job.baseRef, job.branch);
+    const noChanges = TERMINAL.includes(job.state) && commits.length === 0 ? true : undefined;
+    return { job, diffStat: stat, commits, ...(noChanges ? { noChanges: true as const } : {}) };
   }
 
   async merge(
     id: string,
     strategy: "merge" | "squash",
-  ): Promise<{ ok: true; commit: string } | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[] }> {
+  ): Promise<
+    | { ok: true; commit: string; noChanges?: true }
+    | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[]; hint?: string }
+  > {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
       this.tick();
@@ -264,6 +269,13 @@ export class JobManager {
       }
       const files = dirtyFiles(this.repoRoot, { untracked: false });
       if (files.length > 0) return { ok: false as const, reason: "DIRTY" as const, files };
+      if (!hasNewCommits(this.repoRoot, job.branch)) {
+        try {
+          removeWorktree(this.repoRoot, job.worktree);
+        } catch { /* already gone */ }
+        patchJob(this.dir(id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
+        return { ok: true as const, commit: headSha(this.repoRoot), noChanges: true as const };
+      }
       let r;
       try {
         r = mergeBranch(this.repoRoot, job.branch, strategy);
@@ -271,7 +283,14 @@ export class JobManager {
         if (e instanceof HarnessError && e.code === "DIRTY_TREE") return { ok: false as const, reason: "DIRTY" as const };
         throw e;
       }
-      if (!r.ok) return { ok: false as const, reason: "CONFLICT" as const, conflicts: r.conflicts };
+      if (!r.ok) {
+        const head = headSha(this.repoRoot);
+        const hint =
+          `Dispatch a coder job with baseRef '${job.branch}' and a task to run \`git merge ${head}\`, ` +
+          `resolve the conflicts in ${r.conflicts.join(", ")} so both changes work, run the project's tests ` +
+          `and commit; then merge that new job.`;
+        return { ok: false as const, reason: "CONFLICT" as const, conflicts: r.conflicts, hint };
+      }
       try {
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* already gone; the merge itself succeeded */ }

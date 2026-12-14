@@ -128,3 +128,23 @@ export function mergeBranch(
 export function deleteBranch(repoRoot: string, branch: string): void {
   git(repoRoot, ["branch", "-D", branch]);
 }
+
+/** Current HEAD commit sha of the repository. */
+export function headSha(repoRoot: string): string {
+  return git(repoRoot, ["rev-parse", "HEAD"]).trim();
+}
+
+/** One-line log of commits on `branch` not reachable from `baseRef`; run in the repo root so it outlives the worktree. */
+export function branchCommits(repoRoot: string, baseRef: string, branch: string): string[] {
+  try {
+    return git(repoRoot, ["log", "--oneline", `${baseRef}..${branch}`])
+      .split("\n").map((l) => l.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** True when `branch` has no commits beyond what HEAD already contains. */
+export function hasNewCommits(repoRoot: string, branch: string): boolean {
+  return Number(git(repoRoot, ["rev-list", "--count", `HEAD..${branch}`]).trim()) > 0;
+}
