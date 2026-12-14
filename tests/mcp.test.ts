@@ -176,6 +176,42 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(c.data.job.state).toBe("cancelled");
     expect(c.data.mode).toBe("supervised");
   });
+
+  it("status and wait return compact jobs; result returns the full job", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const task = "x".repeat(200);
+    const d = await call(client, "dispatch", { role: "coder", task });
+    const w = await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });
+    const allowed = ["id", "role", "state", "branch", "createdAt", "endedAt", "lastActivity", "error", "task"];
+    const checkCompact = (j: Record<string, unknown>) => {
+      expect(Object.keys(j).every((k) => allowed.includes(k))).toBe(true);
+      expect(j.task).toBe(task.slice(0, 80));
+      expect(j).not.toHaveProperty("summary");
+      expect(j).not.toHaveProperty("worktree");
+    };
+    checkCompact(w.data.jobs[0]);
+    const s = await call(client, "status", { jobId: d.data.jobId });
+    checkCompact(s.data.jobs[0]);
+
+    const r = await call(client, "result", { jobId: d.data.jobId });
+    expect(r.data.job.task).toBe(task);
+    expect(r.data.job.summary).toBeTruthy();
+    expect(r.data.commits.length).toBeGreaterThan(0);
+  });
+
+  it("cancel returns a compact job", async () => {
+    process.env.FAKE_MODE = "sleep";
+    process.env.FAKE_SLEEP_SEC = "20";
+    const client = await connect(makeRepo());
+    const task = "y".repeat(120);
+    const d = await call(client, "dispatch", { role: "coder", task });
+    const c = await call(client, "cancel", { jobId: d.data.jobId });
+    expect(c.data.job.state).toBe("cancelled");
+    expect(c.data.job.task).toBe(task.slice(0, 80));
+    expect(c.data.job).not.toHaveProperty("summary");
+    expect(c.data.job).not.toHaveProperty("worktree");
+  });
 });
 
 describe("recursion guard", () => {

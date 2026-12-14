@@ -61,6 +61,22 @@ function side(job: Job, f: string): string {
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
+function noChangeJob(repo: string, id: string): Job {
+  const branch = `harness/${id}`;
+  const worktree = join(repo, ".harness", "worktrees", id);
+  mkdirSync(join(repo, ".harness", "worktrees"), { recursive: true });
+  git(repo, "worktree", "add", "-q", "-b", branch, worktree, "HEAD");
+  const job: Job = {
+    id, role: "coder", profileName: "go", task: "nothing", baseRef: git(repo, "rev-parse", "HEAD").trim(),
+    branch, worktree, state: "done", createdAt: new Date().toISOString(),
+    startedAt: new Date().toISOString(), endedAt: new Date().toISOString(),
+  };
+  const dir = join(repo, ".harness", "jobs", id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "job.json"), JSON.stringify(job));
+  return job;
+}
+
 async function until(cond: () => boolean, ms = 8000): Promise<boolean> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -380,5 +396,67 @@ worktree:
     const w = await m.wait([jobId], 1);
     expect(w.timedOut).toBe(true);
     expect(w.jobs[0].state).toBe("running");
+  });
+
+  it("result lists the branch's commits and they remain after merge", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "make a file" });
+    await m.wait([jobId], 20);
+    const res = m.result(jobId);
+    expect(res.commits.length).toBeGreaterThan(0);
+    expect(res.commits[0]).toMatch(/fake work/);
+    expect(res.noChanges).toBeUndefined();
+    await m.merge(jobId, "merge");
+    const after = m.result(jobId);
+    expect(after.commits).toEqual(res.commits);
+  });
+
+  it("result reports noChanges for a finished job with no commits", () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const job = noChangeJob(repo, "20260101-000000-beef");
+    const res = m.result(job.id);
+    expect(res.commits).toEqual([]);
+    expect(res.noChanges).toBe(true);
+    expect(res.diffStat).toBe("");
+  });
+
+  it("merge of a no-change job creates no commit and removes the worktree", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const head = git(repo, "rev-parse", "HEAD").trim();
+    const job = noChangeJob(repo, "20260101-000000-cafe");
+    const mr = await m.merge(job.id, "merge");
+    expect(mr).toMatchObject({ ok: true, commit: head, noChanges: true });
+    expect(git(repo, "rev-parse", "HEAD").trim()).toBe(head);
+    expect(existsSync(job.worktree)).toBe(false);
+    expect(m.status(job.id)[0].state).toBe("merged");
+
+    const squashJob = noChangeJob(repo, "20260101-000000-f00d");
+    const sq = await m.merge(squashJob.id, "squash");
+    expect(sq).toMatchObject({ ok: true, commit: head, noChanges: true });
+    expect(git(repo, "rev-parse", "HEAD").trim()).toBe(head);
+  });
+
+  it("conflict refusal includes a hint for resolving via a follow-up job", async () => {
+    process.env.FAKE_MODE = "conflict";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    await m.wait([a.jobId, b.jobId], 20);
+    expect((await m.merge(a.jobId, "merge")).ok).toBe(true);
+    const head = git(repo, "rev-parse", "HEAD").trim();
+    const r = (await m.merge(b.jobId, "merge")) as {
+      ok: false; reason: string; conflicts: string[]; hint: string;
+    };
+    expect(r).toMatchObject({ ok: false, reason: "CONFLICT" });
+    expect(r.conflicts).toContain("shared.txt");
+    expect(r.hint).toContain(`harness/${b.jobId}`);
+    expect(r.hint).toMatch(/baseRef/);
+    expect(r.hint).toContain(`git merge ${head}`);
+    expect(r.hint).toMatch(/tests/i);
+    expect(r.hint).toMatch(/commit/i);
   });
 });

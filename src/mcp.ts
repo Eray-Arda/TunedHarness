@@ -6,10 +6,27 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
-import { JobManager, type JobManagerOptions } from "./jobs.js";
+import { JobManager, type Job, type JobManagerOptions } from "./jobs.js";
 import { getMode } from "./state.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+const TASK_PREVIEW_CHARS = 80;
+
+/** Compact job view for status/wait/cancel; full details live in `result`. */
+function compactJob(job: Job) {
+  return {
+    id: job.id,
+    role: job.role,
+    state: job.state,
+    branch: job.branch,
+    createdAt: job.createdAt,
+    endedAt: job.endedAt,
+    lastActivity: job.lastActivity,
+    error: job.error,
+    task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
+  };
+}
 
 /** Helpers inherit the project's .mcp.json; inside a helper worktree the server must stay silent. */
 export function shouldRefuse(env: NodeJS.ProcessEnv): boolean {
@@ -61,7 +78,7 @@ export function createServer(repoRoot: string, opts: JobManagerOptions = {}): Mc
         "Returns immediately; use `wait` to block until jobs finish.",
       inputSchema: { jobId: z.string().optional().describe("A single job id; omit for all jobs.") },
     },
-    runWith(async (a: { jobId?: string }) => ({ jobs: jobs.status(a.jobId) })),
+    runWith(async (a: { jobId?: string }) => ({ jobs: jobs.status(a.jobId).map(compactJob) })),
   );
 
   server.registerTool(
@@ -76,7 +93,10 @@ export function createServer(repoRoot: string, opts: JobManagerOptions = {}): Mc
         timeoutSec: z.number().int().min(1).max(600).default(300).describe("Seconds to wait, 1-600."),
       },
     },
-    runWith(async (a: { jobIds: string[]; timeoutSec: number }) => jobs.wait(a.jobIds, a.timeoutSec)),
+    runWith(async (a: { jobIds: string[]; timeoutSec: number }) => {
+      const r = await jobs.wait(a.jobIds, a.timeoutSec);
+      return { jobs: r.jobs.map(compactJob), timedOut: r.timedOut };
+    }),
   );
 
   server.registerTool(
@@ -116,7 +136,7 @@ export function createServer(repoRoot: string, opts: JobManagerOptions = {}): Mc
         "Stop a queued or running job (kills the helper). Has no effect on jobs that already finished. Returns the job.",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
-    runWith(async (a: { jobId: string }) => ({ job: jobs.cancel(a.jobId) })),
+    runWith(async (a: { jobId: string }) => ({ job: compactJob(jobs.cancel(a.jobId)) })),
   );
 
   server.registerTool(
