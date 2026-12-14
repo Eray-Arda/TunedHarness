@@ -15,8 +15,18 @@ export interface Profile {
 
 export interface HarnessConfig {
   maxParallel: number;
-  roles: Record<string, { profile: string }>;
+  roles: Record<string, { profile: string; readOnly?: boolean }>;
   profiles: Record<string, Profile>;
+  helper: {
+    /** A helper still running after this many minutes is killed and marked failed. */
+    timeoutMinutes: number;
+    /** Cap on agentic turns per job; no cap when unset. */
+    maxTurns?: number;
+    /** Domains sandboxed Bash may reach. Empty means no network. */
+    allowedDomains: string[];
+    /** Give helpers the WebFetch and WebSearch tools. */
+    web: boolean;
+  };
   worktree: { setup?: string; link: string[] };
 }
 
@@ -33,7 +43,15 @@ const profileSchema = z
 
 const configSchema = z.object({
   maxParallel: z.number().int().positive().default(3),
-  roles: z.record(z.string(), z.object({ profile: z.string() })).default({}),
+  roles: z.record(z.string(), z.object({ profile: z.string(), readOnly: z.boolean().optional() })).default({}),
+  helper: z
+    .object({
+      timeoutMinutes: z.number().positive().default(30),
+      maxTurns: z.number().int().positive().optional(),
+      allowedDomains: z.array(z.string()).default([]),
+      web: z.boolean().default(false),
+    })
+    .default({ timeoutMinutes: 30, allowedDomains: [], web: false }),
   profiles: z.record(z.string(), profileSchema).default({}),
   worktree: z
     .object({
@@ -93,12 +111,17 @@ export function resolveRole(
 export const DEFAULT_CONFIG_YAML = `maxParallel: 3
 roles:                      # what the orchestrator asks for
   coder:    { profile: go-deepseek }
-  explorer: { profile: go-deepseek }
-  reviewer: { profile: go-deepseek }
+  explorer: { profile: go-deepseek, readOnly: true }
+  reviewer: { profile: go-deepseek, readOnly: true }
 profiles:                   # how a helper is run
   go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
     model: deepseek-v4.1-flash
+# helper:
+#   timeoutMinutes: 30      # kill a helper that runs longer
+#   maxTurns: 60            # cap on agentic turns (unset: no cap)
+#   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
+#   web: false              # give helpers WebFetch / WebSearch
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   link: [node_modules]    # paths symlinked from the main tree
