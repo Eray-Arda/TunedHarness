@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
-import { branchCommits, createWorktree, diffStat, dirtyFiles, hasNewCommits, headSha, mergeBranch, removeWorktree } from "./git.js";
+import { branchCommits, createWorktree, diffStat, dirtyFiles, hasNewCommits, headSha, isInHead, mergeBranch, removeWorktree } from "./git.js";
 import { withLock, withLockSync } from "./lock.js";
 import { buildHelperLaunch } from "./profiles.js";
 
@@ -257,7 +257,7 @@ export class JobManager {
     id: string,
     strategy: "merge" | "squash",
   ): Promise<
-    | { ok: true; commit: string; noChanges?: true }
+    | { ok: true; commit: string; noChanges?: true; alsoMerged?: string[] }
     | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[]; hint?: string }
   > {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
@@ -297,8 +297,27 @@ export class JobManager {
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* already gone; the merge itself succeeded */ }
       patchJob(this.dir(id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
-      return { ok: true as const, commit: r.commit };
+      const alsoMerged = this.closeContained();
+      return { ok: true as const, commit: r.commit, ...(alsoMerged.length > 0 ? { alsoMerged } : {}) };
     });
+  }
+
+  /** Mark done jobs whose work reached HEAD through another job (a follow-up built on their branch). */
+  private closeContained(): string[] {
+    const closed: string[] = [];
+    for (const job of this.listAll()) {
+      if (job.state !== "done") continue;
+      // A job with no commits of its own is "contained" trivially: leave it for an explicit merge.
+      if (branchCommits(this.repoRoot, job.baseRef, job.branch).length === 0) continue;
+      if (!isInHead(this.repoRoot, job.branch)) continue;
+      try {
+        if (dirtyFiles(job.worktree, { untracked: true }).length > 0) continue;
+        removeWorktree(this.repoRoot, job.worktree);
+      } catch { /* worktree already gone */ }
+      patchJob(this.dir(job.id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
+      closed.push(job.id);
+    }
+    return closed;
   }
 
   cancel(id: string): Job {

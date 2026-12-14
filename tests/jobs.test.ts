@@ -261,6 +261,17 @@ worktree:
     expect(m.status(b.jobId)[0].state).toBe("done");
   });
 
+  it("merging a follow-up job also closes the job it was built on", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const first = (await m.dispatch({ role: "coder", task: "x" })).jobId;
+    await m.wait([first], 20);
+    const second = (await m.dispatch({ role: "coder", task: "y", baseRef: `harness/${first}` })).jobId;
+    await m.wait([second], 20);
+    expect(await m.merge(second, "merge")).toMatchObject({ ok: true, alsoMerged: [first] });
+    expect(m.status(first)[0].state).toBe("merged");
+  });
+
   it("dirty main tree -> DIRTY", async () => {
     const repo = makeRepo();
     const m = mgr(repo);

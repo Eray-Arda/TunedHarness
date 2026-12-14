@@ -49,9 +49,9 @@ const configSchema = z.object({
       timeoutMinutes: z.number().positive().default(30),
       maxTurns: z.number().int().positive().optional(),
       allowedDomains: z.array(z.string()).default([]),
-      web: z.boolean().default(false),
+      web: z.boolean().default(true),
     })
-    .default({ timeoutMinutes: 30, allowedDomains: [], web: false }),
+    .default({ timeoutMinutes: 30, allowedDomains: [], web: true }),
   profiles: z.record(z.string(), profileSchema).default({}),
   worktree: z
     .object({
@@ -121,7 +121,7 @@ profiles:                   # how a helper is run
 #   timeoutMinutes: 30      # kill a helper that runs longer
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
-#   web: false              # give helpers WebFetch / WebSearch
+#   web: true               # WebFetch / WebSearch; false keeps helpers offline
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   link: [node_modules]    # paths symlinked from the main tree

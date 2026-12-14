@@ -148,3 +148,13 @@ export function branchCommits(repoRoot: string, baseRef: string, branch: string)
 export function hasNewCommits(repoRoot: string, branch: string): boolean {
   return Number(git(repoRoot, ["rev-list", "--count", `HEAD..${branch}`]).trim()) > 0;
 }
+
+/** True when every commit of `ref` is already part of HEAD. */
+export function isInHead(repoRoot: string, ref: string): boolean {
+  try {
+    git(repoRoot, ["merge-base", "--is-ancestor", ref, "HEAD"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
