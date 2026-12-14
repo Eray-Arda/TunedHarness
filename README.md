@@ -100,14 +100,14 @@ helper:                     # limits and confinement for every helper
   timeoutMinutes: 30        # kill and fail a helper still running after this
   # maxTurns: 60            # cap on agentic turns; unset means no cap
   allowedDomains: []        # hosts sandboxed Bash may reach; empty means no network
-  web: false                # give helpers WebFetch and WebSearch
+  web: true                 # WebFetch and WebSearch; false keeps helpers offline
 worktree:
   setup: npm ci             # optional; run via `sh -c` inside each new worktree
   link: [node_modules, .env]  # optional; gitignored paths symlinked from the main tree
 ```
 
 - **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles. `readOnly: true` (default `false`) disallows Edit/Write/MultiEdit/NotebookEdit and tells the helper only to report findings.
-- **helper** defaults: `timeoutMinutes` 30; `maxTurns` unset (no cap); `allowedDomains` `[]` (no network; matching is a strict allowlist); `web` `false` (WebFetch and WebSearch are disallowed).
+- **helper** defaults: `timeoutMinutes` 30; `maxTurns` unset (no cap); `allowedDomains` `[]` (no network; matching is a strict allowlist); `web` `true` (set `false` to disallow WebFetch and WebSearch).
 - **worktree.link** symlinks existing paths from the main tree and adds them to the shared `info/exclude` (e.g. `node_modules`), so helpers' leftover auto-commits do not include them.
 - **backends**:
   - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
