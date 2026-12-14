@@ -92,22 +92,13 @@ export function resolveRole(
 
 export const DEFAULT_CONFIG_YAML = `maxParallel: 3
 roles:                      # what the orchestrator asks for
-  coder:    { profile: go-glm }
-  explorer: { profile: go-minimax }
-  reviewer: { profile: go-kimi }
+  coder:    { profile: go-deepseek }
+  explorer: { profile: go-deepseek }
+  reviewer: { profile: go-deepseek }
 profiles:                   # how a helper is run
-  go-glm:
+  go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
-    model: glm-5.3
-  go-kimi:
-    backend: opencode-go
-    model: kimi-k3
-  go-minimax:
-    backend: opencode-go
-    model: minimax-m3
-  claude-sonnet:
-    backend: anthropic      # uses your normal Claude login/config
-    model: sonnet
+    model: deepseek-v4.1-flash
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   link: [node_modules]    # paths symlinked from the main tree

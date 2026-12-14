@@ -80,13 +80,14 @@ Caveats:
 ```yaml
 maxParallel: 3              # extra jobs queue
 roles:                      # what the orchestrator asks for
-  coder:    { profile: go-glm }
-  explorer: { profile: go-minimax }
-  reviewer: { profile: go-kimi }
+  coder:    { profile: go-deepseek }
+  explorer: { profile: go-deepseek }
+  reviewer: { profile: go-deepseek }
 profiles:                   # how a helper is run
-  go-glm:
+  go-deepseek:              # default: every helper runs DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
-    model: glm-5.3
+    model: deepseek-v4.1-flash
+  # examples of other profiles you could add:
   claude-sonnet:
     backend: anthropic
     model: sonnet

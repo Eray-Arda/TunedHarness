@@ -29,7 +29,10 @@ describe("loadConfig", () => {
     write(DEFAULT_CONFIG_YAML);
     const cfg = loadConfig(repo);
     expect(cfg.maxParallel).toBe(3);
-    expect(cfg.roles.coder.profile).toBe("go-glm");
+    expect(cfg.roles.coder.profile).toBe("go-deepseek");
+    expect(new Set(Object.values(cfg.roles).map((r) => r.profile))).toEqual(new Set(["go-deepseek"]));
+    expect(Object.keys(cfg.profiles)).toEqual(["go-deepseek"]);
+    expect(cfg.profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
     expect(cfg.worktree).toEqual({ link: [] });
   });
 
@@ -63,7 +66,7 @@ describe("resolveRole", () => {
   it("resolves a known role", () => {
     write(DEFAULT_CONFIG_YAML);
     const r = resolveRole(loadConfig(repo), "coder");
-    expect(r.profileName).toBe("go-glm");
+    expect(r.profileName).toBe("go-deepseek");
     expect(r.profile.backend).toBe("opencode-go");
   });
 
