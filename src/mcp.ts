@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -12,6 +14,18 @@ import { getMode } from "./state.js";
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 const TASK_PREVIEW_CHARS = 80;
+
+// Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
+const LOADED_MODULES = ["mcp.js", "jobs.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js"];
+
+/** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
+function codeFingerprint(dir: string): string {
+  const hash = createHash("sha256");
+  for (const name of LOADED_MODULES) {
+    try { hash.update(name).update(readFileSync(join(dir, name))); } catch { /* absent */ }
+  }
+  return hash.digest("hex");
+}
 
 /** Compact job view for status/wait/cancel; full details live in `result`. */
 function compactJob(job: Job) {
@@ -34,12 +48,21 @@ export function shouldRefuse(env: NodeJS.ProcessEnv): boolean {
   return !!env.HARNESS_WORKTREE;
 }
 
-export function createServer(repoRoot: string, opts: JobManagerOptions = {}): McpServer {
+export function createServer(
+  repoRoot: string,
+  opts: JobManagerOptions & { /** Where the compiled modules live. */ codeDir?: string } = {},
+): McpServer {
   const jobs = new JobManager(repoRoot, opts);
+  const codeDir = opts.codeDir ?? dirname(fileURLToPath(import.meta.url));
+  const startedWith = codeFingerprint(codeDir);
+  const staleNote = () => codeFingerprint(codeDir) === startedWith ? {} : {
+    stale: "The harness was rebuilt after this server started, so it still runs the old code. "
+      + "Ask the user to reconnect it (in Claude Code: /mcp, harness, Reconnect).",
+  };
   const server = new McpServer({ name: "harness", version: "0.1.0" });
 
   const reply = (body: object, isError = false): ToolResult => ({
-    content: [{ type: "text", text: JSON.stringify({ ...body, mode: getMode(repoRoot) }, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify({ ...body, mode: getMode(repoRoot), ...staleNote() }, null, 2) }],
     ...(isError ? { isError: true } : {}),
   });
   const run = (fn: () => object | Promise<object>) => async (): Promise<ToolResult> => {

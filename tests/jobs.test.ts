@@ -169,6 +169,22 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(m.status(jobId)[0].state).toBe("cancelled");
   });
 
+  it("cancel still kills the helper when `ps` cannot be run", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
+    const path = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      m.cancel(jobId);
+    } finally {
+      process.env.PATH = path;
+    }
+    expect(await until(() => !alive(job.pid!))).toBe(true);
+  });
+
   it("cancel does not kill a pid that is not a runner", async () => {
     process.env.FAKE_MODE = "sleep";
     const repo = makeRepo();

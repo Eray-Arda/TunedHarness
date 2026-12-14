@@ -96,8 +96,10 @@ function isRunnerPid(pid: number): boolean {
   try {
     const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     return cmd.includes("runner.js");
-  } catch {
-    return false; // no such process
+  } catch (e) {
+    // `ps` exits with a status when there is no such process. No status means `ps` itself could not
+    // run (e.g. blocked by a sandbox): trust the pid we recorded rather than leave the helper running.
+    return typeof (e as { status?: unknown }).status !== "number" && pidAlive(pid);
   }
 }
 

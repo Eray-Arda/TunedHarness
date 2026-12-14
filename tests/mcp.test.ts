@@ -40,8 +40,8 @@ function makeRepo(): string {
   return r;
 }
 
-async function connect(repo: string) {
-  const server = createServer(repo, { runnerPath: join(ROOT, "dist", "runner.js"), pollMs: 100 });
+async function connect(repo: string, codeDir?: string) {
+  const server = createServer(repo, { runnerPath: join(ROOT, "dist", "runner.js"), pollMs: 100, codeDir });
   const [a, b] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test", version: "0" });
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -87,6 +87,17 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(desc("result")).toMatch(/read/i);
     expect(desc("merge")).toMatch(/refus/i);
     expect(desc("get_mode")).toMatch(/user/i);
+  });
+
+  it("says so when the harness was rebuilt after the server started", async () => {
+    const code = mkdtempSync(join(tmpdir(), "th-code-"));
+    tmpDirs.push(code);
+    writeFileSync(join(code, "jobs.js"), "v1");
+    const client = await connect(makeRepo(), code);
+    writeFileSync(join(code, "jobs.js"), "v1"); // rewritten by a rebuild, same content
+    expect((await call(client, "get_mode")).data.stale).toBeUndefined();
+    writeFileSync(join(code, "jobs.js"), "v2");
+    expect((await call(client, "get_mode")).data.stale).toContain("/mcp");
   });
 
   it("dispatch + wait + result + merge through the client; every response has mode", async () => {
