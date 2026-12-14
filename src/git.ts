@@ -1,0 +1,118 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { HarnessError } from "./errors.js";
+import type { HarnessConfig } from "./config.js";
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function gitFailMessage(e: unknown): string {
+  const err = e as { stderr?: string | Buffer; message?: string };
+  return (err.stderr?.toString().trim() || err.message || String(e)).trim();
+}
+
+export function repoRootOf(cwd: string): string {
+  let root: string;
+  try {
+    root = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
+  } catch {
+    throw new HarnessError("NOT_A_REPO", `${cwd} is not inside a git repository. Run the harness from a git repo.`);
+  }
+  try {
+    git(root, ["rev-parse", "--verify", "HEAD"]);
+  } catch {
+    throw new HarnessError("NO_COMMITS", `The git repository at ${root} has no commits yet. Make an initial commit first.`);
+  }
+  return root;
+}
+
+export function createWorktree(
+  repoRoot: string,
+  jobId: string,
+  baseRef: string,
+): { path: string; branch: string } {
+  const path = join(repoRoot, ".harness", "worktrees", jobId);
+  const branch = `harness/${jobId}`;
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    git(repoRoot, ["worktree", "add", "-b", branch, path, baseRef]);
+  } catch (e) {
+    throw new HarnessError("WORKTREE_FAILED", `Could not create worktree for ${jobId}: ${gitFailMessage(e)}`);
+  }
+  return { path, branch };
+}
+
+export function prepareWorktree(
+  repoRoot: string,
+  wtPath: string,
+  wt: HarnessConfig["worktree"],
+): void {
+  for (const rel of wt.link) {
+    const src = join(repoRoot, rel);
+    const dest = join(wtPath, rel);
+    if (!existsSync(src) || existsSync(dest)) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    symlinkSync(src, dest);
+  }
+  if (wt.setup) {
+    const r = spawnSync("sh", ["-c", wt.setup], { cwd: wtPath, encoding: "utf8" });
+    if (r.error || r.status !== 0) {
+      const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim();
+      const tail = out.split("\n").slice(-20).join("\n");
+      throw new HarnessError("SETUP_FAILED", `worktree.setup failed (exit ${r.status}):\n${tail}`);
+    }
+  }
+}
+
+export function removeWorktree(repoRoot: string, wtPath: string): void {
+  git(repoRoot, ["worktree", "remove", "--force", wtPath]);
+}
+
+export function diffStat(wtPath: string, baseRef: string): string {
+  return git(wtPath, ["diff", "--stat", `${baseRef}...HEAD`]);
+}
+
+export function isDirty(repoRoot: string): boolean {
+  const out = git(repoRoot, ["status", "--porcelain", "--", ".", ":(exclude).harness"]);
+  return out.trim().length > 0;
+}
+
+export function mergeBranch(
+  repoRoot: string,
+  branch: string,
+  strategy: "merge" | "squash",
+): { ok: true; commit: string } | { ok: false; conflicts: string[] } {
+  try {
+    if (strategy === "merge") {
+      git(repoRoot, ["merge", "--no-ff", "-m", `harness: merge ${branch}`, branch]);
+    } else {
+      git(repoRoot, ["merge", "--squash", branch]);
+      git(repoRoot, ["commit", "--allow-empty", "-m", `harness: squash ${branch}`]);
+    }
+  } catch (e) {
+    let conflicts: string[] = [];
+    try {
+      conflicts = git(repoRoot, ["diff", "--name-only", "--diff-filter=U"])
+        .split("\n").map((s) => s.trim()).filter(Boolean);
+    } catch { /* ignore */ }
+    try {
+      if (strategy === "merge") git(repoRoot, ["merge", "--abort"]);
+    } catch { /* no merge in progress */ }
+    git(repoRoot, ["reset", "--hard", "HEAD"]);
+    if (conflicts.length === 0) {
+      throw new HarnessError("MERGE_FAILED", `Merge of ${branch} failed: ${gitFailMessage(e)}`);
+    }
+    return { ok: false, conflicts };
+  }
+  return { ok: true, commit: git(repoRoot, ["rev-parse", "HEAD"]).trim() };
+}
+
+export function deleteBranch(repoRoot: string, branch: string): void {
+  git(repoRoot, ["branch", "-D", branch]);
+}
