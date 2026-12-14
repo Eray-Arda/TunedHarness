@@ -5,7 +5,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { JobManager, type Job } from "../src/jobs.js";
+import { spawn } from "node:child_process";
+import { JobManager, patchJob, type Job } from "../src/jobs.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -149,6 +150,58 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(await until(() => !alive(job.pid!) && !alive(helperPid))).toBe(true);
     expect(existsSync(job.worktree)).toBe(true);
     expect(m.status(jobId)[0].state).toBe("cancelled");
+  });
+
+  it("cancel does not kill a pid that is not a runner", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    const real = job.pid!;
+    const other = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    other.unref();
+    patchJob(join(repo, ".harness", "jobs", jobId), () => ({ pid: other.pid }));
+    const c = m.cancel(jobId);
+    expect(c.state).toBe("cancelled");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(alive(other.pid!)).toBe(true);
+    try { process.kill(other.pid!, "SIGKILL"); } catch { /* gone */ }
+    try { process.kill(-real, "SIGKILL"); } catch { /* gone */ }
+  });
+
+  it("runner ticks on finish: queued job starts without any manager call", async () => {
+    const repo = makeRepo(1);
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    expect(b.state).toBe("queued");
+    const read = (id: string): Job =>
+      JSON.parse(readFileSync(join(repo, ".harness", "jobs", id, "job.json"), "utf8"));
+    expect(await until(() => ["running", "done"].includes(read(b.jobId).state), 15000)).toBe(true);
+    expect(await until(() => read(b.jobId).state === "done", 15000)).toBe(true);
+    expect(read(a.jobId).state).toBe("done");
+  });
+
+  it("linked-path excludes are not duplicated across runs", async () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, ".harness", "config.yaml"),
+      `maxParallel: 3
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+worktree:
+  link: [node_modules]
+`);
+    mkdirSync(join(repo, "node_modules"));
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    await m.wait([a.jobId], 20);
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    await m.wait([b.jobId], 20);
+    const ex = readFileSync(join(repo, ".git", "info", "exclude"), "utf8");
+    expect(ex.split("\n").filter((l) => l === "/node_modules")).toHaveLength(1);
   });
 
   it("failed helper -> failed with exitCode 3", async () => {

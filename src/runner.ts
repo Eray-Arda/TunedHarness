@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole } from "./config.js";
 import { prepareWorktree } from "./git.js";
-import { patchJob, readJob, type Job } from "./jobs.js";
+import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
 
 function describeEvent(ev: any): string | undefined {
@@ -53,7 +53,13 @@ async function main(): Promise<void> {
       const p = git(job.worktree, ["rev-parse", "--git-path", "info/exclude"]).trim();
       const file = isAbsolute(p) ? p : resolve(job.worktree, p);
       mkdirSync(dirname(file), { recursive: true });
-      appendFileSync(file, cfg.worktree.link.map((l) => `/${l.replace(/^\/+/, "")}\n`).join(""));
+      // The exclude file is shared by all worktrees: only append lines that are missing.
+      const have = new Set((existsSync(file) ? readFileSync(file, "utf8") : "").split("\n"));
+      const missing = [...new Set(cfg.worktree.link.map((l) => `/${l.replace(/^\/+/, "")}`))].filter((l) => !have.has(l));
+      if (missing.length > 0) {
+        const cur = existsSync(file) ? readFileSync(file, "utf8") : "";
+        appendFileSync(file, (cur === "" || cur.endsWith("\n") ? "" : "\n") + missing.join("\n") + "\n");
+      }
     }
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
@@ -138,4 +144,14 @@ async function main(): Promise<void> {
   }
 }
 
-main().then(() => process.exit(0), () => process.exit(1));
+/** Start queued jobs now that a slot is free; never let this fail the runner. */
+function tickQueue(jobDir: string): void {
+  try {
+    new JobManager(dirname(dirname(dirname(jobDir)))).tick();
+  } catch { /* the next tool call will tick */ }
+}
+
+main().then(
+  () => { tickQueue(process.argv[2] ?? ""); process.exit(0); },
+  () => { tickQueue(process.argv[2] ?? ""); process.exit(1); },
+);

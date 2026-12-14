@@ -88,6 +88,16 @@ export interface JobManagerOptions {
   pollMs?: number;
 }
 
+/** True when `pid` is one of our runner processes (guards against pid reuse). */
+function isRunnerPid(pid: number): boolean {
+  try {
+    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return cmd.includes("runner.js");
+  } catch {
+    return false; // no such process
+  }
+}
+
 export class JobManager {
   private runnerPath: string;
   private pollMs: number;
@@ -267,8 +277,9 @@ export class JobManager {
     return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
       const job = this.get(id);
       if (job.state !== "queued" && job.state !== "running") return job;
-      if (job.pid !== undefined) {
+      if (job.pid !== undefined && isRunnerPid(job.pid)) {
         // The runner leads its own process group and the helper is in it: kill both.
+        // (Skipped when the pid was recycled by an unrelated process.)
         try { process.kill(-job.pid, "SIGTERM"); } catch { /* already gone */ }
       }
       return patchJob(this.dir(id), (j) =>
