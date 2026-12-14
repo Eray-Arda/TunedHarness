@@ -64,6 +64,7 @@ async function main(): Promise<void> {
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,
+      helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
     });
 
     const streamFile = join(jobDir, "stream.jsonl");
