@@ -1,0 +1,77 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, resolveRole, DEFAULT_CONFIG_YAML } from "../src/config.js";
+import { HarnessError } from "../src/errors.js";
+
+let repo: string;
+function write(yaml: string) {
+  mkdirSync(join(repo, ".harness"), { recursive: true });
+  writeFileSync(join(repo, ".harness", "config.yaml"), yaml);
+}
+function codeOf(fn: () => unknown): HarnessError {
+  try {
+    fn();
+  } catch (e) {
+    expect(e).toBeInstanceOf(HarnessError);
+    return e as HarnessError;
+  }
+  throw new Error("expected throw");
+}
+
+beforeEach(() => {
+  repo = mkdtempSync(join(tmpdir(), "harness-cfg-"));
+});
+
+describe("loadConfig", () => {
+  it("loads DEFAULT_CONFIG_YAML", () => {
+    write(DEFAULT_CONFIG_YAML);
+    const cfg = loadConfig(repo);
+    expect(cfg.maxParallel).toBe(3);
+    expect(cfg.roles.coder.profile).toBe("go-glm");
+    expect(cfg.worktree).toEqual({ link: [] });
+  });
+
+  it("missing file", () => {
+    const e = codeOf(() => loadConfig(repo));
+    expect(e.code).toBe("NO_CONFIG");
+    expect(e.message).toContain("harness init");
+  });
+
+  it("role pointing to unknown profile", () => {
+    write("roles:\n  coder: { profile: ghost }\nprofiles:\n  real: { backend: anthropic, model: sonnet }\n");
+    const e = codeOf(() => loadConfig(repo));
+    expect(e.code).toBe("BAD_CONFIG");
+    expect(e.message).toContain("coder");
+    expect(e.message).toContain("ghost");
+  });
+
+  it("custom without tokenEnv", () => {
+    write("roles:\n  coder: { profile: c }\nprofiles:\n  c: { backend: custom, model: m, baseUrl: 'http://x' }\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+  });
+
+  it("config containing mode: is ignored", () => {
+    write("mode: autonomous\n" + DEFAULT_CONFIG_YAML);
+    const cfg = loadConfig(repo);
+    expect(cfg).not.toHaveProperty("mode");
+  });
+});
+
+describe("resolveRole", () => {
+  it("resolves a known role", () => {
+    write(DEFAULT_CONFIG_YAML);
+    const r = resolveRole(loadConfig(repo), "coder");
+    expect(r.profileName).toBe("go-glm");
+    expect(r.profile.backend).toBe("opencode-go");
+  });
+
+  it("unknown role", () => {
+    write(DEFAULT_CONFIG_YAML);
+    const e = codeOf(() => resolveRole(loadConfig(repo), "nope"));
+    expect(e.code).toBe("UNKNOWN_ROLE");
+    expect(e.message).toContain("nope");
+    expect(e.message).toContain("coder, explorer, reviewer");
+  });
+});
