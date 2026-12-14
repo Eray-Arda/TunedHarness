@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { appendFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole } from "./config.js";
 import { prepareWorktree } from "./git.js";
 import { patchJob, readJob, type Job } from "./jobs.js";
@@ -18,6 +18,22 @@ function describeEvent(ev: any): string | undefined {
   return undefined;
 }
 
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+/** Commit anything the helper left uncommitted so it is never lost. */
+function commitLeftovers(worktree: string): void {
+  if (!git(worktree, ["status", "--porcelain"]).trim()) return;
+  const has = (k: string) => {
+    try { return git(worktree, ["config", k]).trim().length > 0; } catch { return false; }
+  };
+  const ident = has("user.name") && has("user.email")
+    ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
+  git(worktree, ["add", "-A"]);
+  git(worktree, [...ident, "-c", "commit.gpgsign=false", "commit", "-m", "harness: uncommitted changes from helper"]);
+}
+
 async function main(): Promise<void> {
   const jobDir = process.argv[2];
   if (!jobDir) throw new Error("usage: harness-runner <jobDir>");
@@ -32,6 +48,13 @@ async function main(): Promise<void> {
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
     prepareWorktree(repoRoot, job.worktree, cfg.worktree);
+    // Linked paths (e.g. node_modules) are symlinks into the main tree; never auto-commit them.
+    if (cfg.worktree.link.length > 0) {
+      const p = git(job.worktree, ["rev-parse", "--git-path", "info/exclude"]).trim();
+      const file = isAbsolute(p) ? p : resolve(job.worktree, p);
+      mkdirSync(dirname(file), { recursive: true });
+      appendFileSync(file, cfg.worktree.link.map((l) => `/${l.replace(/^\/+/, "")}\n`).join(""));
+    }
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,
@@ -95,6 +118,12 @@ async function main(): Promise<void> {
       ...(lastActivity !== undefined ? { lastActivity } : {}),
     };
     if (code === 0) {
+      try {
+        commitLeftovers(job.worktree);
+      } catch (e) {
+        finish({ ...base, state: "failed", exitCode: 0, error: `could not commit leftover changes: ${(e as Error).message}` });
+        return;
+      }
       finish({ ...base, state: "done", exitCode: 0 });
     } else {
       finish({

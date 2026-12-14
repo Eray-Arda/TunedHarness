@@ -236,12 +236,15 @@ export class JobManager {
   async merge(
     id: string,
     strategy: "merge" | "squash",
-  ): Promise<{ ok: true; commit: string } | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE"; conflicts?: string[] }> {
+  ): Promise<{ ok: true; commit: string } | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[] }> {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
       this.tick();
       const job = this.get(id);
       if (job.state !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
+      if (existsSync(job.worktree) && isDirty(job.worktree)) {
+        return { ok: false as const, reason: "WORKTREE_DIRTY" as const };
+      }
       if (isDirty(this.repoRoot)) return { ok: false as const, reason: "DIRTY" as const };
       let r;
       try {

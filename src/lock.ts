@@ -1,31 +1,79 @@
-import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
+import {
+  closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
-const STALE_MS = 60_000;
 const GIVE_UP_MS = 90_000;
 
-function tryAcquire(file: string): boolean {
+function pidAlive(pid: number): boolean {
   try {
-    closeSync(openSync(file, "wx"));
+    process.kill(pid, 0);
     return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    try {
-      if (Date.now() - statSync(file).mtimeMs > STALE_MS) unlinkSync(file);
-    } catch { /* raced with the holder releasing */ }
-    return false;
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
+function readOwner(file: string): number | undefined {
+  try {
+    const n = Number(readFileSync(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Try once to take the lock. The lock file holds the owner pid and appears atomically (written to a
+ * private temp file, then hard-linked into place, which fails with EEXIST if taken). A lock is stale
+ * ONLY when its owner pid is dead; age is never a criterion.
+ */
+export function tryAcquireLock(file: string): boolean {
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const fd = openSync(tmp, "wx");
+  try {
+    writeSync(fd, String(process.pid));
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    linkSync(tmp, file);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  } finally {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+
+  const owner = readOwner(file);
+  if (owner === undefined || pidAlive(owner)) return false;
+  // Dead owner: take over by renaming the lock to a unique name, then verify it is the one we inspected.
+  const grave = `${file}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(file, grave);
+  } catch {
+    return false; // someone else took it over first
+  }
+  const moved = readOwner(grave);
+  if (moved !== owner) {
+    // We raced a new owner and grabbed its fresh lock instead; put it back (link fails if retaken).
+    try { linkSync(grave, file); } catch { /* retaken by someone else */ }
+  }
+  try { unlinkSync(grave); } catch { /* ignore */ }
+  return false; // next loop iteration creates the lock via the atomic link path
+}
+
 function release(file: string): void {
+  if (readOwner(file) !== process.pid) return;
   try { unlinkSync(file); } catch { /* already gone */ }
 }
 
-/** Exclusive-create lockfile; a lock older than 60 s is considered stale and broken. */
+/** Exclusive lockfile keyed to the owner pid; only a dead owner's lock is taken over. */
 export async function withLock<T>(file: string, fn: () => T | Promise<T>): Promise<T> {
   mkdirSync(dirname(file), { recursive: true });
   const start = Date.now();
-  while (!tryAcquire(file)) {
+  while (!tryAcquireLock(file)) {
     if (Date.now() - start > GIVE_UP_MS) throw new Error(`Timed out waiting for lock ${file}`);
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -41,9 +89,9 @@ export function withLockSync<T>(file: string, fn: () => T): T {
   mkdirSync(dirname(file), { recursive: true });
   const start = Date.now();
   const cell = new Int32Array(new SharedArrayBuffer(4));
-  while (!tryAcquire(file)) {
+  while (!tryAcquireLock(file)) {
     if (Date.now() - start > GIVE_UP_MS) throw new Error(`Timed out waiting for lock ${file}`);
-    Atomics.wait(cell, 0, 0, 25);
+    Atomics.wait(cell, 0, 0, 10);
   }
   try {
     return fn();

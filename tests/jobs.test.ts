@@ -15,7 +15,7 @@ const TOKEN = "sk-dummy-token-VALUE-12345";
 let tmpDirs: string[] = [];
 let managers: JobManager[] = [];
 const saved: Record<string, string | undefined> = {};
-const ENV_KEYS = ["HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC"];
+const ENV_KEYS = ["FAKE_SIDE_DIR", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC"];
 
 beforeAll(() => {
   execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
@@ -58,6 +58,9 @@ function mgr(repo: string): JobManager {
   return m;
 }
 
+function side(job: Job, f: string): string {
+  return join(process.env.FAKE_SIDE_DIR!, job.id, f);
+}
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -77,6 +80,7 @@ beforeEach(() => {
   process.env.HARNESS_HOME = home;
   process.env.HARNESS_CLAUDE_BIN = FAKE;
   process.env.OPENCODE_API_KEY = TOKEN;
+  process.env.FAKE_SIDE_DIR = join(home, "side");
   process.env.FAKE_MODE = "ok";
   process.env.FAKE_SLEEP_SEC = "20";
 });
@@ -141,7 +145,7 @@ describe("JobManager", { timeout: 30_000 }, () => {
     const { jobId } = await m.dispatch({ role: "coder", task: "z" });
     const job = m.status(jobId)[0];
     expect(job.pid).toBeTruthy();
-    const helperPidFile = join(job.worktree, "helper.pid");
+    const helperPidFile = side(job, "helper.pid");
     expect(await until(() => existsSync(helperPidFile))).toBe(true);
     const helperPid = Number(readFileSync(helperPidFile, "utf8"));
     const c = m.cancel(jobId);
@@ -221,7 +225,7 @@ describe("JobManager", { timeout: 30_000 }, () => {
     const { jobId } = await m.dispatch({ role: "coder", task });
     await m.wait([jobId], 20);
     const job = m.status(jobId)[0];
-    expect(readFileSync(join(job.worktree, "prompt.txt"), "utf8")).toContain(task);
+    expect(readFileSync(side(job, "prompt.txt"), "utf8")).toContain(task);
     for (const f of ["pwned", "pwned2", "pwned3"]) {
       expect(existsSync(join(repo, f))).toBe(false);
       expect(existsSync(join(job.worktree, f))).toBe(false);
@@ -270,6 +274,54 @@ describe("JobManager", { timeout: 30_000 }, () => {
     };
     scan(join(repo, ".harness", "jobs"));
     scan(process.env.HARNESS_HOME!);
+  });
+
+  it("uncommitted helper edits are auto-committed and merge", async () => {
+    process.env.FAKE_MODE = "uncommitted";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    expect(w.jobs[0].state).toBe("done");
+    const res = m.result(jobId);
+    expect(res.diffStat).toMatch(/edit\.txt/);
+    expect(git(res.job.worktree, "status", "--porcelain").trim()).toBe("");
+    expect(git(res.job.worktree, "log", "-1", "--format=%s").trim()).toBe("harness: uncommitted changes from helper");
+    expect((await m.merge(jobId, "merge")).ok).toBe(true);
+    expect(existsSync(join(repo, "edit.txt"))).toBe(true);
+  });
+
+  it("auto-commit works without a git identity", async () => {
+    process.env.FAKE_MODE = "uncommitted";
+    const repo = makeRepo();
+    git(repo, "config", "--unset", "user.name");
+    git(repo, "config", "--unset", "user.email");
+    const env = { ...process.env };
+    process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    try {
+      const m = mgr(repo);
+      const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+      const w = await m.wait([jobId], 20);
+      expect(w.jobs[0].state).toBe("done");
+      expect(git(w.jobs[0].worktree, "log", "-1", "--format=%an").trim()).toBe("harness");
+    } finally {
+      delete process.env.GIT_CONFIG_GLOBAL;
+      delete process.env.GIT_CONFIG_NOSYSTEM;
+      void env;
+    }
+  });
+
+  it("merge refuses a dirty job worktree and removes nothing", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    await m.wait([jobId], 20);
+    const job = m.status(jobId)[0];
+    writeFileSync(join(job.worktree, "late.txt"), "late work");
+    expect(await m.merge(jobId, "merge")).toMatchObject({ ok: false, reason: "WORKTREE_DIRTY" });
+    expect(readFileSync(join(job.worktree, "late.txt"), "utf8")).toBe("late work");
+    expect(m.status(jobId)[0].state).toBe("done");
   });
 
   it("wait times out on a long job", async () => {

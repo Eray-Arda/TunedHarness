@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE: ok | fail | sleep | conflict.
 import { execFileSync } from "node:child_process";
-import { readdirSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 const argv = process.argv.slice(2);
 const prompt = argv[argv.indexOf("-p") + 1] ?? "";
@@ -10,8 +10,11 @@ const mode = process.env.FAKE_MODE ?? "ok";
 const cwd = process.cwd();
 const id = basename(cwd);
 
-writeFileSync("prompt.txt", prompt);
-writeFileSync("helper.pid", String(process.pid));
+// Side files live outside the worktree so they never show up as uncommitted changes.
+const side = join(process.env.FAKE_SIDE_DIR, id);
+mkdirSync(side, { recursive: true });
+writeFileSync(join(side, "prompt.txt"), prompt);
+writeFileSync(join(side, "helper.pid"), String(process.pid));
 const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const git = (...a) => execFileSync("git", a, { cwd, stdio: "ignore" });
 
@@ -26,6 +29,11 @@ if (mode === "sleep") {
   setTimeout(() => process.exit(0), Number(process.env.FAKE_SLEEP_SEC ?? 30) * 1000);
 } else {
   let file;
+  if (mode === "uncommitted") {
+    writeFileSync("edit.txt", `uncommitted edit by ${id}\n`);
+    emit({ type: "result", subtype: "success", result: "Left edit.txt uncommitted" });
+    process.exit(0);
+  }
   if (mode === "conflict") {
     file = "shared.txt";
     writeFileSync(file, `changed by ${id}\n`);
