@@ -2,6 +2,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { Command } from "commander";
 import { parse, stringify } from "smol-toml";
 import { DEFAULT_CONFIG_YAML } from "./config.js";
@@ -211,6 +212,20 @@ export async function logsCmd(cwd: string, jobId: string, out: Out = console.log
   }
 }
 
+function errText(e: unknown): string {
+  const x = e as { stderr?: Buffer | string; message?: string };
+  return (x.stderr?.toString().trim() || x.message || String(e)).split("\n")[0];
+}
+
+function branchExists(root: string, branch: string): boolean {
+  try {
+    execFileSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: root, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function cleanCmd(cwd: string, opts: { done?: boolean }, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
   const states = opts.done ? ["merged", "cancelled", "failed"] : ["merged", "cancelled", "failed", "done"];
@@ -228,9 +243,23 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean }, out: Out =
     if (!states.includes(job.state)) continue;
     const what: string[] = [];
     if (existsSync(job.worktree)) {
-      try { removeWorktree(root, job.worktree); what.push("worktree"); } catch { /* leave it */ }
+      try {
+        removeWorktree(root, job.worktree);
+        what.push("worktree");
+      } catch (e) {
+        out(`Kept ${job.id} (${job.state}): could not remove worktree: ${errText(e)}`);
+        continue;
+      }
     }
-    try { deleteBranch(root, job.branch); what.push("branch"); } catch { /* already gone */ }
+    if (branchExists(root, job.branch)) {
+      try {
+        deleteBranch(root, job.branch);
+        what.push("branch");
+      } catch (e) {
+        out(`Kept ${job.id} (${job.state}): could not delete branch ${job.branch}: ${errText(e)}`);
+        continue;
+      }
+    }
     rmSync(dir, { recursive: true, force: true });
     what.push("job dir");
     out(`Removed ${job.id} (${job.state}): ${what.join(", ")}`);

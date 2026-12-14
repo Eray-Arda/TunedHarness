@@ -29,7 +29,9 @@ before the first dispatch. In autonomous mode you may proceed directly.
 
 1. `dispatch` every independent task first (they run in parallel, up to the configured limit).
 2. Call `wait` on the job ids; use `status` to check progress.
-3. Call `result` for each finished job and read the diff in full.
+3. Call `result` for each finished job. It gives a summary and a diff stat only, so read the
+   actual changes with `git diff <baseRef>...harness/<jobId>` (baseRef is in the result's job
+   object), or inspect the worktree.
 4. Only then `merge`. Never merge a job whose diff you have not read.
 5. If a result is weak, wrong or incomplete, do not patch around it:
    re-dispatch with sharper instructions that name what was missing.

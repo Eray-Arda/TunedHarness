@@ -202,6 +202,21 @@ describe("clean", () => {
     expect(text()).toContain("j-merged");
   });
 
+  it("keeps job dir and branch when the worktree cannot be removed", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const f = fakeJob(r, "j-locked", "failed");
+    git(r, "worktree", "lock", f.wt);
+    lines = [];
+    await cleanCmd(r, { done: true }, out);
+    expect(existsSync(f.dir)).toBe(true);
+    expect(existsSync(f.wt)).toBe(true);
+    expect(branches(r)).toContain("harness/j-locked");
+    expect(text()).toMatch(/Kept j-locked.*could not remove worktree/);
+    expect(text()).not.toMatch(/Removed j-locked/);
+    git(r, "worktree", "unlock", f.wt);
+  });
+
   it("without --done also removes done jobs but never running", async () => {
     const r = makeRepo();
     await initCmd(r, out);
