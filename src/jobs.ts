@@ -1,0 +1,277 @@
+import { execFileSync, spawn } from "node:child_process";
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
+import { loadConfig, resolveRole } from "./config.js";
+import { HarnessError } from "./errors.js";
+import { createWorktree, diffStat, isDirty, mergeBranch, removeWorktree } from "./git.js";
+import { withLock, withLockSync } from "./lock.js";
+import { buildHelperLaunch } from "./profiles.js";
+
+export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "merged";
+
+export interface Job {
+  id: string;
+  role: string;
+  profileName: string;
+  task: string;
+  baseRef: string;
+  branch: string;
+  worktree: string;
+  state: JobState;
+  pid?: number;
+  exitCode?: number;
+  error?: string;
+  createdAt: string;
+  startedAt?: string;
+  endedAt?: string;
+  summary?: string;
+  lastActivity?: string;
+  costUsd?: number;
+}
+
+const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];
+const MAX_WAIT_SEC = 600;
+const NO_PID_GRACE_MS = 15_000;
+
+export function jobsDir(repoRoot: string): string {
+  return join(repoRoot, ".harness", "jobs");
+}
+
+export function readJob(jobDir: string): Job {
+  return JSON.parse(readFileSync(join(jobDir, "job.json"), "utf8")) as Job;
+}
+
+function writeJobFile(jobDir: string, job: Job): void {
+  const tmp = join(jobDir, `job.json.${process.pid}.${randomBytes(3).toString("hex")}.tmp`);
+  writeFileSync(tmp, JSON.stringify(job, null, 2) + "\n");
+  renameSync(tmp, join(jobDir, "job.json"));
+}
+
+/** Read-modify-write job.json under its per-job lock. `fn` returns the patch, or null to skip. */
+export function patchJob(jobDir: string, fn: (job: Job) => Partial<Job> | null): Job {
+  return withLockSync(join(jobDir, ".lock"), () => {
+    const job = readJob(jobDir);
+    const patch = fn(job);
+    if (!patch) return job;
+    const next = { ...job, ...patch };
+    writeJobFile(jobDir, next);
+    return next;
+  });
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function newJobId(): string {
+  const d = new Date();
+  const p = (n: number, w = 2) => String(n).padStart(w, "0");
+  return (
+    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-` +
+    `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${randomBytes(2).toString("hex")}`
+  );
+}
+
+export interface JobManagerOptions {
+  /** Absolute path of the compiled runner. Defaults to ./runner.js next to this module. */
+  runnerPath?: string;
+  /** Poll interval for wait(); defaults to 1000 ms. */
+  pollMs?: number;
+}
+
+export class JobManager {
+  private runnerPath: string;
+  private pollMs: number;
+
+  constructor(private repoRoot: string, opts: JobManagerOptions = {}) {
+    this.runnerPath = opts.runnerPath ?? fileURLToPath(new URL("./runner.js", import.meta.url));
+    this.pollMs = opts.pollMs ?? 1000;
+  }
+
+  private dir(id: string): string {
+    return join(jobsDir(this.repoRoot), id);
+  }
+
+  private listAll(): Job[] {
+    const root = jobsDir(this.repoRoot);
+    if (!existsSync(root)) return [];
+    const jobs: Job[] = [];
+    for (const e of readdirSync(root, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      try {
+        jobs.push(readJob(join(root, e.name)));
+      } catch { /* half-written or foreign dir */ }
+    }
+    return jobs.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async dispatch(i: { role: string; task: string; baseRef?: string }): Promise<{ jobId: string; state: JobState }> {
+    const cfg = loadConfig(this.repoRoot);
+    const { profileName, profile } = resolveRole(cfg, i.role);
+    // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
+    // the runner rebuilds it from its own inherited environment, so no token touches disk.
+    buildHelperLaunch({ profileName, profile, worktree: this.repoRoot, prompt: i.task, env: process.env });
+
+    const requested = i.baseRef ?? "HEAD";
+    let baseRef: string;
+    try {
+      baseRef = execFileSync("git", ["rev-parse", "--verify", `${requested}^{commit}`], {
+        cwd: this.repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      throw new HarnessError("BAD_REF", `Base ref '${requested}' does not resolve to a commit in ${this.repoRoot}.`);
+    }
+
+    const id = newJobId();
+    const wt = createWorktree(this.repoRoot, id, baseRef);
+    const dir = this.dir(id);
+    mkdirSync(dir, { recursive: true });
+    const job: Job = {
+      id, role: i.role, profileName, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
+      state: "queued", createdAt: new Date().toISOString(),
+    };
+    writeJobFile(dir, job);
+    this.tick();
+    return { jobId: id, state: readJob(dir).state };
+  }
+
+  tick(): void {
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => this.tickLocked());
+  }
+
+  private tickLocked(): void {
+    let max = 3;
+    try { max = loadConfig(this.repoRoot).maxParallel; } catch { /* keep default */ }
+
+    let running = 0;
+    const queued: Job[] = [];
+    for (const job of this.listAll()) {
+      if (job.state === "running") {
+        const gone = job.pid !== undefined
+          ? !pidAlive(job.pid)
+          : Date.now() - Date.parse(job.startedAt ?? job.createdAt) > NO_PID_GRACE_MS;
+        if (gone) {
+          // Re-check under the job lock: the runner may have written its final state meanwhile.
+          patchJob(this.dir(job.id), (j) =>
+            j.state === "running"
+              ? { state: "failed", error: "helper process vanished", endedAt: new Date().toISOString() }
+              : null);
+        } else {
+          running++;
+        }
+      } else if (job.state === "queued") {
+        queued.push(job);
+      }
+    }
+    for (const job of queued) {
+      if (running >= max) break;
+      this.start(job);
+      running++;
+    }
+  }
+
+  private start(job: Job): void {
+    const dir = this.dir(job.id);
+    patchJob(dir, () => ({ state: "running", startedAt: new Date().toISOString() }));
+    try {
+      const child = spawn(process.execPath, [this.runnerPath, dir], {
+        detached: true,
+        stdio: "ignore",
+        env: process.env,
+      });
+      child.on("error", () => { /* surfaces as a vanished pid on the next tick */ });
+      child.unref();
+      if (child.pid === undefined) throw new Error("runner failed to spawn");
+      patchJob(dir, () => ({ pid: child.pid }));
+    } catch (e) {
+      patchJob(dir, () => ({ state: "failed", error: `could not start runner: ${(e as Error).message}`, endedAt: new Date().toISOString() }));
+    }
+  }
+
+  status(id?: string): Job[] {
+    this.tick();
+    if (id === undefined) return this.listAll();
+    return [this.get(id)];
+  }
+
+  private get(id: string): Job {
+    const dir = this.dir(id);
+    if (!existsSync(join(dir, "job.json"))) {
+      throw new HarnessError("NO_SUCH_JOB", `No job '${id}'.`);
+    }
+    return readJob(dir);
+  }
+
+  async wait(ids: string[], timeoutSec: number): Promise<{ jobs: Job[]; timedOut: boolean }> {
+    const deadline = Date.now() + Math.min(Math.max(timeoutSec, 0), MAX_WAIT_SEC) * 1000;
+    for (;;) {
+      this.tick();
+      const jobs = ids.map((id) => this.get(id));
+      if (jobs.every((j) => TERMINAL.includes(j.state))) return { jobs, timedOut: false };
+      if (Date.now() >= deadline) return { jobs, timedOut: true };
+      await new Promise((r) => setTimeout(r, Math.min(this.pollMs, Math.max(0, deadline - Date.now()))));
+    }
+  }
+
+  result(id: string): { job: Job; diffStat: string } {
+    this.tick();
+    const job = this.get(id);
+    let stat = "";
+    try {
+      stat = diffStat(job.worktree, job.baseRef);
+    } catch { /* worktree removed (merged) */ }
+    return { job, diffStat: stat };
+  }
+
+  async merge(
+    id: string,
+    strategy: "merge" | "squash",
+  ): Promise<{ ok: true; commit: string } | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE"; conflicts?: string[] }> {
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
+      this.tick();
+      const job = this.get(id);
+      if (job.state !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
+      if (isDirty(this.repoRoot)) return { ok: false as const, reason: "DIRTY" as const };
+      let r;
+      try {
+        r = mergeBranch(this.repoRoot, job.branch, strategy);
+      } catch (e) {
+        if (e instanceof HarnessError && e.code === "DIRTY_TREE") return { ok: false as const, reason: "DIRTY" as const };
+        throw e;
+      }
+      if (!r.ok) return { ok: false as const, reason: "CONFLICT" as const, conflicts: r.conflicts };
+      try {
+        removeWorktree(this.repoRoot, job.worktree);
+      } catch { /* already gone; the merge itself succeeded */ }
+      patchJob(this.dir(id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
+      return { ok: true as const, commit: r.commit };
+    });
+  }
+
+  cancel(id: string): Job {
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
+      const job = this.get(id);
+      if (job.state !== "queued" && job.state !== "running") return job;
+      if (job.pid !== undefined) {
+        // The runner leads its own process group and the helper is in it: kill both.
+        try { process.kill(-job.pid, "SIGTERM"); } catch { /* already gone */ }
+      }
+      return patchJob(this.dir(id), (j) =>
+        j.state === "queued" || j.state === "running"
+          ? { state: "cancelled", endedAt: new Date().toISOString() }
+          : null);
+    });
+  }
+}

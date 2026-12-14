@@ -1,0 +1,283 @@
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { JobManager, type Job } from "../src/jobs.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const RUNNER = join(ROOT, "dist", "runner.js");
+const FAKE = join(ROOT, "tests", "fixtures", "fake-claude.mjs");
+const TOKEN = "sk-dummy-token-VALUE-12345";
+
+let tmpDirs: string[] = [];
+let managers: JobManager[] = [];
+const saved: Record<string, string | undefined> = {};
+const ENV_KEYS = ["HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC"];
+
+beforeAll(() => {
+  execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "ignore" });
+}, 120_000);
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function makeRepo(maxParallel = 3): string {
+  const d = mkdtempSync(join(tmpdir(), "th-jobs-"));
+  tmpDirs.push(d);
+  const repo = join(d, "my repo");
+  mkdirSync(repo);
+  const r = realpathSync(repo);
+  git(r, "init", "-q", "-b", "main");
+  git(r, "config", "user.name", "T");
+  git(r, "config", "user.email", "t@example.com");
+  git(r, "config", "commit.gpgsign", "false");
+  writeFileSync(join(r, ".gitignore"), ".harness/\n");
+  writeFileSync(join(r, "shared.txt"), "base\n");
+  mkdirSync(join(r, ".harness"));
+  writeFileSync(
+    join(r, ".harness", "config.yaml"),
+    `maxParallel: ${maxParallel}
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`,
+  );
+  git(r, "add", "-A");
+  git(r, "commit", "-q", "-m", "init");
+  return r;
+}
+
+function mgr(repo: string): JobManager {
+  const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 100 });
+  managers.push(m);
+  return m;
+}
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+async function until(cond: () => boolean, ms = 8000): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return cond();
+}
+
+beforeEach(() => {
+  for (const k of ENV_KEYS) saved[k] = process.env[k];
+  const home = mkdtempSync(join(tmpdir(), "th-home-"));
+  tmpDirs.push(home);
+  process.env.HARNESS_HOME = home;
+  process.env.HARNESS_CLAUDE_BIN = FAKE;
+  process.env.OPENCODE_API_KEY = TOKEN;
+  process.env.FAKE_MODE = "ok";
+  process.env.FAKE_SLEEP_SEC = "20";
+});
+
+afterEach(async () => {
+  const pids: number[] = [];
+  for (const m of managers) {
+    try {
+      for (const j of m.status()) if (j.pid) pids.push(j.pid);
+    } catch { /* ignore */ }
+  }
+  for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }
+  await until(() => pids.every((p) => !alive(p)), 3000);
+  managers = [];
+  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  for (const k of ENV_KEYS) {
+    if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+  }
+});
+
+describe("JobManager", { timeout: 30_000 }, () => {
+  it("dispatch -> wait -> result -> merge", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "make a file" });
+    expect(jobId).toMatch(/^\d{8}-\d{6}-[0-9a-f]{4}$/);
+    const w = await m.wait([jobId], 20);
+    expect(w.timedOut).toBe(false);
+    expect(w.jobs[0].state).toBe("done");
+    const res = m.result(jobId);
+    expect(res.diffStat).toMatch(/out-/);
+    expect(res.job.summary).toBeTruthy();
+    expect(res.job.costUsd).toBeCloseTo(0.0123);
+    expect(res.job.branch).toBe(`harness/${jobId}`);
+
+    const mr = await m.merge(jobId, "merge");
+    expect(mr.ok).toBe(true);
+    expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+    expect(existsSync(res.job.worktree)).toBe(false);
+    expect(m.status(jobId)[0].state).toBe("merged");
+    expect(git(repo, "branch", "--list", `harness/${jobId}`)).toContain(jobId);
+  });
+
+  it("maxParallel 1 queues the second job", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo(1);
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    expect(a.state).toBe("running");
+    expect(b.state).toBe("queued");
+    expect(m.status(b.jobId)[0].state).toBe("queued");
+    m.cancel(a.jobId);
+    m.tick();
+    expect(m.status(b.jobId)[0].state).toBe("running");
+  });
+
+  it("cancel kills the process group and keeps the worktree", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(job.pid).toBeTruthy();
+    const helperPidFile = join(job.worktree, "helper.pid");
+    expect(await until(() => existsSync(helperPidFile))).toBe(true);
+    const helperPid = Number(readFileSync(helperPidFile, "utf8"));
+    const c = m.cancel(jobId);
+    expect(c.state).toBe("cancelled");
+    expect(await until(() => !alive(job.pid!) && !alive(helperPid))).toBe(true);
+    expect(existsSync(job.worktree)).toBe(true);
+    expect(m.status(jobId)[0].state).toBe("cancelled");
+  });
+
+  it("failed helper -> failed with exitCode 3", async () => {
+    process.env.FAKE_MODE = "fail";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    expect(w.jobs[0].state).toBe("failed");
+    expect(w.jobs[0].exitCode).toBe(3);
+  });
+
+  it("conflicting merges: second is CONFLICT and main tree stays clean", async () => {
+    process.env.FAKE_MODE = "conflict";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    await m.wait([a.jobId, b.jobId], 20);
+    expect((await m.merge(a.jobId, "merge")).ok).toBe(true);
+    const r = await m.merge(b.jobId, "merge");
+    expect(r).toMatchObject({ ok: false, reason: "CONFLICT" });
+    expect((r as { conflicts?: string[] }).conflicts).toContain("shared.txt");
+    expect(git(repo, "status", "--porcelain", "--", ".", ":(exclude).harness").trim()).toBe("");
+    expect(m.status(b.jobId)[0].state).toBe("done");
+  });
+
+  it("dirty main tree -> DIRTY", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    await m.wait([jobId], 20);
+    writeFileSync(join(repo, "dirty.txt"), "uncommitted");
+    expect(await m.merge(jobId, "merge")).toMatchObject({ ok: false, reason: "DIRTY" });
+  });
+
+  it("merge of a non-done job -> NOT_DONE", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    expect(await m.merge(jobId, "squash")).toMatchObject({ ok: false, reason: "NOT_DONE" });
+  });
+
+  it("a new JobManager sees existing jobs", async () => {
+    const repo = makeRepo();
+    const { jobId } = await mgr(repo).dispatch({ role: "coder", task: "x" });
+    expect(mgr(repo).status().map((j) => j.id)).toContain(jobId);
+  });
+
+  it("vanished pid -> failed", () => {
+    const repo = makeRepo();
+    const id = "20260101-000000-abcd";
+    const dir = join(repo, ".harness", "jobs", id);
+    mkdirSync(dir, { recursive: true });
+    const dead = execFileSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" }).trim();
+    const job: Job = {
+      id, role: "coder", profileName: "go", task: "t", baseRef: "HEAD", branch: `harness/${id}`,
+      worktree: join(repo, ".harness", "worktrees", id), state: "running", pid: Number(dead),
+      createdAt: new Date().toISOString(), startedAt: new Date().toISOString(),
+    };
+    writeFileSync(join(dir, "job.json"), JSON.stringify(job));
+    const got = mgr(repo).status(id)[0];
+    expect(got.state).toBe("failed");
+    expect(got.error).toMatch(/vanished/);
+  });
+
+  it("task text reaches the helper verbatim and nothing is executed", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const task = 'say "hi"\nline2 $(touch pwned) `touch pwned2` ; touch pwned3';
+    const { jobId } = await m.dispatch({ role: "coder", task });
+    await m.wait([jobId], 20);
+    const job = m.status(jobId)[0];
+    expect(readFileSync(join(job.worktree, "prompt.txt"), "utf8")).toContain(task);
+    for (const f of ["pwned", "pwned2", "pwned3"]) {
+      expect(existsSync(join(repo, f))).toBe(false);
+      expect(existsSync(join(job.worktree, f))).toBe(false);
+      expect(existsSync(join(process.cwd(), f))).toBe(false);
+    }
+  });
+
+  it("missing OPENCODE_API_KEY -> MISSING_TOKEN, nothing left behind", async () => {
+    delete process.env.OPENCODE_API_KEY;
+    const repo = makeRepo();
+    const m = mgr(repo);
+    await expect(m.dispatch({ role: "coder", task: "x" })).rejects.toMatchObject({ code: "MISSING_TOKEN" });
+    expect(git(repo, "branch", "--list", "harness/*").trim()).toBe("");
+    const wts = join(repo, ".harness", "worktrees");
+    expect(!existsSync(wts) || readdirSync(wts).length === 0).toBe(true);
+    expect(m.status()).toEqual([]);
+  });
+
+  it("unknown role names the role and lists configured roles", async () => {
+    const m = mgr(makeRepo());
+    await expect(m.dispatch({ role: "nope", task: "x" })).rejects.toThrow(/nope.*coder/s);
+  });
+
+  it("setup failure marks the job failed with the error", async () => {
+    const repo = makeRepo();
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, readFileSync(cfg, "utf8") + "worktree:\n  setup: 'echo boom >&2; exit 4'\n");
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    expect(w.jobs[0].state).toBe("failed");
+    expect(w.jobs[0].error).toMatch(/setup/);
+  });
+
+  it("no token value is ever written under the job dir or HARNESS_HOME", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    await m.wait([jobId], 20);
+    const scan = (dir: string) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.isDirectory()) scan(p);
+        else expect(readFileSync(p, "utf8"), p).not.toContain(TOKEN);
+      }
+    };
+    scan(join(repo, ".harness", "jobs"));
+    scan(process.env.HARNESS_HOME!);
+  });
+
+  it("wait times out on a long job", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 1);
+    expect(w.timedOut).toBe(true);
+    expect(w.jobs[0].state).toBe("running");
+  });
+});
