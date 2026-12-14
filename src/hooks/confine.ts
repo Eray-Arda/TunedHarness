@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,20 +7,40 @@ export type ConfineDecision = { allow: true } | { allow: false; reason: string }
 
 const FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
-/** realpath of the nearest existing ancestor, with the non-existing tail re-appended. */
-function realResolve(p: string): string {
-  let cur = resolve(p);
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return join(realpathSync(cur), ...tail.reverse());
-    } catch {
-      const parent = dirname(cur);
-      if (parent === cur) return resolve(p);
-      tail.push(cur.slice(parent.length).replace(/^[\\/]+/, ""));
-      cur = parent;
+const MAX_HOPS = 40;
+
+/**
+ * Resolve a path component by component (lstat each), following symlinks and
+ * applying ".." after symlink resolution. Returns null (=> deny) on a symlink
+ * loop, hop overflow, or any error other than "does not exist".
+ */
+function resolveStrict(p: string): string | null {
+  const stack = (isAbsolute(p) ? p : resolve(p)).split(sep).reverse();
+  let cur: string = sep;
+  let hops = 0;
+  while (stack.length) {
+    const c = stack.pop()!;
+    if (c === "" || c === ".") continue;
+    if (c === "..") {
+      cur = dirname(cur);
+      continue;
     }
+    const next = join(cur, c);
+    try {
+      if (lstatSync(next).isSymbolicLink()) {
+        if (++hops > MAX_HOPS) return null;
+        const target = readlinkSync(next);
+        if (isAbsolute(target)) cur = sep;
+        stack.push(...target.split(sep).reverse());
+        continue;
+      }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+    }
+    cur = next;
   }
+  return cur;
 }
 
 export function confineDecision(input: {
@@ -33,8 +53,12 @@ export function confineDecision(input: {
   if (typeof raw !== "string" || raw === "") {
     return { allow: false, reason: `${input.toolName} has no file path; refusing (confined to ${input.worktree})` };
   }
-  const root = realResolve(input.worktree);
-  const target = realResolve(isAbsolute(raw) ? raw : join(root, raw));
+  const root = resolveStrict(input.worktree);
+  // Do not normalise lexically: ".." must be applied after symlink resolution.
+  const target = root === null ? null : resolveStrict(isAbsolute(raw) ? raw : root + sep + raw);
+  if (root === null || target === null) {
+    return { allow: false, reason: `Cannot resolve path safely: ${raw} (confined to ${input.worktree})` };
+  }
   const rel = relative(root, target);
   if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
     return { allow: false, reason: `Write outside the worktree is not allowed: ${raw} (confined to ${input.worktree})` };
@@ -69,6 +93,6 @@ export async function main(): Promise<void> {
   process.exit(0);
 }
 
-if (process.argv[1] && realResolve(process.argv[1]) === realResolve(fileURLToPath(import.meta.url))) {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   void main();
 }

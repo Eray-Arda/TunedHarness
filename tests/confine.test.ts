@@ -33,6 +33,24 @@ describe("confineDecision", () => {
     symlinkSync(outside, join(wt, "link"));
     expect(w(join(wt, "link", "f.txt")).allow).toBe(false);
   });
+  it("denies a dangling symlink pointing outside", () => {
+    symlinkSync(join(outside, "not-yet"), join(wt, "dangle"));
+    expect(w(join(wt, "dangle")).allow).toBe(false);
+  });
+  it("denies a symlink loop", () => {
+    symlinkSync(join(wt, "b"), join(wt, "a"));
+    symlinkSync(join(wt, "a"), join(wt, "b"));
+    expect(w(join(wt, "a")).allow).toBe(false);
+  });
+  it("applies .. after symlink resolution", () => {
+    symlinkSync(join(outside, "sub"), join(wt, "lnk"));
+    mkdirSync(join(outside, "sub"));
+    expect(w(wt + "/lnk/../x").allow).toBe(false);
+  });
+  it("allows a dangling symlink that stays inside", () => {
+    symlinkSync(join(wt, "later"), join(wt, "ok"));
+    expect(w(join(wt, "ok")).allow).toBe(true);
+  });
   it("covers Edit, MultiEdit and NotebookEdit (notebook_path)", () => {
     expect(w("/etc/x", "Edit").allow).toBe(false);
     expect(w("/etc/x", "MultiEdit").allow).toBe(false);
