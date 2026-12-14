@@ -1,0 +1,171 @@
+# TunedHarness
+
+A personal harness for coding jobs where one strong **orchestrator** plans and reviews, and cheap **helpers** do the bulk of the work in parallel.
+
+- The orchestrator is a Claude Code or Codex CLI session on your premium subscription.
+- Helpers are headless Claude Code processes (`claude -p`) pointed at a cheaper backend, by default [OpenCode Go](https://opencode.ai). Each helper runs in its own git worktree and branch (`harness/<jobId>`), so it never touches your working tree.
+- A small stdio MCP server (`harness-mcp`) gives the orchestrator seven tools: `dispatch`, `status`, `wait`, `result`, `merge`, `cancel`, `get_mode`. A user-only CLI (`harness`) sets up projects and switches mode.
+
+Full design: `docs/superpowers/specs/2026-12-15-tuned-harness-design.md`. Spike results: `spike/FINDINGS.md`.
+
+## Requirements
+
+Node >= 22, git, the `claude` CLI (helpers always run `claude -p`), and for the Codex host the `codex` CLI. An OpenCode Go key if you use the `opencode-go` backend.
+
+## Install
+
+```sh
+npm i && npm run build && npm link
+```
+
+`npm link` puts `harness`, `harness-mcp`, `harness-confine-hook` and `harness-runner` on your PATH. The project's `.mcp.json` launches `harness-mcp` by name, so it must be on PATH for the host that starts it.
+
+Put your OpenCode Go key in your shell profile (never in a file in a repo):
+
+```sh
+export OPENCODE_API_KEY=...
+```
+
+The key is passed to helpers through their process environment only. Nothing writes it to disk.
+
+## Set up a project
+
+```sh
+cd your-repo            # must be a git repo with at least one commit
+harness init
+```
+
+`harness init` writes `.harness/config.yaml`, adds `.harness/jobs/` and `.harness/worktrees/` to `.gitignore`, registers the server in `.mcp.json` (Claude Code) and `.codex/config.toml` (Codex), installs the orchestration instructions (`.claude/skills/orchestrate/SKILL.md` and a marked section in `AGENTS.md`), writes the host permission entries for the current mode, and, if `OPENCODE_API_KEY` is set, lists the live Go model ids. Commit `.harness/config.yaml`, `.mcp.json`, `AGENTS.md` and the skill as you like; `.claude/settings.local.json` is personal.
+
+Start the orchestrator in that repo:
+
+- Claude Code: `claude`. For phone access use `claude --rc` (Remote Control); approval prompts from supervised mode then appear on the phone.
+- Codex: `codex` (see the trust note below).
+
+Then ask for work in plain language; the orchestration instructions tell the orchestrator when to dispatch, how to split work, to read each diff before merging, and to respect the mode.
+
+## CLI
+
+```
+harness init                       set up this repo
+harness mode [supervised|autonomous]   show or set the mode
+harness status                     list jobs
+harness logs <jobId>               readable activity log of a job
+harness clean [--done]             remove worktrees/branches of finished jobs
+```
+
+`clean` removes merged, cancelled and failed jobs; without `--done` it also removes jobs that finished (`done`) but were not merged. If a worktree or branch cannot be removed, the job record is kept so you can retry.
+
+## Modes
+
+The mode is stored outside the repo (`$HARNESS_HOME/state/<repo>.json`, default `~/.harness`) and only the `harness mode` command can change it. No MCP tool can; the orchestrator can only read it (`get_mode`, and every response includes it).
+
+- **supervised** (default): `dispatch`, `merge` and `cancel` need your approval each time. `status`, `wait`, `result` and `get_mode` are always allowed.
+- **autonomous**: all harness tools are pre-approved; the orchestrator plans, dispatches, reviews and merges on its own.
+
+Enforcement is done by each host's own permission system:
+
+- Claude Code: `harness mode` edits only `permissions.allow` in `<repo>/.claude/settings.local.json` (entries `mcp__harness__*`). It never writes an `env` key there.
+- Codex: `harness mode` writes per-tool `approval_mode` (`approve` or `prompt`) under `[mcp_servers.harness.tools.<tool>]` in `<repo>/.codex/config.toml`, with `default_tools_approval_mode = "prompt"`.
+
+Caveats:
+
+- **Codex supervised mode assumes a normal approval policy.** If you run Codex with `--yolo`, `--dangerously-bypass-approvals-and-sandbox` or approval policy `never`, prompts are bypassed and supervised mode does not prompt.
+- **Codex project trust.** Codex reads `<repo>/.codex/config.toml` only for trusted projects. Trust the project when Codex asks, or add `[projects."<abs path>"]` with `trust_level = "trusted"` to `~/.codex/config.toml`. Until then Codex does not see the harness server at all.
+- **Keep host permission edits gated.** The orchestrator has file tools and could edit `.claude/settings.local.json` or `.codex/config.toml` itself, which would change its own approvals. Do not auto-approve edits to those files (or to `.harness/config.yaml`) in the host; the mode switch is only as strong as the host's own prompts for those paths.
+- The mode is read from the state file by the server, so a server started with a different `HARNESS_HOME` than your CLI reports a different mode (see Smoke test).
+
+## Config reference (`.harness/config.yaml`)
+
+```yaml
+maxParallel: 3              # extra jobs queue
+roles:                      # what the orchestrator asks for
+  coder:    { profile: go-glm }
+  explorer: { profile: go-minimax }
+  reviewer: { profile: go-kimi }
+profiles:                   # how a helper is run
+  go-glm:
+    backend: opencode-go    # opencode-go | anthropic | custom
+    model: glm-5.3
+  claude-sonnet:
+    backend: anthropic
+    model: sonnet
+  my-gateway:
+    backend: custom
+    model: some-model
+    baseUrl: https://example.com/anthropic
+    tokenEnv: MY_GATEWAY_KEY
+worktree:
+  setup: npm ci             # optional; run via `sh -c` inside each new worktree
+  link: [node_modules, .env]  # optional; gitignored paths symlinked from the main tree
+```
+
+- **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles.
+- **backends**:
+  - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
+  - `custom`: needs `baseUrl` and `tokenEnv` (the name of the env var holding the token).
+  - `anthropic`: uses your own Claude login and quota. It scrubs `ANTHROPIC_API_KEY` (and the other `ANTHROPIC_*` overrides) from the helper's environment, so it bills your Claude subscription, not an API key you happen to have exported. It is not in any default role.
+- A profile whose token variable is unset fails the dispatch immediately with a message naming the variable; no worktree or branch is left behind.
+- Model ids change over time. They live only in config; `harness init` prints the live list when the key is set.
+- The server writes per-profile helper settings to `$HARNESS_HOME/profiles/<name>.json` (no secrets) and gives non-`anthropic` helpers their own `CLAUDE_CONFIG_DIR` under `$HARNESS_HOME/claude-home/<name>/`, so helpers never see your Claude login and you never have to `/logout`.
+
+## How helpers run and what confines them
+
+Each job: create worktree `.harness/worktrees/<id>` on branch `harness/<id>` from `baseRef` (default `HEAD`), run `worktree.setup`, then run a detached `claude -p ... --permission-mode bypassPermissions` with cwd set to the worktree. Job state lives in `.harness/jobs/<id>/job.json` (plus `stream.jsonl`), so jobs survive host restarts and both hosts see the same jobs. Helpers auto-commit leftovers; `merge` refuses a dirty main tree or dirty helper worktree and aborts cleanly on conflict (the conflicting files are reported). After a merge the worktree is removed; the branch stays until `harness clean`.
+
+Helpers run with `bypassPermissions`, which is only acceptable because of two confinement layers:
+
+1. A `PreToolUse` hook (`harness-confine-hook`) denies Edit/Write/MultiEdit/NotebookEdit whose path resolves outside the worktree.
+2. Claude Code's OS sandbox for Bash (`failIfUnavailable`, no unsandboxed retry), whose default write scope is the worktree plus temp dirs.
+
+Limits you should know:
+
+- The hook is POSIX-oriented (path resolution assumes POSIX paths) and checks paths at call time, so there is a theoretical TOCTOU window (for example a symlink swapped between check and write).
+- The sandbox allows writes to temp dirs by design, and Claude Code documents sandboxing as not a hard security boundary. This stops an accidental or confused helper, not a determined attacker. The API token is in the helper's environment.
+- The hook runs outside the sandbox with your user's access; it ships with this package, so only run it from a build you trust.
+
+## Troubleshooting
+
+From the spike (`spike/FINDINGS.md`):
+
+- **401 from the wrong host / "Invalid bearer token"**: an inherited `ANTHROPIC_BASE_URL` beats the helper's settings. The runner already spawns helpers with a scrubbed environment; if you see this, you are running a custom `HARNESS_CLAUDE_BIN` or wrapper that re-exports it.
+- **No onboarding or trust prompt blocks a helper**: a fresh `CLAUDE_CONFIG_DIR` works headless; nothing needs pre-seeding.
+- **`unrecognized_model` line in helper stderr**: harmless telemetry. The helper settings pin every Claude model alias to the profile's model.
+- **Confinement tests in temp dirs are not blocked**: the sandbox allows temp dirs. Test under `$HOME`.
+
+Other:
+
+- **`harness-mcp: command not found` in the host**: run `npm link`, or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
+- **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not in the environment of the process that started the server. Hosts start the server from their own environment: start the host from a shell that has the variable. Codex in particular passes a restricted environment to MCP servers (see Smoke test); if the variable does not arrive, forward it in `.codex/config.toml` via the server's `env_vars` option (check the current Codex MCP docs; not verified here).
+- **Server in a non-git directory or a repo with no commits**: exits with a clear message; run it from a repo with at least one commit.
+- **Merge refused DIRTY**: commit or stash changes in the main tree, then retry.
+- **Codex does not see the harness tools**: the project is not trusted (see Modes).
+- **A job seems stuck**: `harness status`, `harness logs <id>`, or ask the orchestrator to `cancel` it.
+
+## Smoke test
+
+Run 2026-12-15 on macOS with `claude` 2.1.310 and `codex-cli` 0.175.0, in a throwaway repo under `$HOME` (not a temp dir, so confinement is observable). Binaries were reached through a scratch bin dir on PATH, `HARNESS_HOME` pointed at a scratch dir, and nothing global was installed or edited.
+
+| Step | Result |
+|---|---|
+| A. `harness init` (model probe on), `harness mode autonomous` | PASS. Live Go model list printed; `.mcp.json`, `.codex/config.toml`, permissions written. |
+| A. MCP client (SDK stdio) lists tools, `get_mode` | PASS. 7 tools; mode `autonomous`. |
+| A. Two parallel `coder` jobs (profile `go-glm`, model `glm-5.3`) plus a third confinement job | PASS. All three `done` (exit 0) in about 14 s total; per-job cost reported about $0.06-0.07. |
+| A. `result` + diff of job branch vs base | PASS. One-file diffs as requested. |
+| A. `merge` one job | PASS. `ok: true`, merge commit created; job state `merged`. |
+| A. `harness status`, `harness logs <id>`, `harness clean --done` | PASS. Clean removed the merged job's branch and job dir; unmerged `done` jobs were kept, as designed. |
+| A. Confinement: Write to `../outside-<rand>.txt` | PASS. Denied by the confine hook ("Write outside the worktree is not allowed"); file not created. |
+| A. Confinement: Bash `echo x > ../outside2-<rand>.txt` | PASS. `operation not permitted` from the sandbox; file not created. |
+| B. Claude host: `claude -p` orchestrator | NOT RUN. The `claude` CLI on the test machine had no login (`claude auth status`: not logged in; the run failed with "OAuth session expired" after 2 s), so the orchestrator could not start. The tools it would call were exercised in A through the same MCP server. Re-run by hand: `claude -p "Use the harness MCP tools to add src/hello.js via a coder helper, wait, read the diff, merge." --allowedTools "mcp__harness__*" --max-turns 12`. |
+| C. Codex host: one `codex exec` run | PASS (partial). With project trust passed per run (`-c 'projects={"<repo>"={trust_level="trusted"}}'`, no edit to `~/.codex`), Codex loaded `.codex/config.toml` with no config error (the per-tool `approval_mode` keys were accepted), saw the harness server, and called `get_mode` and `status` successfully in 11 s. A dispatch from Codex was not run. |
+
+Finding from C: Codex passed a restricted environment to the MCP server. The server did not see the smoke test's custom `HARNESS_HOME` and reported the default mode (`supervised`) while the CLI, using the custom home, said `autonomous`. In normal use (default `~/.harness`) both agree. The same restriction may keep `OPENCODE_API_KEY` from reaching the server under Codex; see Troubleshooting.
+
+Manual checklist for a fresh setup:
+
+1. `harness init`, then `harness mode autonomous`.
+2. In the host, ask for two small independent tasks; confirm two jobs run in parallel (`harness status`).
+3. Confirm the orchestrator reads each diff and then merges one.
+4. `harness logs <id>` shows the helper's tool calls; `harness clean --done` removes finished jobs.
+5. Optional: ask a helper to write `../outside.txt` with Write and with Bash; both must be denied.
+6. `harness mode supervised`; confirm the host now prompts on `dispatch` and `merge`.
