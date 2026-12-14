@@ -189,7 +189,7 @@ describe("buildHelperLaunch", () => {
     expect(s.json.sandbox.network).toEqual({ allowedDomains: [], strictAllowlist: true });
     expect(disallowedOf(l).split(",")).toContain("WebFetch");
     expect(disallowedOf(l).split(",")).toContain("WebSearch");
-    expect(l.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
+    expect(l.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
   });
 
   it("helper allowedDomains and web: true", () => {

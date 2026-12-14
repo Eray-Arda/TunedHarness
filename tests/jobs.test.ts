@@ -388,6 +388,23 @@ worktree:
     writeFileSync(cfg, readFileSync(cfg, "utf8") + `helper:\n  timeoutMinutes: ${minutes}\n`);
   }
 
+  it("a helper that does not start in bypassPermissions fails fast", async () => {
+    process.env.FAKE_MODE = "default-mode";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error).toContain("permission mode 'default'");
+  });
+
+  it("records how many tool calls were denied", async () => {
+    process.env.FAKE_MODE = "denied";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.permissionDenials).toBe(2);
+  });
+
   it("result event with is_error marks the job failed even on exit 0, and commits leftovers", async () => {
     process.env.FAKE_MODE = "error-result";
     const repo = makeRepo();

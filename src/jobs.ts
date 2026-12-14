@@ -32,6 +32,8 @@ export interface Job {
   lastActivity?: string;
   costUsd?: number;
   tokens?: { input: number; output: number; cacheRead: number };
+  /** Tool calls the helper was refused; above zero, its work is probably incomplete. */
+  permissionDenials?: number;
 }
 
 const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];

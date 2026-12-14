@@ -20,7 +20,19 @@ const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const git = (...a) => execFileSync("git", a, { cwd, stdio: "ignore" });
 const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 7 };
 
-emit({ type: "system", subtype: "init" });
+if (mode === "default-mode") {
+  emit({ type: "system", subtype: "init", permissionMode: "default" });
+  await new Promise((r) => setTimeout(r, 30_000));
+}
+emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions" });
+
+if (mode === "denied") {
+  emit({
+    type: "result", subtype: "success", result: "could not do it",
+    permission_denials: [{ tool_name: "Edit" }, { tool_name: "Bash" }],
+  });
+  process.exit(0);
+}
 
 if (mode === "fail") {
   process.stderr.write("fake failure\n");

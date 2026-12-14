@@ -51,6 +51,8 @@ const SCRUBBED = [
   "ANTHROPIC_CUSTOM_HEADERS",
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_VERTEX",
+  // Silently drops a headless helper out of bypassPermissions; sandbox.credentials hides the keys instead.
+  "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
 ];
 
 function confineHookCommand(): string {
@@ -79,7 +81,6 @@ export function buildHelperLaunch(input: {
     env[k] = v;
   }
   env.HARNESS_WORKTREE = worktree;
-  env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1";
 
   let baseUrl: string | undefined;
   if (profile.backend !== "anthropic") {

@@ -130,6 +130,8 @@ async function main(): Promise<void> {
     let lastFlush = 0;
     let buf = "";
     let timedOut = false;
+    let wrongMode: string | undefined;
+    let permissionDenials = 0;
 
     const timeoutMs = cfg.helper.timeoutMinutes * 60_000;
     let killTimer: NodeJS.Timeout | undefined;
@@ -149,7 +151,14 @@ async function main(): Promise<void> {
       try { ev = JSON.parse(line); } catch { return; }
       const act = describeEvent(ev);
       if (act) lastActivity = act;
+      // Without bypassPermissions a headless helper is refused every edit and command: stop it at once.
+      if (ev.type === "system" && ev.subtype === "init" && typeof ev.permissionMode === "string"
+        && ev.permissionMode !== "bypassPermissions") {
+        wrongMode = ev.permissionMode;
+        child.kill("SIGTERM");
+      }
       if (ev.type === "result") {
+        if (Array.isArray(ev.permission_denials)) permissionDenials = ev.permission_denials.length;
         if (typeof ev.result === "string") {
           summary = ev.result;
           resultText = ev.result;
@@ -207,11 +216,19 @@ async function main(): Promise<void> {
       ...(summary !== undefined ? { summary } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),
       ...(tokens !== undefined ? { tokens } : {}),
+      ...(permissionDenials > 0 ? { permissionDenials } : {}),
       ...(lastActivity !== undefined ? { lastActivity } : {}),
     };
     const detail = { subtype: resultSubtype, text: resultText };
 
-    if (timedOut) {
+    if (wrongMode !== undefined) {
+      finish({
+        ...base,
+        state: "failed",
+        error: `helper started in permission mode '${wrongMode}', not bypassPermissions; `
+          + "a setting or environment variable is overriding the launch flags",
+      });
+    } else if (timedOut) {
       commitLeftoversQuietly(job.worktree);
       finish({
         ...base,
