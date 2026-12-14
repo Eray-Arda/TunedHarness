@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { Command } from "commander";
 import { parse, stringify } from "smol-toml";
-import { DEFAULT_CONFIG_YAML } from "./config.js";
+import { DEFAULT_CONFIG_YAML, loadConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import { type Job, JobManager, jobsDir, readJob } from "./jobs.js";
@@ -59,7 +59,25 @@ function writeCodexServer(root: string): void {
   if (existsSync(file)) cfg = parse(readFileSync(file, "utf8"));
   cfg.mcp_servers ??= {};
   cfg.mcp_servers.harness ??= {};
-  cfg.mcp_servers.harness.command = "harness-mcp";
+  const server = cfg.mcp_servers.harness;
+  server.command = "harness-mcp";
+  // Codex gives MCP servers a restricted env; forward these by NAME (never values).
+  let tokenEnvs: string[] = [];
+  try {
+    tokenEnvs = Object.values(loadConfig(root).profiles)
+      .map((p) => p.tokenEnv)
+      .filter((x): x is string => typeof x === "string");
+  } catch { /* config missing or invalid: forward the defaults only */ }
+  const existing: unknown[] = Array.isArray(server.env_vars) ? server.env_vars : [];
+  const nameOf = (e: any): string | undefined => (typeof e === "string" ? e : typeof e?.name === "string" ? e.name : undefined);
+  const seen = new Set(existing.map(nameOf).filter((n): n is string => !!n));
+  const merged = [...existing];
+  for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", ...tokenEnvs]) {
+    if (!seen.has(n)) { seen.add(n); merged.push(n); }
+  }
+  server.env_vars = merged;
+  // The default 60 s tool timeout is shorter than `wait` (default 300 s, max 600 s).
+  server.tool_timeout_sec = 660;
   writeIfChanged(file, stringify(cfg) + "\n");
 }
 
@@ -126,6 +144,22 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   await probeModels(out);
 }
 
+/** The committed project settings can open the harness tools regardless of mode. */
+function warnProjectAllows(root: string, out: Out): void {
+  const file = join(root, ".claude", "settings.json");
+  let allow: unknown[] = [];
+  try {
+    const a = JSON.parse(readFileSync(file, "utf8"))?.permissions?.allow;
+    if (Array.isArray(a)) allow = a;
+  } catch { return; }
+  const open = allow.filter(
+    (e): e is string => e === "mcp__harness" || e === "mcp__harness__dispatch" || e === "mcp__harness__merge",
+  );
+  if (open.length > 0) {
+    out(`Warning: ${file} allows ${open.join(", ")}. Project settings apply in every mode, so supervised mode will not prompt for these. Remove them there.`);
+  }
+}
+
 export async function modeCmd(cwd: string, arg: string | undefined, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
   if (arg === undefined) {
@@ -140,6 +174,7 @@ export async function modeCmd(cwd: string, arg: string | undefined, out: Out = c
   applyClaudePermissions(root, mode);
   const { perTool } = applyCodexPermissions(root, mode);
   out(`Mode set to ${mode}.`);
+  warnProjectAllows(root, out);
   if (!perTool) {
     out("Caveat: this Codex version has no per-tool MCP approval; Codex will prompt for every harness tool regardless of mode.");
   }

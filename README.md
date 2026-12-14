@@ -35,7 +35,7 @@ cd your-repo            # must be a git repo with at least one commit
 harness init
 ```
 
-`harness init` writes `.harness/config.yaml`, adds `.harness/jobs/` and `.harness/worktrees/` to `.gitignore`, registers the server in `.mcp.json` (Claude Code) and `.codex/config.toml` (Codex), installs the orchestration instructions (`.claude/skills/orchestrate/SKILL.md` and a marked section in `AGENTS.md`), writes the host permission entries for the current mode, and, if `OPENCODE_API_KEY` is set, lists the live Go model ids. Commit `.harness/config.yaml`, `.mcp.json`, `AGENTS.md` and the skill as you like; `.claude/settings.local.json` is personal.
+`harness init` writes `.harness/config.yaml`, adds `.harness/jobs/` and `.harness/worktrees/` to `.gitignore`, registers the server in `.mcp.json` (Claude Code) and `.codex/config.toml` (Codex), installs the orchestration instructions (`.claude/skills/orchestrate/SKILL.md` and a marked section in `AGENTS.md`), writes the host permission entries for the current mode, and, if `OPENCODE_API_KEY` is set, lists the live Go model ids. Commit `.harness/config.yaml`, `.mcp.json`, `AGENTS.md` and the skill as you like; `.claude/settings.local.json` is personal. `.codex/config.toml` holds your current mode's approvals (and the Codex server entry), so keep it personal too: do not commit it, or gitignore it yourself. `harness init` does not touch `.gitignore` for it.
 
 Start the orchestrator in that repo:
 
@@ -104,7 +104,8 @@ worktree:
 - **backends**:
   - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
   - `custom`: needs `baseUrl` and `tokenEnv` (the name of the env var holding the token).
-  - `anthropic`: uses your own Claude login and quota. It scrubs `ANTHROPIC_API_KEY` (and the other `ANTHROPIC_*` overrides) from the helper's environment, so it bills your Claude subscription, not an API key you happen to have exported. It is not in any default role.
+  - `anthropic`: uses your own Claude login and quota. It scrubs `ANTHROPIC_API_KEY` from the helper's environment, so it bills your Claude subscription, not an API key you happen to have exported. It is not in any default role.
+- For every backend, the helper's environment has exactly these inherited variables removed: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and every `ANTHROPIC_DEFAULT_*_MODEL`. Everything else is inherited. Non-`anthropic` backends then set their own base URL, token and config dir.
 - A profile whose token variable is unset fails the dispatch immediately with a message naming the variable; no worktree or branch is left behind.
 - Model ids change over time. They live only in config; `harness init` prints the live list when the key is set.
 - The server writes per-profile helper settings to `$HARNESS_HOME/profiles/<name>.json` (no secrets) and gives non-`anthropic` helpers their own `CLAUDE_CONFIG_DIR` under `$HARNESS_HOME/claude-home/<name>/`, so helpers never see your Claude login and you never have to `/logout`.
@@ -122,6 +123,7 @@ Limits you should know:
 
 - The hook is POSIX-oriented (path resolution assumes POSIX paths) and checks paths at call time, so there is a theoretical TOCTOU window (for example a symlink swapped between check and write).
 - The sandbox allows writes to temp dirs by design, and Claude Code documents sandboxing as not a hard security boundary. This stops an accidental or confused helper, not a determined attacker. The API token is in the helper's environment.
+- Worktrees share the main repo's `.git` directory, so a helper can write there (hooks, `.git/config`). v1 trusts helpers with this; review diffs and do not run helpers on repos where that matters.
 - The hook runs outside the sandbox with your user's access; it ships with this package, so only run it from a build you trust.
 
 ## Troubleshooting
@@ -136,7 +138,7 @@ From the spike (`spike/FINDINGS.md`):
 Other:
 
 - **`harness-mcp: command not found` in the host**: run `npm link`, or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
-- **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not in the environment of the process that started the server. Hosts start the server from their own environment: start the host from a shell that has the variable. Codex in particular passes a restricted environment to MCP servers (see Smoke test); if the variable does not arrive, forward it in `.codex/config.toml` via the server's `env_vars` option (check the current Codex MCP docs; not verified here).
+- **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not in the environment of the process that started the server. Hosts start the server from their own environment: start the host from a shell that has the variable. Codex in particular passes a restricted environment to MCP servers (see Smoke test); `harness init` writes `env_vars = ["OPENCODE_API_KEY", "HARNESS_HOME", ...]` (variable names only, never values) and `tool_timeout_sec = 660` under `[mcp_servers.harness]` in `.codex/config.toml`, so Codex forwards those variables from its own environment and does not cut `wait` off at its 60 s default. It also adds the `tokenEnv` of every custom profile; after adding a custom profile, re-run `harness init`. Existing `env_vars` entries are kept.
 - **Server in a non-git directory or a repo with no commits**: exits with a clear message; run it from a repo with at least one commit.
 - **Merge refused DIRTY**: commit or stash changes in the main tree, then retry.
 - **Codex does not see the harness tools**: the project is not trusted (see Modes).

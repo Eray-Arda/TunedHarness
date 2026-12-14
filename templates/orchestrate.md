@@ -17,6 +17,8 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
 
 ## Roles
 
+The roles below are the usual ones. Roles are whatever `.harness/config.yaml` defines; a dispatch error lists them.
+
 - `explorer`: reading, searching, summarising code. Read-only questions.
 - `coder`: making changes in a worktree.
 - `reviewer`: a second look at a branch or diff.

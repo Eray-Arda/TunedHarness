@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parse } from "smol-toml";
 import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd } from "../src/cli.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -134,6 +135,59 @@ describe("init", () => {
     const r = makeRepo();
     await initCmd(r, out);
     expect(text()).toContain("OPENCODE_API_KEY");
+  });
+});
+
+describe("init: codex server entry", () => {
+  const codexCfg = (r: string): any => parse(readFileSync(join(r, ".codex/config.toml"), "utf8"));
+  it("forwards env var names (no secrets), sets tool_timeout_sec, merges and dedupes across re-runs", async () => {
+    process.env.OPENCODE_API_KEY = "sk-secret-VALUE";
+    const r = makeRepo();
+    mkdirSync(join(r, ".codex"));
+    writeFileSync(
+      join(r, ".codex/config.toml"),
+      '[mcp_servers.harness]\ncommand = "harness-mcp"\nenv_vars = ["MY_OWN", "HARNESS_HOME", { name = "X", source = "remote" }]\n',
+    );
+    mkdirSync(join(r, ".harness"), { recursive: true });
+    writeFileSync(
+      join(r, ".harness/config.yaml"),
+      `roles:
+  coder: { profile: c }
+profiles:
+  c: { backend: custom, model: m, baseUrl: "https://x.example", tokenEnv: MY_CUSTOM_TOKEN }
+  d: { backend: custom, model: m, baseUrl: "https://x.example", tokenEnv: OPENCODE_API_KEY }
+`,
+    );
+    await initCmd(r, out);
+    await initCmd(r, out);
+    const h = codexCfg(r).mcp_servers.harness;
+    expect(h.tool_timeout_sec).toBe(660);
+    const names = h.env_vars.map((e: any) => (typeof e === "string" ? e : e.name));
+    for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", "MY_OWN", "MY_CUSTOM_TOKEN", "X"]) {
+      expect(names.filter((x: string) => x === n)).toHaveLength(1);
+    }
+    expect(h.env_vars).toContainEqual({ name: "X", source: "remote" });
+    const raw = readFileSync(join(r, ".codex/config.toml"), "utf8");
+    expect(raw).not.toContain("sk-secret-VALUE");
+    expect(h.env).toBeUndefined();
+  });
+});
+
+describe("mode warnings", () => {
+  it("warns when committed .claude/settings.json allows mcp__harness", async () => {
+    const r = makeRepo();
+    mkdirSync(join(r, ".claude"));
+    writeFileSync(join(r, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["mcp__harness__merge"] } }));
+    await modeCmd(r, "supervised", out);
+    expect(text()).toMatch(/settings\.json.*allows/s);
+    lines = [];
+    writeFileSync(join(r, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["mcp__harness"] } }));
+    await modeCmd(r, "supervised", out);
+    expect(text()).toMatch(/settings\.json.*allows/s);
+    lines = [];
+    writeFileSync(join(r, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["mcp__harness__status"] } }));
+    await modeCmd(r, "supervised", out);
+    expect(text()).not.toMatch(/allows/);
   });
 });
 
