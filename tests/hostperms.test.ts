@@ -43,6 +43,18 @@ describe("applyClaudePermissions", () => {
     expect(s.permissions.deny).toEqual(["X"]);
     expect("env" in s).toBe(false);
   });
+  it("supervised drops a bare mcp__harness entry and tolerates non-string entries", () => {
+    const r = mkRepo();
+    mkdirSync(join(r, ".claude"));
+    const obj = { weird: true };
+    writeFileSync(claudeFile(r), JSON.stringify({ permissions: { allow: ["mcp__harness", "mcp__harness__dispatch", "mcp__other", obj] } }));
+    applyClaudePermissions(r, "supervised");
+    const a = readClaude(r).permissions.allow;
+    expect(a).not.toContain("mcp__harness");
+    expect(a).not.toContain("mcp__harness__dispatch");
+    expect(a).toContain("mcp__other");
+    expect(a).toContainEqual(obj);
+  });
   it("does not duplicate entries on repeat", () => {
     const r = mkRepo();
     applyClaudePermissions(r, "autonomous");

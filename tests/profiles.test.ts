@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildHelperLaunch, HELPER_PREAMBLE } from "../src/profiles.js";
@@ -98,10 +98,13 @@ describe("buildHelperLaunch", () => {
         CLAUDE_CONFIG_DIR: "/somewhere",
         ANTHROPIC_DEFAULT_OPUS_MODEL: "x",
         ANTHROPIC_SMALL_FAST_MODEL: "y",
+        ANTHROPIC_CUSTOM_HEADERS: "x-evil: 1",
+        CLAUDE_CODE_USE_BEDROCK: "1",
+        CLAUDE_CODE_USE_VERTEX: "1",
         PATH: "/usr/bin",
       },
     );
-    for (const k of ["CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
+    for (const k of ["ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
       expect(l.env[k]).toBeUndefined();
     expect(l.env.PATH).toBe("/usr/bin");
     const s = settingsOf(l);
@@ -113,6 +116,21 @@ describe("buildHelperLaunch", () => {
   it("opencode-go overrides an inherited evil base URL", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k", ANTHROPIC_BASE_URL: "https://evil" });
     expect(l.env.ANTHROPIC_BASE_URL).toBe(GO);
+  });
+
+  it("scrubs provider-switching vars for non-anthropic backends too", () => {
+    const l = build(goProfile, {
+      OPENCODE_API_KEY: "k", ANTHROPIC_CUSTOM_HEADERS: "h: 1", CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_USE_VERTEX: "1",
+    });
+    for (const k of ["ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"])
+      expect(l.env[k]).toBeUndefined();
+  });
+
+  it("settings file is written atomically (no temp leftovers) with identical content on rewrite", () => {
+    const a = settingsOf(build(goProfile, { OPENCODE_API_KEY: "k" }));
+    const b = settingsOf(build(goProfile, { OPENCODE_API_KEY: "k" }));
+    expect(b.text).toBe(a.text);
+    expect(readdirSync(join(home, "profiles"))).toEqual(["p1.json"]);
   });
 
   it("custom: baseUrl and tokenEnv", () => {

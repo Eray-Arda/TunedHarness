@@ -53,6 +53,10 @@ export function confineDecision(input: {
   if (typeof raw !== "string" || raw === "") {
     return { allow: false, reason: `${input.toolName} has no file path; refusing (confined to ${input.worktree})` };
   }
+  // Host file tools may expand "~"; we would otherwise treat it as a relative name.
+  if (raw.startsWith("~")) {
+    return { allow: false, reason: `Paths starting with ~ are not allowed: ${raw} (confined to ${input.worktree})` };
+  }
   const root = resolveStrict(input.worktree);
   // Do not normalise lexically: ".." must be applied after symlink resolution.
   const target = root === null ? null : resolveStrict(isAbsolute(raw) ? raw : root + sep + raw);

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Profile } from "./config.js";
@@ -28,6 +28,9 @@ const SCRUBBED = [
   "ANTHROPIC_API_KEY",
   "CLAUDE_CONFIG_DIR",
   "ANTHROPIC_SMALL_FAST_MODEL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
 ];
 
 function confineHookCommand(): string {
@@ -99,7 +102,10 @@ export function buildHelperLaunch(input: {
   const profilesDir = join(home, "profiles");
   mkdirSync(profilesDir, { recursive: true });
   const settingsFile = join(profilesDir, `${profileName}.json`);
-  writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + "\n");
+  // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
+  const tmpFile = `${settingsFile}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpFile, JSON.stringify(settings, null, 2) + "\n");
+  renameSync(tmpFile, settingsFile);
 
   return {
     bin: input.env.HARNESS_CLAUDE_BIN ?? "claude",

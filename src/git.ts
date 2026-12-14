@@ -79,7 +79,7 @@ export function diffStat(wtPath: string, baseRef: string): string {
 }
 
 export function isDirty(repoRoot: string): boolean {
-  const out = git(repoRoot, ["status", "--porcelain", "--", ".", ":(exclude).harness"]);
+  const out = git(repoRoot, ["status", "--porcelain", "--", ".", ":(exclude).harness/jobs", ":(exclude).harness/worktrees"]);
   return out.trim().length > 0;
 }
 

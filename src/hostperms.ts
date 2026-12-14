@@ -20,7 +20,9 @@ export function applyClaudePermissions(repoRoot: string, mode: Mode): void {
   const file = join(dir, "settings.local.json");
   const settings = readJson(file);
   const permissions = (settings.permissions ??= {});
-  const kept = ((permissions.allow ?? []) as string[]).filter((e) => !e.startsWith(PREFIX));
+  const kept = ((permissions.allow ?? []) as unknown[]).filter(
+    (e) => typeof e !== "string" || (e !== "mcp__harness" && !e.startsWith(PREFIX)),
+  );
   const tools = mode === "autonomous" ? HARNESS_TOOLS : ALWAYS_ALLOWED;
   permissions.allow = [...kept, ...tools.map((t) => PREFIX + t)];
   mkdirSync(dir, { recursive: true });

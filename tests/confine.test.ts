@@ -21,6 +21,12 @@ describe("confineDecision", () => {
     expect(w(join(wt, "a.ts")).allow).toBe(true);
     expect(w(join(wt, "new", "deep", "a.ts")).allow).toBe(true);
   });
+  it("denies paths starting with ~ (host tools may expand them)", () => {
+    expect(w("~/.zshrc").allow).toBe(false);
+    expect(w("~").allow).toBe(false);
+    expect(w("~user/x").allow).toBe(false);
+    expect(w(join(wt, "~notme")).allow).toBe(true);
+  });
   it("denies .. escape", () => {
     expect(w(join(wt, "..", "x")).allow).toBe(false);
   });

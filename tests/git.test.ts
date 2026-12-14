@@ -119,6 +119,28 @@ describe.each([["repo"], ["repo with space"]])("git ops (%s)", (name) => {
     });
   }
 
+  it("uncommitted .harness/config.yaml edit counts as dirty and survives", () => {
+    const r = initRepo(name);
+    mkdirSync(join(r, ".harness"));
+    writeFileSync(join(r, ".harness", "config.yaml"), "maxParallel: 1\n");
+    writeFileSync(join(r, ".gitignore"), ".harness/jobs/\n.harness/worktrees/\n");
+    git(r, "add", "-A");
+    git(r, "commit", "-q", "-m", "cfg");
+    const wt = createWorktree(r, "j1", "HEAD");
+    commitIn(wt.path, "a.txt", "theirs\n", "theirs");
+    writeFileSync(join(r, ".harness", "config.yaml"), "maxParallel: 9\n");
+    expect(() => mergeBranch(r, wt.branch, "merge"))
+      .toThrow(expect.objectContaining({ code: "DIRTY_TREE" }));
+    expect(readFileSync(join(r, ".harness", "config.yaml"), "utf8")).toBe("maxParallel: 9\n");
+  });
+
+  it("jobs/worktrees under .harness do not count as dirty", () => {
+    const r = initRepo(name);
+    mkdirSync(join(r, ".harness", "jobs", "x"), { recursive: true });
+    writeFileSync(join(r, ".harness", "jobs", "x", "job.json"), "{}");
+    expect(isDirty(r)).toBe(false);
+  });
+
   it("dirty tree is refused and user changes survive", () => {
     const r = initRepo(name);
     const wt = createWorktree(r, "j1", "HEAD");
