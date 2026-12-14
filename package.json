@@ -14,6 +14,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "postbuild": "chmod +x dist/cli.js dist/mcp.js dist/runner.js dist/hooks/confine.js 2>/dev/null || true",
     "test": "vitest run"
   },
   "dependencies": {

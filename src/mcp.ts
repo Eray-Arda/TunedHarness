@@ -1,0 +1,164 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { HarnessError } from "./errors.js";
+import { repoRootOf } from "./git.js";
+import { JobManager, type JobManagerOptions } from "./jobs.js";
+import { getMode } from "./state.js";
+
+type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+/** Helpers inherit the project's .mcp.json; inside a helper worktree the server must stay silent. */
+export function shouldRefuse(env: NodeJS.ProcessEnv): boolean {
+  return !!env.HARNESS_WORKTREE;
+}
+
+export function createServer(repoRoot: string, opts: JobManagerOptions = {}): McpServer {
+  const jobs = new JobManager(repoRoot, opts);
+  const server = new McpServer({ name: "harness", version: "0.1.0" });
+
+  const reply = (body: object, isError = false): ToolResult => ({
+    content: [{ type: "text", text: JSON.stringify({ ...body, mode: getMode(repoRoot) }, null, 2) }],
+    ...(isError ? { isError: true } : {}),
+  });
+  const run = (fn: () => object | Promise<object>) => async (): Promise<ToolResult> => {
+    try {
+      return reply(await fn());
+    } catch (e) {
+      if (e instanceof HarnessError) return reply({ code: e.code, message: e.message }, true);
+      return reply({ message: e instanceof Error ? e.message : String(e) }, true);
+    }
+  };
+  const runWith = <A>(fn: (a: A) => object | Promise<object>) => (a: A) => run(() => fn(a))();
+
+  server.registerTool(
+    "dispatch",
+    {
+      description:
+        "Start a helper on a task. Returns IMMEDIATELY with a jobId; the helper (a headless Claude Code on the role's " +
+        "configured model) runs in the background in its own isolated git worktree and branch, so it never touches your " +
+        "working tree. Dispatch several independent tasks to run them in parallel (extra jobs queue past maxParallel). " +
+        "Next: call `wait` with the jobId(s), then `result`, and READ the diff before calling `merge`. " +
+        "Give the helper a self-contained task; it cannot see this conversation. " +
+        "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD.",
+      inputSchema: {
+        role: z.string().describe("Role name from .harness/config.yaml, e.g. 'coder'."),
+        task: z.string().describe("Complete, self-contained instructions for the helper."),
+        baseRef: z.string().optional().describe("Git ref to branch the worktree from. Default HEAD."),
+      },
+    },
+    runWith(async (a: { role: string; task: string; baseRef?: string }) => jobs.dispatch(a)),
+  );
+
+  server.registerTool(
+    "status",
+    {
+      description:
+        "Show the state (queued, running, done, failed, cancelled, merged) of one job, or of all jobs when jobId is omitted. " +
+        "Returns immediately; use `wait` to block until jobs finish.",
+      inputSchema: { jobId: z.string().optional().describe("A single job id; omit for all jobs.") },
+    },
+    runWith(async (a: { jobId?: string }) => ({ jobs: jobs.status(a.jobId) })),
+  );
+
+  server.registerTool(
+    "wait",
+    {
+      description:
+        "Block until all the given jobs reach a final state or timeoutSec elapses (default 300, max 600). " +
+        "Returns the jobs and `timedOut`; if timedOut is true the jobs are still running, so call `wait` again. " +
+        "After they finish, call `result` for each job.",
+      inputSchema: {
+        jobIds: z.array(z.string()).min(1).describe("Job ids returned by dispatch."),
+        timeoutSec: z.number().int().min(1).max(600).default(300).describe("Seconds to wait, 1-600."),
+      },
+    },
+    runWith(async (a: { jobIds: string[]; timeoutSec: number }) => jobs.wait(a.jobIds, a.timeoutSec)),
+  );
+
+  server.registerTool(
+    "result",
+    {
+      description:
+        "Get a finished job's summary, cost and a diff stat of what it changed on its branch. " +
+        "READ and review the actual changes (inspect the branch `harness/<jobId>` or its worktree) before calling `merge`; " +
+        "never merge on the summary alone. A failed job reports its error here.",
+      inputSchema: { jobId: z.string().describe("Job id.") },
+    },
+    runWith(async (a: { jobId: string }) => jobs.result(a.jobId)),
+  );
+
+  server.registerTool(
+    "merge",
+    {
+      description:
+        "Merge a reviewed, done job's branch into the main working tree (strategy 'merge' or 'squash'). " +
+        "Only call after reading the diff from `result`. The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +
+        "reason DIRTY means the main working tree has uncommitted changes (commit or stash them, then retry); " +
+        "WORKTREE_DIRTY means the helper left uncommitted changes in its worktree; " +
+        "CONFLICT means the branch conflicts with the current tree (the conflicting files are listed; the tree is left clean, so resolve by dispatching a follow-up task or merging by hand); " +
+        "NOT_DONE means the job has not finished successfully. On success returns the merge commit.",
+      inputSchema: {
+        jobId: z.string().describe("Job id."),
+        strategy: z.enum(["merge", "squash"]).default("merge").describe("How to integrate the branch."),
+      },
+    },
+    runWith(async (a: { jobId: string; strategy: "merge" | "squash" }) => jobs.merge(a.jobId, a.strategy)),
+  );
+
+  server.registerTool(
+    "cancel",
+    {
+      description:
+        "Stop a queued or running job (kills the helper). Has no effect on jobs that already finished. Returns the job.",
+      inputSchema: { jobId: z.string().describe("Job id.") },
+    },
+    runWith(async (a: { jobId: string }) => ({ job: jobs.cancel(a.jobId) })),
+  );
+
+  server.registerTool(
+    "get_mode",
+    {
+      description:
+        "Report the current mode, 'supervised' or 'autonomous'. The mode is decided by the user outside this conversation " +
+        "and cannot be changed by any tool; every tool response also includes it. It governs how much the host asks the user to approve before harness tools run.",
+      inputSchema: {},
+    },
+    run(() => ({})),
+  );
+
+  return server;
+}
+
+async function main(): Promise<void> {
+  if (shouldRefuse(process.env)) {
+    process.stderr.write("harness-mcp: running inside a helper worktree (HARNESS_WORKTREE set); serving no tools.\n");
+    return;
+  }
+  let root: string;
+  try {
+    root = repoRootOf(process.cwd());
+  } catch (e) {
+    process.stderr.write(`harness-mcp: ${e instanceof Error ? e.message : String(e)}\n`);
+    process.exit(1);
+  }
+  await createServer(root).connect(new StdioServerTransport());
+}
+
+function isEntry(): boolean {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntry()) {
+  main().catch((e) => {
+    process.stderr.write(`harness-mcp: ${e instanceof Error ? e.message : String(e)}\n`);
+    process.exit(1);
+  });
+}

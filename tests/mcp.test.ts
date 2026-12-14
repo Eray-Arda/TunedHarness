@@ -1,0 +1,201 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createServer, shouldRefuse } from "../src/mcp.js";
+import { setMode } from "../src/state.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const FAKE = join(ROOT, "tests", "fixtures", "fake-claude.mjs");
+
+let tmpDirs: string[] = [];
+const saved: Record<string, string | undefined> = {};
+const ENV_KEYS = ["FAKE_SIDE_DIR", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC"];
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function makeRepo(): string {
+  const d = mkdtempSync(join(tmpdir(), "th-mcp-"));
+  tmpDirs.push(d);
+  const repo = join(d, "my repo");
+  mkdirSync(repo);
+  const r = realpathSync(repo);
+  git(r, "init", "-q", "-b", "main");
+  git(r, "config", "user.name", "T");
+  git(r, "config", "user.email", "t@example.com");
+  git(r, "config", "commit.gpgsign", "false");
+  writeFileSync(join(r, ".gitignore"), ".harness/\n");
+  mkdirSync(join(r, ".harness"));
+  writeFileSync(
+    join(r, ".harness", "config.yaml"),
+    `roles:\n  coder: { profile: go }\nprofiles:\n  go: { backend: opencode-go, model: m1 }\n`,
+  );
+  git(r, "add", "-A");
+  git(r, "commit", "-q", "-m", "init");
+  return r;
+}
+
+async function connect(repo: string) {
+  const server = createServer(repo, { runnerPath: join(ROOT, "dist", "runner.js"), pollMs: 100 });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "0" });
+  await Promise.all([server.connect(a), client.connect(b)]);
+  return client;
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
+  const res = (await client.callTool({ name, arguments: args })) as {
+    isError?: boolean; content: { type: string; text: string }[];
+  };
+  return { isError: res.isError, data: JSON.parse(res.content[0].text) };
+}
+
+beforeEach(() => {
+  for (const k of ENV_KEYS) saved[k] = process.env[k];
+  const home = mkdtempSync(join(tmpdir(), "th-home-"));
+  tmpDirs.push(home);
+  process.env.HARNESS_HOME = home;
+  process.env.HARNESS_CLAUDE_BIN = FAKE;
+  process.env.OPENCODE_API_KEY = "sk-dummy";
+  process.env.FAKE_SIDE_DIR = join(home, "side");
+  process.env.FAKE_MODE = "ok";
+});
+
+afterEach(() => {
+  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  for (const k of ENV_KEYS) {
+    if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+  }
+});
+
+describe("mcp server", { timeout: 30_000 }, () => {
+  it("lists exactly the 7 tools, no set_mode, with orchestrator guidance", async () => {
+    const client = await connect(makeRepo());
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual(
+      ["cancel", "dispatch", "get_mode", "merge", "result", "status", "wait"],
+    );
+    const desc = (n: string) => tools.find((t) => t.name === n)!.description ?? "";
+    expect(desc("dispatch")).toMatch(/immediately/i);
+    expect(desc("dispatch")).toMatch(/worktree/i);
+    expect(desc("dispatch")).toMatch(/wait/);
+    expect(desc("result")).toMatch(/read/i);
+    expect(desc("merge")).toMatch(/refus/i);
+    expect(desc("get_mode")).toMatch(/user/i);
+  });
+
+  it("dispatch + wait + result + merge through the client; every response has mode", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const d = await call(client, "dispatch", { role: "coder", task: "make a file" });
+    expect(d.isError).toBeFalsy();
+    expect(d.data.mode).toBe("supervised");
+    const jobId = d.data.jobId as string;
+    expect(jobId).toBeTruthy();
+
+    const s = await call(client, "status", { jobId });
+    expect(s.data.mode).toBe("supervised");
+    expect(s.data.jobs).toHaveLength(1);
+
+    const w = await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(w.data.mode).toBe("supervised");
+    expect(w.data.timedOut).toBe(false);
+    expect(w.data.jobs[0].state).toBe("done");
+
+    const r = await call(client, "result", { jobId });
+    expect(r.data.mode).toBe("supervised");
+    expect(r.data.diffStat).toMatch(/out-/);
+    expect(r.data.job.summary).toBeTruthy();
+
+    const m = await call(client, "merge", { jobId });
+    expect(m.isError).toBeFalsy();
+    expect(m.data.ok).toBe(true);
+    expect(m.data.commit).toBeTruthy();
+    expect(m.data.mode).toBe("supervised");
+    expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+
+    const all = await call(client, "status");
+    expect(all.data.jobs[0].state).toBe("merged");
+  });
+
+  it("unknown role -> isError with UNKNOWN_ROLE and no stack", async () => {
+    const client = await connect(makeRepo());
+    const d = await call(client, "dispatch", { role: "nope", task: "x" });
+    expect(d.isError).toBe(true);
+    expect(d.data.code).toBe("UNKNOWN_ROLE");
+    expect(d.data.message).toContain("nope");
+    expect(d.data.mode).toBe("supervised");
+    expect(JSON.stringify(d.data)).not.toMatch(/\bat .*\.(ts|js)/);
+  });
+
+  it("refused merge is a normal result, not isError", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const m = await call(client, "merge", { jobId: "x" });
+    expect(m.isError).toBe(true); // NO_SUCH_JOB is thrown
+    expect(m.data.code).toBe("NO_SUCH_JOB");
+
+    const d = await call(client, "dispatch", { role: "coder", task: "t" });
+    await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });
+    writeFileSync(join(repo, "shared-dirty.txt"), "x\n");
+    git(repo, "add", "shared-dirty.txt");
+    const r = await call(client, "merge", { jobId: d.data.jobId });
+    expect(r.isError).toBeFalsy();
+    expect(r.data.ok).toBe(false);
+    expect(r.data.reason).toBe("DIRTY");
+  });
+
+  it("mode reflects state and get_mode reports it", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    expect((await call(client, "get_mode")).data).toEqual({ mode: "supervised" });
+    setMode(repo, "autonomous");
+    expect((await call(client, "get_mode")).data).toEqual({ mode: "autonomous" });
+    expect((await call(client, "status")).data.mode).toBe("autonomous");
+  });
+
+  it("timeoutSec 601 is rejected; 0 is rejected", async () => {
+    const client = await connect(makeRepo());
+    for (const t of [601, 0]) {
+      const res = (await client.callTool({ name: "wait", arguments: { jobIds: ["x"], timeoutSec: t } })) as { isError?: boolean };
+      expect(res.isError).toBe(true);
+    }
+  });
+
+  it("cancel returns the job", async () => {
+    process.env.FAKE_MODE = "sleep";
+    process.env.FAKE_SLEEP_SEC = "20";
+    const client = await connect(makeRepo());
+    const d = await call(client, "dispatch", { role: "coder", task: "slow" });
+    const c = await call(client, "cancel", { jobId: d.data.jobId });
+    expect(c.data.job.state).toBe("cancelled");
+    expect(c.data.mode).toBe("supervised");
+  });
+});
+
+describe("recursion guard", () => {
+  it("shouldRefuse is true only when HARNESS_WORKTREE is set and non-empty", () => {
+    expect(shouldRefuse({ HARNESS_WORKTREE: "/x" })).toBe(true);
+    expect(shouldRefuse({})).toBe(false);
+    expect(shouldRefuse({ HARNESS_WORKTREE: "" })).toBe(false);
+  });
+
+  it("the bin exits 0 with a stderr message and serves nothing inside a helper", () => {
+    const out = execFileSync(process.execPath, [join(ROOT, "dist", "mcp.js")], {
+      cwd: tmpdir(), env: { ...process.env, HARNESS_WORKTREE: "/some/wt" }, encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"], timeout: 10_000,
+    });
+    expect(out).toBe("");
+  });
+
+  it("dist/mcp.js has a shebang and is executable", () => {
+    const p = join(ROOT, "dist", "mcp.js");
+    expect(execFileSync("head", ["-1", p], { encoding: "utf8" })).toBe("#!/usr/bin/env node\n");
+    expect(statSync(p).mode & 0o111).not.toBe(0);
+  });
+});
