@@ -28,6 +28,7 @@ function initRepo(name: string, commit = true): string {
   git(p, "config", "user.email", "t@example.com");
   git(p, "config", "commit.gpgsign", "false");
   if (commit) {
+    writeFileSync(join(p, ".gitignore"), ".harness/\n");
     writeFileSync(join(p, "a.txt"), "base\n");
     git(p, "add", "-A");
     git(p, "commit", "-q", "-m", "init");
@@ -110,6 +111,33 @@ describe.each([["repo"], ["repo with space"]])("git ops (%s)", (name) => {
       const wt = createWorktree(r, "j1", "HEAD");
       commitIn(wt.path, "a.txt", "theirs\n", "theirs");
       commitIn(r, "a.txt", "ours\n", "ours");
+      const head = git(r, "rev-parse", "HEAD").trim();
+      const res = mergeBranch(r, wt.branch, strategy);
+      expect(res).toEqual({ ok: false, conflicts: ["a.txt"] });
+      expect(git(r, "status", "--porcelain").trim()).toBe("");
+      expect(git(r, "rev-parse", "HEAD").trim()).toBe(head);
+    });
+  }
+
+  it("dirty tree is refused and user changes survive", () => {
+    const r = initRepo(name);
+    const wt = createWorktree(r, "j1", "HEAD");
+    commitIn(wt.path, "a.txt", "theirs\n", "theirs");
+    writeFileSync(join(r, "a.txt"), "mine uncommitted\n");
+    for (const strategy of ["merge", "squash"] as const) {
+      expect(() => mergeBranch(r, wt.branch, strategy))
+        .toThrow(expect.objectContaining({ code: "DIRTY_TREE" }));
+      expect(readFileSync(join(r, "a.txt"), "utf8")).toBe("mine uncommitted\n");
+    }
+  });
+
+  for (const strategy of ["merge", "squash"] as const) {
+    it(`modify/delete conflict (${strategy}) lists file, tree clean`, () => {
+      const r = initRepo(name);
+      const wt = createWorktree(r, "j1", "HEAD");
+      git(wt.path, "rm", "-q", "a.txt");
+      git(wt.path, "commit", "-q", "-m", "delete a");
+      commitIn(r, "a.txt", "modified\n", "modify a");
       const head = git(r, "rev-parse", "HEAD").trim();
       const res = mergeBranch(r, wt.branch, strategy);
       expect(res).toEqual({ ok: false, conflicts: ["a.txt"] });

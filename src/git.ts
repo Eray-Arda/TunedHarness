@@ -88,6 +88,13 @@ export function mergeBranch(
   branch: string,
   strategy: "merge" | "squash",
 ): { ok: true; commit: string } | { ok: false; conflicts: string[] } {
+  if (isDirty(repoRoot)) {
+    throw new HarnessError(
+      "DIRTY_TREE",
+      "The main working tree has uncommitted changes. Commit or stash them before merging a helper branch.",
+    );
+  }
+  const origHead = git(repoRoot, ["rev-parse", "HEAD"]).trim();
   try {
     if (strategy === "merge") {
       git(repoRoot, ["merge", "--no-ff", "-m", `harness: merge ${branch}`, branch]);
@@ -104,7 +111,7 @@ export function mergeBranch(
     try {
       if (strategy === "merge") git(repoRoot, ["merge", "--abort"]);
     } catch { /* no merge in progress */ }
-    git(repoRoot, ["reset", "--hard", "HEAD"]);
+    git(repoRoot, ["reset", "--hard", origHead]);
     if (conflicts.length === 0) {
       throw new HarnessError("MERGE_FAILED", `Merge of ${branch} failed: ${gitFailMessage(e)}`);
     }
