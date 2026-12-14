@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Command } from "commander";
+import { parse, stringify } from "smol-toml";
+import { DEFAULT_CONFIG_YAML } from "./config.js";
+import { HarnessError } from "./errors.js";
+import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
+import { type Job, JobManager, jobsDir, readJob } from "./jobs.js";
+import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
+import { getMode, setMode, type Mode } from "./state.js";
+
+export type Out = (line: string) => void;
+
+const START = "<!-- harness:start -->";
+const END = "<!-- harness:end -->";
+const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
+
+function template(): string {
+  return readFileSync(fileURLToPath(new URL("../templates/orchestrate.md", import.meta.url)), "utf8");
+}
+
+function writeIfChanged(file: string, content: string): void {
+  mkdirSync(dirname(file), { recursive: true });
+  if (existsSync(file) && readFileSync(file, "utf8") === content) return;
+  writeFileSync(file, content);
+}
+
+function ensureGitignore(root: string): void {
+  const file = join(root, ".gitignore");
+  const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
+  const have = new Set(existing.split("\n").map((l) => l.trim()));
+  const missing = [".harness/jobs/", ".harness/worktrees/"].filter((l) => !have.has(l));
+  if (missing.length === 0) return;
+  const sep = existing === "" || existing.endsWith("\n") ? "" : "\n";
+  appendFileSync(file, sep + missing.join("\n") + "\n");
+}
+
+function mergeMcpJson(root: string): void {
+  const file = join(root, ".mcp.json");
+  let cfg: Record<string, any> = {};
+  if (existsSync(file)) {
+    try {
+      cfg = JSON.parse(readFileSync(file, "utf8"));
+    } catch (e) {
+      throw new HarnessError("BAD_MCP_JSON", `${file} is not valid JSON: ${(e as Error).message}`);
+    }
+  }
+  cfg.mcpServers ??= {};
+  cfg.mcpServers.harness = { command: "harness-mcp" };
+  writeIfChanged(file, JSON.stringify(cfg, null, 2) + "\n");
+}
+
+function writeCodexServer(root: string): void {
+  const file = join(root, ".codex", "config.toml");
+  let cfg: Record<string, any> = {};
+  if (existsSync(file)) cfg = parse(readFileSync(file, "utf8"));
+  cfg.mcp_servers ??= {};
+  cfg.mcp_servers.harness ??= {};
+  cfg.mcp_servers.harness.command = "harness-mcp";
+  writeIfChanged(file, stringify(cfg) + "\n");
+}
+
+function writeAgentsSection(root: string, body: string): void {
+  const file = join(root, "AGENTS.md");
+  const section = `${START}\n${body.trim()}\n${END}`;
+  let text = existsSync(file) ? readFileSync(file, "utf8") : "";
+  const s = text.indexOf(START);
+  const e = text.indexOf(END);
+  if (s !== -1 && e > s) {
+    text = text.slice(0, s) + section + text.slice(e + END.length);
+  } else {
+    text = text === "" ? section + "\n" : text.replace(/\n*$/, "\n\n") + section + "\n";
+  }
+  writeIfChanged(file, text);
+}
+
+async function probeModels(out: Out): Promise<void> {
+  const key = process.env.OPENCODE_API_KEY;
+  if (!key) {
+    out("Hint: set OPENCODE_API_KEY (your OpenCode Go key) in your shell environment so helpers can authenticate.");
+    return;
+  }
+  if (process.env.HARNESS_SKIP_MODEL_PROBE === "1") return;
+  try {
+    const res = await fetch(MODELS_URL, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as { data?: { id?: string }[] };
+    const ids = (body.data ?? []).map((m) => m.id).filter((x): x is string => !!x);
+    out(ids.length ? `OpenCode Go models: ${ids.join(", ")}` : "OpenCode Go models endpoint returned no models.");
+  } catch (e) {
+    const msg = String((e as Error).message ?? e).split(key).join("***");
+    out(`Could not list OpenCode Go models (${msg}). Check OPENCODE_API_KEY and your network; model ids in .harness/config.yaml are used as written.`);
+  }
+}
+
+export async function initCmd(cwd: string, out: Out = console.log): Promise<void> {
+  const root = repoRootOf(cwd);
+  const tpl = template();
+  const body = tpl.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+
+  const cfg = join(root, ".harness", "config.yaml");
+  if (!existsSync(cfg)) {
+    mkdirSync(dirname(cfg), { recursive: true });
+    writeFileSync(cfg, DEFAULT_CONFIG_YAML);
+    out("Wrote .harness/config.yaml");
+  }
+  ensureGitignore(root);
+  mergeMcpJson(root);
+  writeCodexServer(root);
+  writeIfChanged(join(root, ".claude", "skills", "orchestrate", "SKILL.md"), tpl);
+  writeAgentsSection(root, body);
+
+  const mode = getMode(root);
+  applyClaudePermissions(root, mode);
+  applyCodexPermissions(root, mode);
+
+  out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
+  out("Claude Code: registered in .mcp.json (command 'harness-mcp'; run `npm link` in the TunedHarness checkout so it is on PATH).");
+  out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml.");
+  await probeModels(out);
+}
+
+export async function modeCmd(cwd: string, arg: string | undefined, out: Out = console.log): Promise<void> {
+  const root = repoRootOf(cwd);
+  if (arg === undefined) {
+    out(getMode(root));
+    return;
+  }
+  if (arg !== "supervised" && arg !== "autonomous") {
+    throw new HarnessError("BAD_MODE", `Unknown mode '${arg}'. Use 'supervised' or 'autonomous'.`);
+  }
+  const mode: Mode = arg;
+  setMode(root, mode);
+  applyClaudePermissions(root, mode);
+  const { perTool } = applyCodexPermissions(root, mode);
+  out(`Mode set to ${mode}.`);
+  if (!perTool) {
+    out("Caveat: this Codex version has no per-tool MCP approval; Codex will prompt for every harness tool regardless of mode.");
+  }
+}
+
+function age(iso: string): string {
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (s < 90) return `${s}s`;
+  if (s < 5400) return `${Math.round(s / 60)}m`;
+  if (s < 129600) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+export async function statusCmd(cwd: string, out: Out = console.log): Promise<void> {
+  const root = repoRootOf(cwd);
+  const jobs = new JobManager(root).status();
+  if (jobs.length === 0) {
+    out("No jobs.");
+    return;
+  }
+  const rows = [["ID", "ROLE", "STATE", "AGE", "LAST ACTIVITY"]];
+  for (const j of jobs) rows.push([j.id, j.role, j.state, age(j.createdAt), j.lastActivity ?? ""]);
+  const w = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
+  for (const r of rows) out(r.map((c, i) => c.padEnd(w[i])).join("  ").trimEnd());
+}
+
+function short(v: unknown, n = 80): string {
+  const s = typeof v === "string" ? v : JSON.stringify(v);
+  const one = (s ?? "").replace(/\s+/g, " ");
+  return one.length > n ? one.slice(0, n - 1) + "…" : one;
+}
+
+function toolInput(input: any): string {
+  if (!input || typeof input !== "object") return short(input);
+  const k = ["file_path", "path", "command", "pattern", "url", "description"].find((x) => typeof input[x] === "string");
+  return k ? short(input[k]) : short(input);
+}
+
+export function renderEvent(ev: any): string[] {
+  if (!ev || typeof ev !== "object") return [];
+  if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
+    const lines: string[] = [];
+    for (const c of ev.message.content) {
+      if (c?.type === "text" && typeof c.text === "string" && c.text.trim()) lines.push(`assistant: ${c.text.trim()}`);
+      else if (c?.type === "tool_use") lines.push(`tool: ${c.name} ${toolInput(c.input)}`);
+    }
+    return lines;
+  }
+  if (ev.type === "result") {
+    const cost = typeof ev.total_cost_usd === "number" ? ` (cost $${ev.total_cost_usd.toFixed(4)})` : "";
+    return [`result [${ev.subtype ?? "?"}]: ${short(ev.result ?? "", 300)}${cost}`];
+  }
+  return [];
+}
+
+export async function logsCmd(cwd: string, jobId: string, out: Out = console.log): Promise<void> {
+  const root = repoRootOf(cwd);
+  const dir = join(jobsDir(root), jobId);
+  if (!existsSync(join(dir, "job.json"))) throw new HarnessError("NO_SUCH_JOB", `No job '${jobId}'.`);
+  const file = join(dir, "stream.jsonl");
+  if (!existsSync(file)) {
+    out(`No stream log for ${jobId} (job has not produced output yet).`);
+    return;
+  }
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let ev: unknown;
+    try { ev = JSON.parse(line); } catch { continue; }
+    for (const l of renderEvent(ev)) out(l);
+  }
+}
+
+export async function cleanCmd(cwd: string, opts: { done?: boolean }, out: Out = console.log): Promise<void> {
+  const root = repoRootOf(cwd);
+  const states = opts.done ? ["merged", "cancelled", "failed"] : ["merged", "cancelled", "failed", "done"];
+  const base = jobsDir(root);
+  if (!existsSync(base)) {
+    out("Nothing to clean.");
+    return;
+  }
+  let removed = 0;
+  for (const e of readdirSync(base, { withFileTypes: true })) {
+    if (!e.isDirectory() || e.name.startsWith(".")) continue;
+    const dir = join(base, e.name);
+    let job: Job;
+    try { job = readJob(dir); } catch { continue; }
+    if (!states.includes(job.state)) continue;
+    const what: string[] = [];
+    if (existsSync(job.worktree)) {
+      try { removeWorktree(root, job.worktree); what.push("worktree"); } catch { /* leave it */ }
+    }
+    try { deleteBranch(root, job.branch); what.push("branch"); } catch { /* already gone */ }
+    rmSync(dir, { recursive: true, force: true });
+    what.push("job dir");
+    out(`Removed ${job.id} (${job.state}): ${what.join(", ")}`);
+    removed++;
+  }
+  if (removed === 0) out("Nothing to clean.");
+}
+
+export function buildProgram(): Command {
+  const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees");
+  const run = (fn: () => Promise<void>) => fn().catch((e) => {
+    console.error(e instanceof HarnessError ? `Error: ${e.message}` : e);
+    process.exitCode = 1;
+  });
+  p.command("init").description("set up TunedHarness in this repo").action(() => run(() => initCmd(process.cwd())));
+  p.command("mode").argument("[mode]", "supervised | autonomous").description("show or set the mode")
+    .action((m?: string) => run(() => modeCmd(process.cwd(), m)));
+  p.command("status").description("list jobs").action(() => run(() => statusCmd(process.cwd())));
+  p.command("logs").argument("<jobId>").description("show a job's activity log")
+    .action((id: string) => run(() => logsCmd(process.cwd(), id)));
+  p.command("clean").option("--done", "only merged, cancelled and failed jobs")
+    .description("remove worktrees and branches of finished jobs")
+    .action((o: { done?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
+  return p;
+}
+
+function isMain(): boolean {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) await buildProgram().parseAsync(process.argv);

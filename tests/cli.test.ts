@@ -1,0 +1,260 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd } from "../src/cli.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const ENV_KEYS = ["HARNESS_HOME", "HARNESS_SKIP_MODEL_PROBE", "OPENCODE_API_KEY"];
+const saved: Record<string, string | undefined> = {};
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function makeRepo(): string {
+  const d = mkdtempSync(join(tmpdir(), "th-cli-"));
+  const repo = join(d, "my repo");
+  mkdirSync(repo);
+  const r = realpathSync(repo);
+  git(r, "init", "-q", "-b", "main");
+  git(r, "config", "user.name", "T");
+  git(r, "config", "user.email", "t@example.com");
+  git(r, "config", "commit.gpgsign", "false");
+  writeFileSync(join(r, "a.txt"), "a\n");
+  git(r, "add", "-A");
+  git(r, "commit", "-q", "-m", "init");
+  return r;
+}
+
+let lines: string[] = [];
+const out = (s: string) => lines.push(s);
+const text = () => lines.join("\n");
+
+beforeEach(() => {
+  for (const k of ENV_KEYS) saved[k] = process.env[k];
+  process.env.HARNESS_HOME = mkdtempSync(join(tmpdir(), "th-clihome-"));
+  process.env.HARNESS_SKIP_MODEL_PROBE = "1";
+  delete process.env.OPENCODE_API_KEY;
+  lines = [];
+});
+afterEach(() => {
+  for (const k of ENV_KEYS) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+});
+
+const FILES = [
+  ".harness/config.yaml", ".gitignore", ".mcp.json", "AGENTS.md",
+  ".claude/skills/orchestrate/SKILL.md", ".claude/settings.local.json", ".codex/config.toml",
+];
+const snap = (r: string) => FILES.map((f) => (existsSync(join(r, f)) ? readFileSync(join(r, f), "utf8") : null));
+
+describe("init", () => {
+  it("is idempotent and preserves existing content", async () => {
+    const r = makeRepo();
+    writeFileSync(join(r, ".gitignore"), "node_modules\n");
+    writeFileSync(join(r, ".mcp.json"), JSON.stringify({ mcpServers: { other: { command: "x" } } }));
+    writeFileSync(join(r, "AGENTS.md"), "# My rules\nBe nice.\n");
+    mkdirSync(join(r, ".codex"));
+    writeFileSync(join(r, ".codex", "config.toml"), 'model = "o3"\n[mcp_servers.other]\ncommand = "y"\n');
+
+    await initCmd(r, out);
+    const first = snap(r);
+    await initCmd(r, out);
+    expect(snap(r)).toEqual(first);
+
+    const gi = readFileSync(join(r, ".gitignore"), "utf8");
+    expect(gi).toContain("node_modules");
+    expect(gi.match(/^\.harness\/jobs\/$/gm)).toHaveLength(1);
+    expect(gi.match(/^\.harness\/worktrees\/$/gm)).toHaveLength(1);
+
+    const mcp = JSON.parse(readFileSync(join(r, ".mcp.json"), "utf8"));
+    expect(mcp.mcpServers.other).toEqual({ command: "x" });
+    expect(mcp.mcpServers.harness).toEqual({ command: "harness-mcp" });
+
+    const agents = readFileSync(join(r, "AGENTS.md"), "utf8");
+    expect(agents).toContain("# My rules\nBe nice.");
+    expect(agents.match(/<!-- harness:start -->/g)).toHaveLength(1);
+    expect(agents.match(/<!-- harness:end -->/g)).toHaveLength(1);
+    expect(agents).not.toContain("name: orchestrate");
+
+    const skill = readFileSync(join(r, ".claude/skills/orchestrate/SKILL.md"), "utf8");
+    expect(skill).toMatch(/^---\nname: orchestrate\ndescription: .+/);
+
+    const toml = readFileSync(join(r, ".codex/config.toml"), "utf8");
+    expect(toml).toContain('model = "o3"');
+    expect(toml).toContain("[mcp_servers.other]");
+    expect(toml).toContain('command = "harness-mcp"');
+    expect(toml).toContain("approval_mode");
+
+    const settings = JSON.parse(readFileSync(join(r, ".claude/settings.local.json"), "utf8"));
+    expect(settings.env).toBeUndefined();
+    expect(settings.permissions.allow).not.toContain("mcp__harness__merge");
+    expect(text()).toMatch(/trusted/i);
+  });
+
+  it("works from a subdirectory and reports non-git dirs clearly", async () => {
+    const r = makeRepo();
+    mkdirSync(join(r, "sub"));
+    await initCmd(join(r, "sub"), out);
+    expect(existsSync(join(r, ".harness/config.yaml"))).toBe(true);
+    const d = mkdtempSync(join(tmpdir(), "th-nogit-"));
+    await expect(initCmd(d, out)).rejects.toThrow(/not inside a git repository/);
+  });
+
+  it("never prints the API key; probe failure only hints", async () => {
+    const r = makeRepo();
+    process.env.OPENCODE_API_KEY = "sk-secret-VALUE-999";
+    delete process.env.HARNESS_SKIP_MODEL_PROBE;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_u: any, init: any) => {
+      expect(init.headers.Authorization ?? init.headers.authorization).toContain("sk-secret");
+      return new Response(JSON.stringify({ data: [{ id: "glm-5.3" }, { id: "kimi-k3" }] }), { status: 200 });
+    }) as any;
+    try {
+      await initCmd(r, out);
+      expect(text()).toContain("glm-5.3");
+      expect(text()).not.toContain("sk-secret");
+      lines = [];
+      globalThis.fetch = (async () => { throw new Error("boom sk-secret-VALUE-999"); }) as any;
+      await initCmd(r, out);
+      expect(text()).not.toContain("sk-secret");
+      expect(text()).toMatch(/could not/i);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("prints a hint when the key is unset", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    expect(text()).toContain("OPENCODE_API_KEY");
+  });
+});
+
+describe("mode", () => {
+  it("prints, sets autonomous, and sets back", async () => {
+    const r = makeRepo();
+    await modeCmd(r, undefined, out);
+    expect(text()).toContain("supervised");
+    await modeCmd(r, "autonomous", out);
+    const s = () => JSON.parse(readFileSync(join(r, ".claude/settings.local.json"), "utf8"));
+    expect(s().permissions.allow).toContain("mcp__harness__merge");
+    expect(readFileSync(join(r, ".codex/config.toml"), "utf8")).toContain("approve");
+    await modeCmd(r, "supervised", out);
+    expect(s().permissions.allow).not.toContain("mcp__harness__merge");
+    expect(s().env).toBeUndefined();
+    await expect(modeCmd(r, "bogus", out)).rejects.toThrow(/supervised|autonomous/);
+  });
+
+  it("smoke: dist/cli.js mode", () => {
+    const r = makeRepo();
+    const o = execFileSync("node", [join(ROOT, "dist", "cli.js"), "mode"], {
+      cwd: r, encoding: "utf8", env: { ...process.env },
+    });
+    expect(o).toContain("supervised");
+  });
+});
+
+function fakeJob(r: string, id: string, state: string, opts: { worktree?: boolean; stream?: string } = {}) {
+  const dir = join(r, ".harness", "jobs", id);
+  mkdirSync(dir, { recursive: true });
+  const wt = join(r, ".harness", "worktrees", id);
+  const branch = `harness/${id}`;
+  if (opts.worktree !== false) git(r, "worktree", "add", "-q", "-b", branch, wt, "HEAD");
+  else git(r, "branch", branch);
+  writeFileSync(join(dir, "job.json"), JSON.stringify({
+    id, role: "coder", profileName: "go", task: "t", baseRef: "HEAD", branch, worktree: wt,
+    state, createdAt: new Date().toISOString(), lastActivity: "editing",
+  }));
+  if (opts.stream !== undefined) writeFileSync(join(dir, "stream.jsonl"), opts.stream);
+  return { dir, wt, branch };
+}
+const branches = (r: string) => git(r, "branch", "--list", "harness/*");
+
+describe("clean", () => {
+  it("--done removes merged/cancelled/failed, keeps running/queued/done", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const run = fakeJob(r, "j-run", "running");
+    const que = fakeJob(r, "j-que", "queued");
+    const dn = fakeJob(r, "j-done", "done");
+    const mg = fakeJob(r, "j-merged", "merged");
+    const fl = fakeJob(r, "j-fail", "failed", { worktree: false });
+    lines = [];
+    await cleanCmd(r, { done: true }, out);
+    expect(existsSync(run.wt)).toBe(true);
+    expect(existsSync(que.wt)).toBe(true);
+    expect(existsSync(dn.wt)).toBe(true);
+    expect(existsSync(mg.wt)).toBe(false);
+    expect(existsSync(mg.dir)).toBe(false);
+    expect(existsSync(fl.dir)).toBe(false);
+    const b = branches(r);
+    expect(b).toContain("harness/j-run");
+    expect(b).toContain("harness/j-done");
+    expect(b).not.toContain("harness/j-merged");
+    expect(b).not.toContain("harness/j-fail");
+    expect(text()).toContain("j-merged");
+  });
+
+  it("without --done also removes done jobs but never running", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const run = fakeJob(r, "j-run", "running");
+    const dn = fakeJob(r, "j-done", "done");
+    await cleanCmd(r, { done: false }, out);
+    expect(existsSync(dn.wt)).toBe(false);
+    expect(existsSync(dn.dir)).toBe(false);
+    expect(existsSync(run.wt)).toBe(true);
+    expect(branches(r)).not.toContain("harness/j-done");
+  });
+});
+
+describe("status and logs", () => {
+  it("status lists jobs", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    fakeJob(r, "j-1", "done");
+    lines = [];
+    await statusCmd(r, out);
+    expect(text()).toMatch(/j-1\s+coder\s+done/);
+    lines = [];
+    const empty = makeRepo();
+    await statusCmd(empty, out);
+    expect(text()).toMatch(/no jobs/i);
+  });
+
+  it("logs renders known events, skips unknown, tolerates garbage and missing file", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const stream = [
+      JSON.stringify({ type: "system", subtype: "init" }),
+      JSON.stringify({ type: "assistant", message: { content: [
+        { type: "text", text: "Looking around" },
+        { type: "tool_use", name: "Read", input: { file_path: "/x/y.ts" } },
+      ] } }),
+      "not json",
+      JSON.stringify({ type: "mystery", foo: 1 }),
+      JSON.stringify({ type: "result", subtype: "success", result: "All done", total_cost_usd: 0.0123 }),
+    ].join("\n") + "\n";
+    fakeJob(r, "j-1", "done", { stream });
+    fakeJob(r, "j-2", "done");
+    lines = [];
+    await logsCmd(r, "j-1", out);
+    const t = text();
+    expect(t).toContain("Looking around");
+    expect(t).toContain("Read");
+    expect(t).toContain("/x/y.ts");
+    expect(t).toContain("All done");
+    expect(t).not.toContain("mystery");
+    lines = [];
+    await logsCmd(r, "j-2", out);
+    expect(text()).toMatch(/no stream/i);
+    await expect(logsCmd(r, "nope", out)).rejects.toThrow(/No job/);
+  });
+});
