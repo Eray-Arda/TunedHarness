@@ -26,7 +26,7 @@ Put your OpenCode Go key in your shell profile (never in a file in a repo):
 export OPENCODE_API_KEY=...
 ```
 
-The key is passed to helpers through their process environment only. Nothing writes it to disk.
+The key is passed to helpers through their process environment only, and hidden from their shell commands. Nothing writes it to disk.
 
 ## Set up a project
 
@@ -81,8 +81,8 @@ Caveats:
 maxParallel: 3              # extra jobs queue
 roles:                      # what the orchestrator asks for
   coder:    { profile: go-deepseek }
-  explorer: { profile: go-deepseek }
-  reviewer: { profile: go-deepseek }
+  explorer: { profile: go-deepseek, readOnly: true }
+  reviewer: { profile: go-deepseek, readOnly: true }
 profiles:                   # how a helper is run
   go-deepseek:              # default: every helper runs DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
@@ -96,34 +96,47 @@ profiles:                   # how a helper is run
     model: some-model
     baseUrl: https://example.com/anthropic
     tokenEnv: MY_GATEWAY_KEY
+helper:                     # limits and confinement for every helper
+  timeoutMinutes: 30        # kill and fail a helper still running after this
+  # maxTurns: 60            # cap on agentic turns; unset means no cap
+  allowedDomains: []        # hosts sandboxed Bash may reach; empty means no network
+  web: false                # give helpers WebFetch and WebSearch
 worktree:
   setup: npm ci             # optional; run via `sh -c` inside each new worktree
   link: [node_modules, .env]  # optional; gitignored paths symlinked from the main tree
 ```
 
-- **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles.
+- **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles. `readOnly: true` (default `false`) disallows Edit/Write/MultiEdit/NotebookEdit and tells the helper only to report findings.
+- **helper** defaults: `timeoutMinutes` 30; `maxTurns` unset (no cap); `allowedDomains` `[]` (no network; matching is a strict allowlist); `web` `false` (WebFetch and WebSearch are disallowed).
+- **worktree.link** symlinks existing paths from the main tree and adds them to the shared `info/exclude` (e.g. `node_modules`), so helpers' leftover auto-commits do not include them.
 - **backends**:
   - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
   - `custom`: needs `baseUrl` and `tokenEnv` (the name of the env var holding the token).
   - `anthropic`: uses your own Claude login and quota. It scrubs `ANTHROPIC_API_KEY` from the helper's environment, so it bills your Claude subscription, not an API key you happen to have exported. It is not in any default role.
-- For every backend, the helper's environment has exactly these inherited variables removed: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and every `ANTHROPIC_DEFAULT_*_MODEL`. Everything else is inherited. Non-`anthropic` backends then set their own base URL, token and config dir.
+- For every backend, the helper's environment has exactly these inherited variables removed: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` and every `ANTHROPIC_DEFAULT_*_MODEL`. Everything else is inherited. Non-`anthropic` backends then set their own base URL, token and config dir.
 - A profile whose token variable is unset fails the dispatch immediately with a message naming the variable; no worktree or branch is left behind.
 - Model ids change over time. They live only in config; `harness init` prints the live list when the key is set.
 - The server writes per-profile helper settings to `$HARNESS_HOME/profiles/<name>.json` (no secrets) and gives non-`anthropic` helpers their own `CLAUDE_CONFIG_DIR` under `$HARNESS_HOME/claude-home/<name>/`, so helpers never see your Claude login and you never have to `/logout`.
 
 ## How helpers run and what confines them
 
-Each job: create worktree `.harness/worktrees/<id>` on branch `harness/<id>` from `baseRef` (default `HEAD`), run `worktree.setup`, then run a detached `claude -p ... --permission-mode bypassPermissions` with cwd set to the worktree. Job state lives in `.harness/jobs/<id>/job.json` (plus `stream.jsonl`), so jobs survive host restarts and both hosts see the same jobs. Helpers auto-commit leftovers; `merge` refuses a dirty main tree or dirty helper worktree and aborts cleanly on conflict (the conflicting files are reported). After a merge the worktree is removed; the branch stays until `harness clean`.
+Each job: create worktree `.harness/worktrees/<id>` on branch `harness/<id>` from `baseRef` (default `HEAD`), run `worktree.setup`, then run a detached `claude -p ... --permission-mode bypassPermissions` with cwd set to the worktree. Job state lives in `.harness/jobs/<id>/job.json` (plus `stream.jsonl` and `stderr.log`), so jobs survive host restarts and both hosts see the same jobs. Helpers auto-commit leftovers (best-effort on failure and timeout too). The runner fails a job whose helper starts in a permission mode other than `bypassPermissions`, or that runs longer than `helper.timeoutMinutes` (SIGTERM, then SIGKILL after 5 s).
 
-Helpers run with `bypassPermissions`, which is only acceptable because of two confinement layers:
+`result` returns the job's summary, diff stat and branch commits. Jobs record token counts (`input`/`output`/`cacheRead`), a cost only when Claude Code knows the model's price (`costUsd` is omitted when `modelUsage` reports `costBasis: "unknown"`), and `permissionDenials` (tool calls the helper was refused) when above zero; `result` also reports `noChanges: true` for a finished job whose branch has no commits. `harness status` shows tokens and cost per job.
 
-1. A `PreToolUse` hook (`harness-confine-hook`) denies Edit/Write/MultiEdit/NotebookEdit whose path resolves outside the worktree.
-2. Claude Code's OS sandbox for Bash (`failIfUnavailable`, no unsandboxed retry), whose default write scope is the worktree plus temp dirs.
+`merge` accepts only a `done` job. In the helper's worktree, uncommitted or untracked files refuse with `WORKTREE_DIRTY`. In the main tree, tracked uncommitted changes refuse with `DIRTY` and list the files; untracked files do not block a merge. If the branch has no new commits, the worktree is removed, the job becomes `merged`, and the response is `ok: true` with `noChanges: true`. On conflict the merge is aborted, the main tree is reset to its previous state, the conflicting files are listed, and a `hint` suggests dispatching a coder job with `baseRef` set to the job's branch to merge current `HEAD`, resolve the conflicts so both changes work, run the project's tests and commit, then merge that new job. After a successful merge the worktree is removed; the branch stays until `harness clean`.
+
+Helpers run with `bypassPermissions`, which is only acceptable because of these confinement layers:
+
+1. No MCP servers: `--strict-mcp-config` with none configured, and `harness-mcp` refuses to serve when `HARNESS_WORKTREE` is set (so the project's `.mcp.json` cannot leak tools into a helper). `--disallowedTools` removes `Task`, `Agent`, `Workflow`, `SendMessage`, `ListAgents`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `EnterWorktree`, `ExitWorktree`, `DesignSync`, `Monitor` and `Skill(orchestrate)`, plus WebFetch/WebSearch unless `helper.web` is true, and Edit/Write/MultiEdit/NotebookEdit for a `readOnly` role.
+2. A `PreToolUse` hook (`harness-confine-hook`) denies Edit/Write/MultiEdit/NotebookEdit whose path resolves outside the worktree.
+3. Claude Code's OS sandbox for Bash (`failIfUnavailable`, no unsandboxed retry), whose default write scope is the worktree plus temp dirs. Shell network access is blocked except for `helper.allowedDomains` (strict allowlist; empty means none), and credential variables (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY` and the profile's `tokenEnv`) are denied to shell commands.
+4. The runner kills and fails a helper whose startup event reports any permission mode other than `bypassPermissions`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is also scrubbed from the helper's environment because it can silently drop a helper out of that mode.
 
 Limits you should know:
 
 - The hook is POSIX-oriented (path resolution assumes POSIX paths) and checks paths at call time, so there is a theoretical TOCTOU window (for example a symlink swapped between check and write).
-- The sandbox allows writes to temp dirs by design, and Claude Code documents sandboxing as not a hard security boundary. This stops an accidental or confused helper, not a determined attacker. The API token is in the helper's environment.
+- The sandbox allows writes to temp dirs by design, and Claude Code documents sandboxing as not a hard security boundary. This stops an accidental or confused helper, not a determined attacker. The API token is in the helper's process environment (it must be, to authenticate), but it is hidden from the helper's shell commands by the sandbox credential deny list.
 - Worktrees share the main repo's `.git` directory, so a helper can write there (hooks, `.git/config`). v1 trusts helpers with this; review diffs and do not run helpers on repos where that matters.
 - The hook runs outside the sandbox with your user's access; it ships with this package, so only run it from a build you trust.
 
@@ -141,7 +154,11 @@ Other:
 - **`harness-mcp: command not found` in the host**: run `npm link`, or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
 - **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not in the environment of the process that started the server. Hosts start the server from their own environment: start the host from a shell that has the variable. Codex in particular passes a restricted environment to MCP servers (see Smoke test); `harness init` writes `env_vars = ["OPENCODE_API_KEY", "HARNESS_HOME", ...]` (variable names only, never values) and `tool_timeout_sec = 660` under `[mcp_servers.harness]` in `.codex/config.toml`, so Codex forwards those variables from its own environment and does not cut `wait` off at its 60 s default. It also adds the `tokenEnv` of every custom profile; after adding a custom profile, re-run `harness init`. Existing `env_vars` entries are kept.
 - **Server in a non-git directory or a repo with no commits**: exits with a clear message; run it from a repo with at least one commit.
-- **Merge refused DIRTY**: commit or stash changes in the main tree, then retry.
+- **`stale` warning in tool responses**: the harness was rebuilt after this server started, so it still runs the old code. Reconnect the server (in Claude Code: `/mcp`, `harness`, Reconnect).
+- **A rebuild changes every project at once**: if you installed the harness with `npm link`, all projects run the same checkout. `npm run build` or `npm test` in the harness checkout changes the running harness in every project at once (and triggers the `stale` warning until each server reconnects).
+- **Tools that write caches into the parent `node_modules` (e.g. vite/vitest) are denied in a worktree**: use `worktree.setup` or `worktree.link` (for example `node_modules`), or run vitest with `--configLoader runner`.
+- **Merge refused DIRTY**: commit or stash tracked changes in the main tree, then retry. Untracked files do not block a merge.
+- **Merge refused CONFLICT**: follow the returned `hint` (dispatch a coder job on the job's branch, resolve, test and commit, then merge that job).
 - **Codex does not see the harness tools**: the project is not trusted (see Modes).
 - **A job seems stuck**: `harness status`, `harness logs <id>`, or ask the orchestrator to `cancel` it.
 
