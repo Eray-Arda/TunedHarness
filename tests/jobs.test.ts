@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync,
+  mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -111,6 +111,7 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(res.diffStat).toMatch(/out-/);
     expect(res.job.summary).toBeTruthy();
     expect(res.job.costUsd).toBeCloseTo(0.0123);
+    expect(res.job.tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
     expect(res.job.branch).toBe(`harness/${jobId}`);
 
     const mr = await m.merge(jobId, "merge");
@@ -380,5 +381,119 @@ worktree:
     const w = await m.wait([jobId], 1);
     expect(w.timedOut).toBe(true);
     expect(w.jobs[0].state).toBe("running");
+  });
+
+  function setTimeoutMinutes(repo: string, minutes: number): void {
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, readFileSync(cfg, "utf8") + `helper:\n  timeoutMinutes: ${minutes}\n`);
+  }
+
+  it("result event with is_error marks the job failed even on exit 0, and commits leftovers", async () => {
+    process.env.FAKE_MODE = "error-result";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    const job = w.jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.exitCode).toBe(0);
+    expect(job.error).toContain("error_during_execution");
+    expect(job.error).toContain("something broke after exit");
+    expect(job.error).toContain("error result stderr");
+    expect(job.tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
+    expect(git(job.worktree, "status", "--porcelain").trim()).toBe("");
+    expect(git(job.worktree, "log", "-1", "--format=%s").trim()).toBe("harness: uncommitted changes from helper");
+    expect(existsSync(join(job.worktree, "leftover.txt"))).toBe(true);
+  });
+
+  it("failed helper error includes result subtype/text and last 10 stderr lines, and commits leftovers", async () => {
+    process.env.FAKE_MODE = "fail-detail";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    const job = w.jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.exitCode).toBe(3);
+    expect(job.error).toContain("helper exited with code 3");
+    expect(job.error).toContain("error_max_turns");
+    expect(job.error).toContain("ran out of turns halfway through");
+    expect(job.error).toContain("stderr line 15");
+    expect(job.error).not.toContain("stderr line 5");
+    expect(git(job.worktree, "status", "--porcelain").trim()).toBe("");
+    expect(existsSync(join(job.worktree, "partial.txt"))).toBe(true);
+  });
+
+  it("failed helper error is capped at 2000 characters", async () => {
+    process.env.FAKE_MODE = "fail-huge";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    const job = w.jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error!.length).toBeLessThanOrEqual(2000);
+    expect(job.error).toContain("helper exited with code 1");
+  });
+
+  it("commit failure while cleaning up a failed helper does not replace the original error", async () => {
+    process.env.FAKE_MODE = "fail-detail";
+    const repo = makeRepo();
+    const hook = join(repo, ".git", "hooks", "pre-commit");
+    writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+    chmodSync(hook, 0o755);
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    const job = w.jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error).toContain("helper exited with code 3");
+    expect(job.error).not.toContain("could not commit");
+    expect(existsSync(join(job.worktree, "partial.txt"))).toBe(true);
+  });
+
+  it("helper is killed after timeoutMinutes and leftovers are committed", async () => {
+    process.env.FAKE_MODE = "sleep-dirty";
+    const repo = makeRepo();
+    setTimeoutMinutes(repo, 0.02);
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job0 = m.status(jobId)[0];
+    const w = await m.wait([jobId], 20);
+    const job = w.jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error).toContain("helper timed out after 0.02 minutes");
+    expect(await until(() => !alive(job0.pid!), 5000)).toBe(true);
+    expect(git(job.worktree, "status", "--porcelain").trim()).toBe("");
+    expect(git(job.worktree, "log", "-1", "--format=%s").trim()).toBe("harness: uncommitted changes from helper");
+    expect(existsSync(join(job.worktree, "partial-timeout.txt"))).toBe(true);
+  });
+
+  it("SIGKILLs a helper that ignores SIGTERM 5 s after the timeout", async () => {
+    process.env.FAKE_MODE = "ignore-term";
+    const repo = makeRepo();
+    setTimeoutMinutes(repo, 0.02);
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job0 = m.status(jobId)[0];
+    const helperPidFile = side(job0, "helper.pid");
+    expect(await until(() => existsSync(helperPidFile))).toBe(true);
+    const helperPid = Number(readFileSync(helperPidFile, "utf8"));
+    const w = await m.wait([jobId], 20);
+    expect(w.jobs[0].state).toBe("failed");
+    expect(w.jobs[0].error).toContain("helper timed out after 0.02 minutes");
+    expect(await until(() => !alive(helperPid), 3000)).toBe(true);
+    expect(existsSync(join(w.jobs[0].worktree, "partial-kill.txt"))).toBe(true);
+  }, 25_000);
+
+  it("does not record costUsd when modelUsage has costBasis unknown", async () => {
+    process.env.FAKE_MODE = "unknown-cost";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const w = await m.wait([jobId], 20);
+    expect(w.jobs[0].state).toBe("done");
+    expect(w.jobs[0].costUsd).toBeUndefined();
+    expect(w.jobs[0].tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
   });
 });

@@ -215,7 +215,12 @@ describe("mode", () => {
   });
 });
 
-function fakeJob(r: string, id: string, state: string, opts: { worktree?: boolean; stream?: string } = {}) {
+function fakeJob(
+  r: string,
+  id: string,
+  state: string,
+  opts: { worktree?: boolean; stream?: string; tokens?: { input: number; output: number; cacheRead: number }; costUsd?: number } = {},
+) {
   const dir = join(r, ".harness", "jobs", id);
   mkdirSync(dir, { recursive: true });
   const wt = join(r, ".harness", "worktrees", id);
@@ -225,6 +230,8 @@ function fakeJob(r: string, id: string, state: string, opts: { worktree?: boolea
   writeFileSync(join(dir, "job.json"), JSON.stringify({
     id, role: "coder", profileName: "go", task: "t", baseRef: "HEAD", branch, worktree: wt,
     state, createdAt: new Date().toISOString(), lastActivity: "editing",
+    ...(opts.tokens ? { tokens: opts.tokens } : {}),
+    ...(opts.costUsd !== undefined ? { costUsd: opts.costUsd } : {}),
   }));
   if (opts.stream !== undefined) writeFileSync(join(dir, "stream.jsonl"), opts.stream);
   return { dir, wt, branch };
@@ -309,7 +316,8 @@ describe("status and logs", () => {
       ] } }),
       "not json",
       JSON.stringify({ type: "mystery", foo: 1 }),
-      JSON.stringify({ type: "result", subtype: "success", result: "All done", total_cost_usd: 0.0123 }),
+      JSON.stringify({ type: "result", subtype: "success", result: "All done", total_cost_usd: 0.0123,
+        usage: { input_tokens: 120, output_tokens: 34, cache_read_input_tokens: 56 } }),
     ].join("\n") + "\n";
     fakeJob(r, "j-1", "done", { stream });
     fakeJob(r, "j-2", "done");
@@ -320,10 +328,50 @@ describe("status and logs", () => {
     expect(t).toContain("Read");
     expect(t).toContain("/x/y.ts");
     expect(t).toContain("All done");
+    expect(t).toContain("120");
+    expect(t).toContain("34");
+    expect(t).toContain("56");
+    expect(t).toContain("$0.0123");
     expect(t).not.toContain("mystery");
     lines = [];
     await logsCmd(r, "j-2", out);
     expect(text()).toMatch(/no stream/i);
     await expect(logsCmd(r, "nope", out)).rejects.toThrow(/No job/);
+  });
+
+  it("logs shows tokens but hides cost when modelUsage costBasis is unknown", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const stream = JSON.stringify({
+      type: "result", subtype: "success", result: "Done", total_cost_usd: 9.99,
+      usage: { input_tokens: 11, output_tokens: 22, cache_read_input_tokens: 33 },
+      modelUsage: { m1: { costBasis: "unknown" } },
+    }) + "\n";
+    fakeJob(r, "j-u", "done", { stream });
+    lines = [];
+    await logsCmd(r, "j-u", out);
+    const t = text();
+    expect(t).toContain("11");
+    expect(t).toContain("22");
+    expect(t).toContain("33");
+    expect(t).not.toContain("9.99");
+    expect(t).not.toContain("cost");
+  });
+
+  it("status shows tokens and cost when recorded", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    fakeJob(r, "j-t", "done", {
+      tokens: { input: 120, output: 34, cacheRead: 56 },
+      costUsd: 0.0123,
+    });
+    lines = [];
+    await statusCmd(r, out);
+    const t = text();
+    expect(t).toMatch(/j-t\s+coder\s+done/);
+    expect(t).toContain("120");
+    expect(t).toContain("34");
+    expect(t).toContain("56");
+    expect(t).toContain("0.0123");
   });
 });

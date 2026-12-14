@@ -31,6 +31,7 @@ export interface Job {
   summary?: string;
   lastActivity?: string;
   costUsd?: number;
+  tokens?: { input: number; output: number; cacheRead: number };
 }
 
 const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];

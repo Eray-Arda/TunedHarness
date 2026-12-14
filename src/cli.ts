@@ -188,6 +188,14 @@ function age(iso: string): string {
   return `${Math.round(s / 86400)}d`;
 }
 
+function tokenCell(t: Job["tokens"]): string {
+  return t ? `${t.input}/${t.output}/${t.cacheRead}` : "";
+}
+
+function costCell(costUsd: number | undefined): string {
+  return typeof costUsd === "number" ? `$${costUsd.toFixed(4)}` : "";
+}
+
 export async function statusCmd(cwd: string, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
   const jobs = new JobManager(root).status();
@@ -195,8 +203,12 @@ export async function statusCmd(cwd: string, out: Out = console.log): Promise<vo
     out("No jobs.");
     return;
   }
-  const rows = [["ID", "ROLE", "STATE", "AGE", "LAST ACTIVITY"]];
-  for (const j of jobs) rows.push([j.id, j.role, j.state, age(j.createdAt), j.lastActivity ?? ""]);
+  const rows = [["ID", "ROLE", "STATE", "AGE", "TOKENS", "COST", "LAST ACTIVITY"]];
+  for (const j of jobs) {
+    rows.push([
+      j.id, j.role, j.state, age(j.createdAt), tokenCell(j.tokens), costCell(j.costUsd), j.lastActivity ?? "",
+    ]);
+  }
   const w = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
   for (const r of rows) out(r.map((c, i) => c.padEnd(w[i])).join("  ").trimEnd());
 }
@@ -224,8 +236,17 @@ export function renderEvent(ev: any): string[] {
     return lines;
   }
   if (ev.type === "result") {
-    const cost = typeof ev.total_cost_usd === "number" ? ` (cost $${ev.total_cost_usd.toFixed(4)})` : "";
-    return [`result [${ev.subtype ?? "?"}]: ${short(ev.result ?? "", 300)}${cost}`];
+    let tokens = "";
+    if (ev.usage && typeof ev.usage === "object") {
+      const n = (v: unknown) => (typeof v === "number" ? v : 0);
+      tokens = ` (tokens: ${n(ev.usage.input_tokens)} in, ${n(ev.usage.output_tokens)} out, ${n(ev.usage.cache_read_input_tokens)} cache)`;
+    }
+    const mu = ev.modelUsage;
+    const unknownCost = !!mu && typeof mu === "object"
+      && Object.values(mu).some((entry: any) => entry?.costBasis === "unknown");
+    const cost = !unknownCost && typeof ev.total_cost_usd === "number"
+      ? ` (cost $${ev.total_cost_usd.toFixed(4)})` : "";
+    return [`result [${ev.subtype ?? "?"}]: ${short(ev.result ?? "", 300)}${tokens}${cost}`];
   }
   return [];
 }

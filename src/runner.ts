@@ -7,6 +7,8 @@ import { prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
 
+const MAX_ERROR_CHARS = 2000;
+
 function describeEvent(ev: any): string | undefined {
   if (ev?.type === "assistant" && Array.isArray(ev.message?.content)) {
     for (const block of ev.message.content) {
@@ -32,6 +34,45 @@ function commitLeftovers(worktree: string): void {
     ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
   git(worktree, ["add", "-A"]);
   git(worktree, [...ident, "-c", "commit.gpgsign=false", "commit", "-m", "harness: uncommitted changes from helper"]);
+}
+
+/** Best-effort leftover commit for a failed or timed-out helper: never masks the original error. */
+function commitLeftoversQuietly(worktree: string): void {
+  try {
+    commitLeftovers(worktree);
+  } catch { /* keep the original error */ }
+}
+
+function lastStderrLines(file: string, maxLines: number): string {
+  let raw: string;
+  try { raw = readFileSync(file, "utf8"); } catch { return ""; }
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length === 0) return "";
+  return lines.slice(-maxLines).join("\n");
+}
+
+function failureError(
+  base: string,
+  detail: { subtype?: string; text?: string },
+  stderrFile: string,
+): string {
+  const parts = [base];
+  if (detail.subtype !== undefined || detail.text !== undefined) {
+    const sub = detail.subtype ?? "?";
+    const text = detail.text ? `: ${detail.text}` : "";
+    parts.push(`result [${sub}]${text}`);
+  }
+  const tail = lastStderrLines(stderrFile, 10);
+  if (tail) parts.push(`stderr:\n${tail}`);
+  return parts.join("\n").slice(0, MAX_ERROR_CHARS);
+}
+
+/** True when Claude Code could not price one of the models in the result. */
+function hasUnknownCost(ev: any): boolean {
+  const usage = ev?.modelUsage;
+  if (!usage || typeof usage !== "object") return false;
+  return Object.values(usage).some((entry: any) => entry?.costBasis === "unknown");
 }
 
 async function main(): Promise<void> {
@@ -80,10 +121,27 @@ async function main(): Promise<void> {
 
     let summary: string | undefined;
     let costUsd: number | undefined;
+    let tokens: Job["tokens"];
+    let resultIsError = false;
+    let resultSubtype: string | undefined;
+    let resultText: string | undefined;
     let lastActivity: string | undefined;
     let flushedActivity: string | undefined;
     let lastFlush = 0;
     let buf = "";
+    let timedOut = false;
+
+    const timeoutMs = cfg.helper.timeoutMinutes * 60_000;
+    let killTimer: NodeJS.Timeout | undefined;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGTERM"); } catch { /* already gone */ }
+      killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      }, 5000);
+      killTimer.unref();
+    }, timeoutMs);
+    timeoutTimer.unref();
 
     const handleLine = (line: string) => {
       if (!line.trim()) return;
@@ -92,8 +150,27 @@ async function main(): Promise<void> {
       const act = describeEvent(ev);
       if (act) lastActivity = act;
       if (ev.type === "result") {
-        if (typeof ev.result === "string") summary = ev.result;
-        if (typeof ev.total_cost_usd === "number") costUsd = ev.total_cost_usd;
+        if (typeof ev.result === "string") {
+          summary = ev.result;
+          resultText = ev.result;
+        } else if (Array.isArray(ev.errors) && ev.errors.length > 0) {
+          resultText = ev.errors.map(String).join("; ");
+        }
+        if (typeof ev.subtype === "string") resultSubtype = ev.subtype;
+        if (ev.is_error === true) resultIsError = true;
+        if (ev.usage && typeof ev.usage === "object") {
+          const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+          tokens = {
+            input: num(ev.usage.input_tokens),
+            output: num(ev.usage.output_tokens),
+            cacheRead: num(ev.usage.cache_read_input_tokens),
+          };
+        }
+        if (hasUnknownCost(ev)) {
+          costUsd = undefined;
+        } else if (typeof ev.total_cost_usd === "number") {
+          costUsd = ev.total_cost_usd;
+        }
       }
       if (lastActivity !== flushedActivity && Date.now() - lastFlush > 500) {
         flushedActivity = lastActivity;
@@ -113,18 +190,36 @@ async function main(): Promise<void> {
     });
     child.stderr.on("data", (chunk: Buffer) => appendFileSync(stderrFile, chunk));
 
-    const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-      child.on("error", reject);
-      child.on("close", (code, signal) => resolve({ code, signal }));
-    });
+    let code: number | null;
+    let signal: NodeJS.Signals | null;
+    try {
+      ({ code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (code, signal) => resolve({ code, signal }));
+      }));
+    } finally {
+      clearTimeout(timeoutTimer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+    }
     handleLine(buf);
 
     const base: Partial<Job> = {
       ...(summary !== undefined ? { summary } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),
+      ...(tokens !== undefined ? { tokens } : {}),
       ...(lastActivity !== undefined ? { lastActivity } : {}),
     };
-    if (code === 0) {
+    const detail = { subtype: resultSubtype, text: resultText };
+
+    if (timedOut) {
+      commitLeftoversQuietly(job.worktree);
+      finish({
+        ...base,
+        state: "failed",
+        ...(code !== null ? { exitCode: code } : {}),
+        error: failureError(`helper timed out after ${cfg.helper.timeoutMinutes} minutes`, detail, stderrFile),
+      });
+    } else if (code === 0 && !resultIsError) {
       try {
         commitLeftovers(job.worktree);
       } catch (e) {
@@ -133,11 +228,15 @@ async function main(): Promise<void> {
       }
       finish({ ...base, state: "done", exitCode: 0 });
     } else {
+      commitLeftoversQuietly(job.worktree);
+      const baseError = code !== null
+        ? (code === 0 && resultIsError ? "helper reported an error" : `helper exited with code ${code}`)
+        : `helper killed by ${signal}`;
       finish({
         ...base,
         state: "failed",
         ...(code !== null ? { exitCode: code } : {}),
-        error: code !== null ? `helper exited with code ${code}` : `helper killed by ${signal}`,
+        error: failureError(baseError, detail, stderrFile),
       });
     }
   } catch (e) {
