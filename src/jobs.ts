@@ -129,7 +129,10 @@ export class JobManager {
     const { profileName, profile } = resolveRole(cfg, i.role);
     // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
     // the runner rebuilds it from its own inherited environment, so no token touches disk.
-    buildHelperLaunch({ profileName, profile, worktree: this.repoRoot, prompt: i.task, env: process.env });
+    buildHelperLaunch({
+      profileName, profile, worktree: this.repoRoot, prompt: i.task, env: process.env,
+      helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
+    });
 
     const requested = i.baseRef ?? "HEAD";
     let baseRef: string;
