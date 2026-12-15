@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HarnessError } from "./errors.js";
@@ -91,6 +91,78 @@ export function runWorktreeCommand(
     timedOut: err?.code === "ETIMEDOUT",
     output: `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim(),
   };
+}
+
+const MAX_WORKTREE_OUTPUT_CHARS = 1024 * 1024; // ~spawnSync's default maxBuffer
+
+/**
+ * Async sibling of `runWorktreeCommand` for `worktree.teardown`: same `sh -c` command, inherited
+ * environment and result shape, but the child leads its own process group (`detached`) so a timeout
+ * kills the shell and all of its descendants (SIGTERM to the group, then SIGKILL after 2 s).
+ * Never rejects: spawn errors resolve with `ok: false`.
+ */
+export function runWorktreeCommandAsync(
+  cwd: string,
+  command: string,
+  timeoutMs?: number,
+): Promise<WorktreeCommandResult> {
+  return new Promise<WorktreeCommandResult>((resolvePromise) => {
+    let output = "";
+    const append = (chunk: Buffer | string) => {
+      output += chunk.toString();
+      if (output.length > MAX_WORKTREE_OUTPUT_CHARS) output = output.slice(-MAX_WORKTREE_OUTPUT_CHARS);
+    };
+    let settled = false;
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const finish = (result: WorktreeCommandResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolvePromise(result);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("sh", ["-c", command], {
+        cwd,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      finish({ ok: false, status: null, signal: null, timedOut: false, output: String(e).trim() });
+      return;
+    }
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } }
+    };
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killGroup("SIGTERM");
+        killTimer = setTimeout(() => killGroup("SIGKILL"), 2000);
+        killTimer.unref();
+      }, timeoutMs);
+      timer.unref();
+    }
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    child.on("error", (e) => {
+      append(String(e));
+      finish({ ok: false, status: null, signal: null, timedOut, output: output.trim() });
+    });
+    child.on("close", (code, signal) => {
+      finish({
+        ok: !timedOut && code === 0 && signal === null,
+        status: code,
+        signal,
+        timedOut,
+        output: output.trim(),
+      });
+    });
+  });
 }
 
 export function prepareWorktree(

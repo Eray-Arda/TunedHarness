@@ -11,7 +11,7 @@ import type { Finding } from "./findings.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
   headSha, isInHead, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
-  pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommand, treeOf,
+  pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
 } from "./git.js";
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, withLock, withLockSync,
@@ -246,18 +246,18 @@ export function mergeLockGiveUpMs(cfg: {
 
 /**
  * Run the configured `worktree.teardown` command via `sh -c` inside the worktree before it is removed
- * (merge, `harness clean`, auto-prune). Shares the setup code path (`runWorktreeCommand`), times out
- * after two minutes and never throws: a failure or timeout is appended to `teardown.log` in the job dir
- * and removal still goes ahead.
+ * (merge, `harness clean`, auto-prune). Uses the async runner so a timeout kills the whole process
+ * group; times out after two minutes and never throws (or rejects): a failure or timeout is appended
+ * to `teardown.log` in the job dir and removal still goes ahead.
  */
-export function runTeardown(repoRoot: string, jobDir: string, wtPath: string): void {
+export async function runTeardown(repoRoot: string, jobDir: string, wtPath: string): Promise<void> {
   try {
     if (!existsSync(wtPath)) return;
     let cfg;
     try { cfg = loadConfig(repoRoot); } catch { return; }
     const command = cfg.worktree.teardown;
     if (!command) return;
-    const r = runWorktreeCommand(wtPath, command, TEARDOWN_TIMEOUT_MS);
+    const r = await runWorktreeCommandAsync(wtPath, command, TEARDOWN_TIMEOUT_MS);
     if (r.ok) return;
     const what = r.timedOut
       ? `timed out after ${TEARDOWN_TIMEOUT_MS / 1000}s`
@@ -917,7 +917,7 @@ export class JobManager {
       }
       if (!hasNewCommits(this.repoRoot, job.branch)) {
         try {
-          runTeardown(this.repoRoot, this.dir(id), job.worktree);
+          await runTeardown(this.repoRoot, this.dir(id), job.worktree);
           removeWorktree(this.repoRoot, job.worktree);
         } catch { /* already gone */ }
         const now = new Date().toISOString();
@@ -963,7 +963,7 @@ export class JobManager {
         return { ok: false as const, reason: "CONFLICT" as const, conflicts: r.conflicts, hint };
       }
       try {
-        runTeardown(this.repoRoot, this.dir(id), job.worktree);
+        await runTeardown(this.repoRoot, this.dir(id), job.worktree);
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* already gone; the merge itself succeeded */ }
       const now = new Date().toISOString();
@@ -976,7 +976,7 @@ export class JobManager {
         state: "merged", endedAt: now, mergedAt: now, mergeCommit: r.commit,
         ...(reuse ? { mergeVerification: preVerification } : {}),
       }));
-      const alsoMerged = this.closeContained();
+      const alsoMerged = await this.closeContained();
       const verification = reuse ? preVerification : await this.verifyMerged(job, r.commit);
       return {
         ok: true as const, merged: true as const, commit: r.commit,
@@ -1086,7 +1086,7 @@ export class JobManager {
   }
 
   /** Mark done jobs whose work reached HEAD through another job (a follow-up built on their branch). */
-  private closeContained(): string[] {
+  private async closeContained(): Promise<string[]> {
     const closed: string[] = [];
     for (const job of this.listAll()) {
       if (job.state !== "done") continue;
@@ -1095,7 +1095,7 @@ export class JobManager {
       if (!isInHead(this.repoRoot, job.branch)) continue;
       try {
         if (dirtyFiles(job.worktree, { untracked: true }).length > 0) continue;
-        runTeardown(this.repoRoot, this.dir(job.id), job.worktree);
+        await runTeardown(this.repoRoot, this.dir(job.id), job.worktree);
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* worktree already gone */ }
       const now = new Date().toISOString();
@@ -1112,7 +1112,7 @@ export class JobManager {
    * by age; `*.stale.*`; `*.tmp` older than an hour); (d) `worktree.retainDays` cleanup of old
    * merged/cancelled/failed jobs.
    */
-  pruneStale(): PruneSummary {
+  async pruneStale(): Promise<PruneSummary> {
     const summary: PruneSummary = {
       removedJobs: [], prunedWorktrees: 0, removedLocks: [], removedVerifyWorktrees: [],
     };
@@ -1124,7 +1124,7 @@ export class JobManager {
     } catch { /* best effort */ }
     try { this.pruneVerifyWorktrees(summary); } catch { /* best effort */ }
     try { this.pruneLockFiles(summary); } catch { /* best effort */ }
-    try { this.pruneRetainedJobs(summary); } catch { /* best effort */ }
+    try { await this.pruneRetainedJobs(summary); } catch { /* best effort */ }
     return summary;
   }
 
@@ -1186,7 +1186,7 @@ export class JobManager {
     }
   }
 
-  private pruneRetainedJobs(summary: PruneSummary): void {
+  private async pruneRetainedJobs(summary: PruneSummary): Promise<void> {
     let locked = false;
     try { locked = tryAcquireMergeLock(this.repoRoot); } catch { locked = false; }
     if (!locked) return; // a live merge/followUp/revert holds the merge lock: skip this step
@@ -1225,7 +1225,7 @@ export class JobManager {
             if (dirtyFiles(job.worktree, { untracked: true }).length > 0) continue;
           } catch { continue; }
         }
-        runTeardown(this.repoRoot, dir, job.worktree);
+        await runTeardown(this.repoRoot, dir, job.worktree);
         if (existsSync(job.worktree)) {
           try { removeWorktree(this.repoRoot, job.worktree); } catch { continue; }
         }

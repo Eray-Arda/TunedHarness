@@ -341,7 +341,7 @@ function branchExists(root: string, branch: string): boolean {
 export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: boolean }, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
   if (opts.stale) {
-    const summary = new JobManager(root).pruneStale();
+    const summary = await new JobManager(root).pruneStale();
     const parts: string[] = [];
     if (summary.prunedWorktrees > 0) parts.push(`${summary.prunedWorktrees} stale worktree record(s)`);
     if (summary.removedVerifyWorktrees.length > 0) parts.push(`verify worktrees: ${summary.removedVerifyWorktrees.join(", ")}`);
@@ -372,7 +372,7 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: bool
     const what: string[] = [];
     if (existsSync(job.worktree)) {
       try {
-        runTeardown(root, dir, job.worktree);
+        await runTeardown(root, dir, job.worktree);
         removeWorktree(root, job.worktree);
         what.push("worktree");
       } catch (e) {
