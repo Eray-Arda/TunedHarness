@@ -33,7 +33,12 @@ export interface HarnessConfig {
   };
   worktree: { setup?: string; link: string[] };
   /** Optional sandboxed command run in the worktree after a helper changes files. */
-  verify?: { command: string; timeoutMinutes: number };
+  verify?: {
+    command: string;
+    timeoutMinutes: number;
+    /** Also run it on the merge commit after each successful merge. Default true. */
+    postMerge: boolean;
+  };
 }
 
 const profileSchema = z
@@ -71,6 +76,7 @@ const configSchema = z.object({
     .object({
       command: z.string().trim().min(1),
       timeoutMinutes: z.number().positive().default(10),
+      postMerge: z.boolean().default(true),
     })
     .optional(),
   worktree: z
@@ -147,6 +153,7 @@ profiles:                   # how a helper is run
 # verify:                   # optional sandboxed check run after a helper commits changes
 #   command: npm test       # failure/timeout fails the job with the output tail
 #   timeoutMinutes: 10
+#   postMerge: true         # also run it on the merged result after each merge (default true; false skips)
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   link: [node_modules]    # paths symlinked from the main tree

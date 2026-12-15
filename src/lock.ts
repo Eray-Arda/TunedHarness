@@ -70,11 +70,11 @@ function release(file: string): void {
 }
 
 /** Exclusive lockfile keyed to the owner pid; only a dead owner's lock is taken over. */
-export async function withLock<T>(file: string, fn: () => T | Promise<T>): Promise<T> {
+export async function withLock<T>(file: string, fn: () => T | Promise<T>, giveUpMs = GIVE_UP_MS): Promise<T> {
   mkdirSync(dirname(file), { recursive: true });
   const start = Date.now();
   while (!tryAcquireLock(file)) {
-    if (Date.now() - start > GIVE_UP_MS) throw new Error(`Timed out waiting for lock ${file}`);
+    if (Date.now() - start > giveUpMs) throw new Error(`Timed out waiting for lock ${file}`);
     await new Promise((r) => setTimeout(r, 25));
   }
   try {

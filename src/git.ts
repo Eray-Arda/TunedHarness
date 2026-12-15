@@ -48,18 +48,23 @@ export function createWorktree(
   return { path, branch };
 }
 
-export function prepareWorktree(
-  repoRoot: string,
-  wtPath: string,
-  wt: HarnessConfig["worktree"],
-): void {
-  for (const rel of wt.link) {
+/** Symlink the configured `worktree.link` paths from the main tree into a worktree. */
+export function linkWorktreePaths(repoRoot: string, wtPath: string, link: string[]): void {
+  for (const rel of link) {
     const src = join(repoRoot, rel);
     const dest = join(wtPath, rel);
     if (!existsSync(src) || existsSync(dest)) continue;
     mkdirSync(dirname(dest), { recursive: true });
     symlinkSync(src, dest);
   }
+}
+
+export function prepareWorktree(
+  repoRoot: string,
+  wtPath: string,
+  wt: HarnessConfig["worktree"],
+): void {
+  linkWorktreePaths(repoRoot, wtPath, wt.link);
   if (wt.setup) {
     const r = spawnSync("sh", ["-c", wt.setup], { cwd: wtPath, encoding: "utf8" });
     if (r.error || r.status !== 0) {
@@ -72,6 +77,21 @@ export function prepareWorktree(
 
 export function removeWorktree(repoRoot: string, wtPath: string): void {
   git(repoRoot, ["worktree", "remove", "--force", wtPath]);
+}
+
+/** Forget worktrees whose directories are gone. */
+export function pruneWorktrees(repoRoot: string): void {
+  git(repoRoot, ["worktree", "prune"]);
+}
+
+/** Check out `commit` (detached) into a new worktree at `wtPath`. */
+export function addDetachedWorktree(repoRoot: string, wtPath: string, commit: string): void {
+  mkdirSync(dirname(wtPath), { recursive: true });
+  try {
+    git(repoRoot, ["worktree", "add", "--detach", wtPath, commit]);
+  } catch (e) {
+    throw new HarnessError("WORKTREE_FAILED", `Could not create worktree ${wtPath}: ${gitFailMessage(e)}`);
+  }
 }
 
 export function diffStat(wtPath: string, baseRef: string): string {
@@ -157,4 +177,95 @@ export function isInHead(repoRoot: string, ref: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** True when local branch `branch` exists. */
+export function branchExists(repoRoot: string, branch: string): boolean {
+  try {
+    git(repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
+
+/** Name-status lines and the full patch of `baseRef...branch`, run in the repo root so it outlives the worktree. */
+export function branchDiff(
+  repoRoot: string,
+  baseRef: string,
+  branch: string,
+  path?: string,
+): { files: string[]; patch: string } {
+  const range = `${baseRef}...${branch}`;
+  const spec = path ? ["--", path] : [];
+  const run = (extra: string[]): string => {
+    try {
+      return execFileSync("git", ["diff", "--no-color", "--no-ext-diff", ...extra, range, ...spec], {
+        cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: MAX_GIT_OUTPUT,
+      });
+    } catch (e) {
+      throw new HarnessError("DIFF_FAILED", `Could not diff ${range}: ${gitFailMessage(e)}`);
+    }
+  };
+  const files = run(["--name-status"]).split("\n").filter(Boolean);
+  return { files, patch: run([]) };
+}
+
+/**
+ * Predict a merge of `branch` into HEAD without touching the tree, index or refs
+ * (`git merge-tree` only writes unreachable objects). Undefined when git cannot say
+ * (old git, missing branch, ...).
+ */
+export function mergeCheck(repoRoot: string, branch: string): { clean: boolean; conflicts: string[] } | undefined {
+  const r = spawnSync("git", ["merge-tree", "--write-tree", "--name-only", "HEAD", branch], {
+    cwd: repoRoot, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT,
+  });
+  if (r.error) return undefined;
+  if (r.status === 0) return { clean: true, conflicts: [] };
+  if (r.status !== 1) return undefined;
+  // Output: tree id, then the conflicted file names, a blank line, then informational messages.
+  // A bad ref also exits 1 but prints no tree id.
+  const lines = r.stdout.split("\n");
+  if (!/^[0-9a-f]{40,64}$/.test(lines[0])) return undefined;
+  const conflicts: string[] = [];
+  for (const line of lines.slice(1)) {
+    if (line === "") break;
+    if (!conflicts.includes(line)) conflicts.push(line);
+  }
+  return { clean: false, conflicts };
+}
+
+/** Number of parents of `commit`. */
+export function parentCount(repoRoot: string, commit: string): number {
+  return git(repoRoot, ["rev-list", "--parents", "-n", "1", commit]).trim().split(/\s+/).length - 1;
+}
+
+/**
+ * Revert `commit` on the current branch (`-m 1` for a merge commit). On conflict the revert is aborted,
+ * the tree is reset to where it was and the conflicting files are returned.
+ */
+export function revertCommit(
+  repoRoot: string,
+  commit: string,
+): { ok: true; commit: string } | { ok: false; conflicts: string[] } {
+  const origHead = git(repoRoot, ["rev-parse", "HEAD"]).trim();
+  const args = ["revert", "--no-edit", ...(parentCount(repoRoot, commit) > 1 ? ["-m", "1"] : []), commit];
+  try {
+    git(repoRoot, args);
+  } catch (e) {
+    let conflicts: string[] = [];
+    try {
+      conflicts = git(repoRoot, ["diff", "--name-only", "--diff-filter=U"])
+        .split("\n").map((s) => s.trim()).filter(Boolean);
+    } catch { /* ignore */ }
+    try { git(repoRoot, ["revert", "--abort"]); } catch { /* no revert in progress */ }
+    git(repoRoot, ["reset", "--hard", origHead]);
+    if (conflicts.length === 0) {
+      throw new HarnessError("REVERT_FAILED", `Revert of ${commit} failed: ${gitFailMessage(e)}`);
+    }
+    return { ok: false, conflicts };
+  }
+  return { ok: true, commit: git(repoRoot, ["rev-parse", "HEAD"]).trim() };
 }

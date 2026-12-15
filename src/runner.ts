@@ -6,7 +6,7 @@ import { loadConfig, resolveRole } from "./config.js";
 import { prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
-import { runVerification } from "./verify.js";
+import { runConfiguredVerification } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
 
@@ -42,13 +42,6 @@ function commitLeftoversQuietly(worktree: string): void {
   try {
     commitLeftovers(worktree);
   } catch { /* keep the original error */ }
-}
-
-function tailLines(text: string, maxLines: number): string {
-  if (!text) return "";
-  const lines = text.replace(/\r\n/g, "\n").trimEnd().split("\n");
-  if (lines.length === 1 && lines[0] === "") return "";
-  return lines.slice(-maxLines).join("\n");
 }
 
 function lastStderrLines(file: string, maxLines: number): string {
@@ -315,25 +308,9 @@ async function main(): Promise<void> {
       if (cfg.verify && !cfg.roles[job.role].readOnly) {
         const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
-          const v = await runVerification({
-            command: cfg.verify.command,
-            cwd: job.worktree,
-            timeoutMs: cfg.verify.timeoutMinutes * 60_000,
-            env: process.env,
-            secretEnvNames: Object.values(cfg.profiles)
-              .map((p) => p.tokenEnv)
-              .filter((n): n is string => !!n),
-          });
-          const outputTail = tailLines(v.output, 20);
-          verification = {
-            command: cfg.verify.command,
-            ok: v.ok,
-            ...(v.exitCode !== null ? { exitCode: v.exitCode } : {}),
-            ...(v.signal ? { signal: v.signal } : {}),
-            ...(v.timedOut ? { timedOut: true } : {}),
-            durationMs: v.durationMs,
-            ...(outputTail ? { outputTail } : {}),
-          };
+          const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree);
+          const outputTail = record.outputTail ?? "";
+          verification = record;
           if (!v.ok) {
             const reason = v.timedOut
               ? `verification timed out after ${cfg.verify.timeoutMinutes} minutes`
