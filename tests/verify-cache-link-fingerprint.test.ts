@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -104,7 +104,7 @@ describe("verify cache link fingerprint", () => {
 
   it("includes the realpath of a symlinked link path", () => {
     const repo = makeRepo();
-    const target = mkdtempSync(join(tmpdir(), "th-verify-link-fp-target-"));
+    const target = realpathSync(mkdtempSync(join(tmpdir(), "th-verify-link-fp-target-")));
     dirs.push(target);
     writeFileSync(join(target, ".package-lock.json"), "v1\n");
     symlinkSync(target, join(repo, "node_modules"));
@@ -113,7 +113,7 @@ describe("verify cache link fingerprint", () => {
     expect(fp).toContain(`link:${target}`);
 
     // Repointing the symlink to another directory with an identical lock changes the key.
-    const target2 = mkdtempSync(join(tmpdir(), "th-verify-link-fp-target2-"));
+    const target2 = realpathSync(mkdtempSync(join(tmpdir(), "th-verify-link-fp-target2-")));
     dirs.push(target2);
     writeFileSync(join(target2, ".package-lock.json"), "v1\n");
     rmSync(join(repo, "node_modules"));
