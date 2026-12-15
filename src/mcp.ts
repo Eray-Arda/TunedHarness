@@ -28,7 +28,7 @@ function codeFingerprint(dir: string): string {
 }
 
 /** Compact job view for status/wait/cancel; full details live in `result`. */
-function compactJob(job: Job) {
+function compactJob(job: Job, blockedBy: string[] = []) {
   return {
     id: job.id,
     role: job.role,
@@ -40,6 +40,8 @@ function compactJob(job: Job) {
     lastActivityAt: job.lastActivityAt,
     error: job.error,
     permissionDenials: job.permissionDenials,
+    dependsOn: job.dependsOn,
+    blockedBy: blockedBy.length > 0 ? blockedBy : undefined,
     task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
   };
 }
@@ -74,6 +76,7 @@ export function createServer(
       return reply({ message: e instanceof Error ? e.message : String(e) }, true);
     }
   };
+  const view = (job: Job) => compactJob(job, jobs.blockedBy(job));
   const runWith = <A>(fn: (a: A) => object | Promise<object>) => (a: A) => run(() => fn(a))();
 
   server.registerTool(
@@ -85,14 +88,21 @@ export function createServer(
         "working tree. Dispatch several independent tasks to run them in parallel (extra jobs queue past maxParallel). " +
         "Next: call `wait` with the jobId(s), then `result`, and READ the diff before calling `merge`. " +
         "Give the helper a self-contained task; it cannot see this conversation. " +
-        "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD.",
+        "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD. " +
+        "Use `dependsOn` when task B needs task A's output (e.g. B writes tests against the API A is building): " +
+        "B stays queued until A is done, then starts with A's commits merged into its branch. " +
+        "Dependent jobs run sequentially, so leave `dependsOn` out for independent work.",
       inputSchema: {
         role: z.string().describe("Role name from .harness/config.yaml, e.g. 'coder'."),
         task: z.string().describe("Complete, self-contained instructions for the helper."),
         baseRef: z.string().optional().describe("Git ref to branch the worktree from. Default HEAD."),
+        dependsOn: z.array(z.string()).max(5).optional().describe(
+          "Up to 5 job ids (not failed or cancelled) whose work this job needs. It waits for them to be done, " +
+          "then their branches are merged into its own before it starts; if one fails or is cancelled, this job fails.",
+        ),
       },
     },
-    runWith(async (a: { role: string; task: string; baseRef?: string }) => jobs.dispatch(a)),
+    runWith(async (a: { role: string; task: string; baseRef?: string; dependsOn?: string[] }) => jobs.dispatch(a)),
   );
 
   server.registerTool(
@@ -119,7 +129,7 @@ export function createServer(
         "Returns immediately; use `wait` to block until jobs finish.",
       inputSchema: { jobId: z.string().optional().describe("A single job id; omit for all jobs.") },
     },
-    runWith(async (a: { jobId?: string }) => ({ jobs: jobs.status(a.jobId).map(compactJob) })),
+    runWith(async (a: { jobId?: string }) => ({ jobs: jobs.status(a.jobId).map(view) })),
   );
 
   server.registerTool(
@@ -137,7 +147,7 @@ export function createServer(
     },
     runWith(async (a: { jobIds: string[]; timeoutSec: number }) => {
       const r = await jobs.wait(a.jobIds, a.timeoutSec);
-      return { jobs: r.jobs.map(compactJob), timedOut: r.timedOut };
+      return { jobs: r.jobs.map(view), timedOut: r.timedOut };
     }),
   );
 
@@ -158,7 +168,7 @@ export function createServer(
     {
       description:
         "Merge a reviewed, done job's branch into the main working tree (strategy 'merge' or 'squash'). " +
-        "Only call after reading the diff from `result`. The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +
+        "Only call after reading the diff from `result`. Merging a job that has `dependsOn` also integrates its dependencies' commits (their jobs are then marked merged), so review ALL of their diffs first, and prefer strategy 'merge' for it (a squash leaves the dependency jobs unmerged). The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +
         "reason DIRTY means the main working tree has uncommitted changes (commit or stash them, then retry); " +
         "WORKTREE_DIRTY means the helper left uncommitted changes in its worktree; " +
         "CONFLICT means the branch conflicts with the current tree (the conflicting files are listed; the tree is left clean, so resolve by dispatching a follow-up task or merging by hand); " +
@@ -178,7 +188,7 @@ export function createServer(
         "Stop a queued or running job (kills the helper). Has no effect on jobs that already finished. Returns the job.",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
-    runWith(async (a: { jobId: string }) => ({ job: compactJob(jobs.cancel(a.jobId)) })),
+    runWith(async (a: { jobId: string }) => ({ job: view(jobs.cancel(a.jobId)) })),
   );
 
   server.registerTool(

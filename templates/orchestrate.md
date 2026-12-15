@@ -11,6 +11,10 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
 
 - Break the work into tasks that are independent: no task needs another's output,
   and tasks touch different files where possible.
+- If task B needs task A's output, dispatch B with `dependsOn: [<A's jobId>]` rather than
+  waiting and re-dispatching with `baseRef`: B stays queued until A is done, then starts with A's
+  commits merged in. Dependents run sequentially, so use it only where the output is needed.
+  Merging B also merges A, so read A's diff too.
 - Do small things yourself. Dispatch only work that is large enough to be worth a helper.
 - Give each helper a self-contained task: goal, relevant files, constraints, how to verify.
   Helpers do not see this conversation.

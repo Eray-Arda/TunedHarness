@@ -888,4 +888,234 @@ worktree:
     expect(w.jobs[0].costUsd).toBeUndefined();
     expect(w.jobs[0].tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
   });
+  describe("dependsOn", () => {
+    it("validates dependencies at dispatch", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      await expect(m.dispatch({ role: "coder", task: "b", dependsOn: ["nope-1"] }))
+        .rejects.toMatchObject({ code: "NO_SUCH_JOB" });
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      m.cancel(a);
+      await expect(m.dispatch({ role: "coder", task: "b", dependsOn: [a] }))
+        .rejects.toMatchObject({ code: "BAD_DEPENDENCY", message: expect.stringContaining(a) });
+      const f = (await m.dispatch({ role: "coder", task: "f" })).jobId;
+      patchJob(join(repo, ".harness", "jobs", f), () => ({ state: "failed" }));
+      await expect(m.dispatch({ role: "coder", task: "b", dependsOn: [f] }))
+        .rejects.toMatchObject({ code: "BAD_DEPENDENCY" });
+      const ids = [];
+      for (let i = 0; i < 6; i++) ids.push((await m.dispatch({ role: "coder", task: `x${i}` })).jobId);
+      await expect(m.dispatch({ role: "coder", task: "b", dependsOn: ids }))
+        .rejects.toMatchObject({ code: "BAD_DEPENDENCY", message: expect.stringMatching(/at most 5/) });
+      // A rejected dispatch leaves no worktree or job behind.
+      expect(m.status().length).toBe(2 + 6);
+      expect(readdirSync(join(repo, ".harness", "worktrees")).length).toBe(8);
+    });
+
+    it("deduplicates dependencies and stores them on the job", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const m = mgr(makeRepo());
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = await m.dispatch({ role: "coder", task: "b", dependsOn: [a, a] });
+      expect(m.status(b.jobId)[0].dependsOn).toEqual([a]);
+      expect(m.blockedBy(m.status(b.jobId)[0])).toEqual([a]);
+      const c = await m.dispatch({ role: "coder", task: "c", dependsOn: [] });
+      expect(m.status(c.jobId)[0].dependsOn).toBeUndefined();
+    });
+
+    it("a blocked job does not start and does not take a slot", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const repo = makeRepo(1);
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      const c = (await m.dispatch({ role: "coder", task: "c" })).jobId;
+      expect(m.status(a)[0].state).toBe("running");
+      expect(m.status(b)[0]).toMatchObject({ state: "queued" });
+      expect(m.status(c)[0].state).toBe("queued");
+      // A ends: exactly one of B (dependency satisfied) and C takes the only slot, whatever their id order.
+      patchJob(join(repo, ".harness", "jobs", a), () => ({ state: "done" }));
+      m.tick();
+      const states = [m.status(b)[0].state, m.status(c)[0].state].sort();
+      expect(states).toEqual(["queued", "running"]);
+      const [first, second] = m.status(b)[0].state === "running" ? [b, c] : [c, b];
+      m.cancel(first);
+      m.tick();
+      expect(m.status(second)[0].state).toBe("running");
+    });
+
+    it("an unrelated queued job starts while a blocked one waits (maxParallel 2)", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const m = mgr(makeRepo(2));
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      const c = (await m.dispatch({ role: "coder", task: "c" })).jobId;
+      expect(m.status(b)[0].state).toBe("queued");
+      expect(m.status(c)[0].state).toBe("running");
+      expect(m.blockedBy(m.status(b)[0])).toEqual([a]);
+      expect(m.blockedBy(m.status(c)[0])).toEqual([]);
+    });
+
+    it("starts after the dependency is done and sees its files; wait on the dependent alone works", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      expect(m.status(b)[0].state).toBe("queued");
+      const w = await m.wait([b], 25);
+      expect(w.timedOut).toBe(false);
+      const jb = w.jobs[0];
+      expect(jb.state).toBe("done");
+      expect(m.status(a)[0].state).toBe("done");
+      // fake-claude numbers its output file after the files already present: out-2 proves out-1 was there.
+      expect(existsSync(join(jb.worktree, "out-1.txt"))).toBe(true);
+      expect(existsSync(join(jb.worktree, "out-2.txt"))).toBe(true);
+      expect(m.blockedBy(jb)).toEqual([]);
+      const res = m.result(b);
+      expect(res.commits.length).toBeGreaterThanOrEqual(2);
+      expect(Date.parse(m.status(b)[0].startedAt!)).toBeGreaterThanOrEqual(Date.parse(m.status(a)[0].endedAt!));
+    });
+
+    it("merges several dependencies in order", async () => {
+      const repo = makeRepo();
+      process.env.FAKE_MODE = "unique";
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
+      const jc = (await m.wait([c], 25)).jobs[0];
+      expect(jc.state).toBe("done");
+      const log = git(jc.worktree, "log", "--format=%s", "-n", "10");
+      expect(log).toContain(`fake work ${a}`);
+      expect(log).toContain(`fake work ${b}`);
+      expect(log).toContain(`fake work ${c}`);
+    });
+
+    it("fails the dependent cleanly when the dependency is cancelled", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const m = mgr(makeRepo());
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      m.cancel(a);
+      const jb = (await m.wait([b], 10)).jobs[0];
+      expect(jb.state).toBe("failed");
+      expect(jb.error).toBe(`dependency ${a} cancelled`);
+      expect(jb.endedAt).toBeTruthy();
+      expect(jb.pid).toBeUndefined();
+      expect(existsSync(jb.worktree)).toBe(true);
+    });
+
+    it("fails the dependent cleanly when the dependency fails", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      patchJob(join(repo, ".harness", "jobs", a), () => ({ state: "failed", error: "boom" }));
+      const jb = (await m.wait([b], 10)).jobs[0];
+      expect(jb.state).toBe("failed");
+      expect(jb.error).toBe(`dependency ${a} failed`);
+      expect(existsSync(jb.worktree)).toBe(true);
+    });
+
+    it("fails the dependent when a running dependency's process vanishes", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      patchJob(join(repo, ".harness", "jobs", a), () => ({ pid: 2_000_000_000 }));
+      m.tick();
+      expect(m.status(a)[0].state).toBe("failed");
+      expect(m.status(b)[0]).toMatchObject({ state: "failed", error: `dependency ${a} failed` });
+    });
+
+    it("fails with the dependency and files named when a dependency conflicts", async () => {
+      process.env.FAKE_MODE = "conflict";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
+      const jc = (await m.wait([c], 25)).jobs[0];
+      expect(jc.state).toBe("failed");
+      expect(jc.error).toContain(`harness/${b}`);
+      expect(jc.error).toContain("shared.txt");
+      expect(jc.error).toMatch(/conflict/i);
+      expect(jc.endedAt).toBeTruthy();
+      // The merge was aborted: no conflict markers, no merge in progress, helper never ran.
+      expect(git(jc.worktree, "status", "--porcelain").trim()).toBe("");
+      expect(existsSync(join(jc.worktree, ".git"))).toBe(true);
+      expect(existsSync(join(process.env.FAKE_SIDE_DIR!, c, "prompt.txt"))).toBe(false);
+    });
+
+    it("fails clearly when a dependency branch no longer exists", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      await m.wait([a], 20);
+      process.env.FAKE_MODE = "sleep";
+      const blocker = (await m.dispatch({ role: "coder", task: "blocker" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a, blocker] })).jobId;
+      git(repo, "worktree", "remove", "--force", m.status(a)[0].worktree);
+      git(repo, "branch", "-D", `harness/${a}`);
+      patchJob(join(repo, ".harness", "jobs", blocker), () => ({ state: "done" }));
+      m.tick();
+      const jb = (await m.wait([b], 15)).jobs[0];
+      expect(jb.state).toBe("failed");
+      expect(jb.error).toContain(`harness/${a}`);
+      expect(jb.error).toMatch(/no longer exists/);
+    });
+
+    it("merges dependencies without a git identity", async () => {
+      const repo = makeRepo();
+      process.env.FAKE_MODE = "unique";
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      await m.wait([a, b], 20);
+      git(repo, "config", "--unset", "user.name");
+      git(repo, "config", "--unset", "user.email");
+      process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+      process.env.GIT_CONFIG_NOSYSTEM = "1";
+      process.env.FAKE_MODE = "uncommitted";
+      try {
+        const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
+        const jc = (await m.wait([c], 25)).jobs[0];
+        expect(jc.state).toBe("done");
+        const log = git(jc.worktree, "log", "--format=%s", "-n", "10");
+        expect(log).toContain(`fake work ${a}`);
+        expect(log).toContain(`fake work ${b}`);
+      } finally {
+        delete process.env.GIT_CONFIG_GLOBAL;
+        delete process.env.GIT_CONFIG_NOSYSTEM;
+      }
+    });
+
+    it("merging the dependent also closes the dependency job", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      await m.wait([a, b], 25);
+      expect(await m.merge(b, "merge")).toMatchObject({ ok: true, alsoMerged: [a] });
+      expect(m.status(a)[0].state).toBe("merged");
+      expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+      expect(existsSync(join(repo, "out-2.txt"))).toBe(true);
+    });
+
+    it("a follow-up does not re-apply or re-wait on dependencies", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      await m.wait([b], 25);
+      // Dependency later goes away (cancelled/failed state): the follow-up must still run.
+      patchJob(join(repo, ".harness", "jobs", a), () => ({ state: "failed" }));
+      await m.followUp(b, "again");
+      const jb = (await m.wait([b], 25)).jobs[0];
+      expect(jb.state).toBe("done");
+      expect(m.blockedBy(jb)).toEqual([]);
+    });
+  });
 });

@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole } from "./config.js";
-import { prepareWorktree } from "./git.js";
+import { mergeDependencyBranches, prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
 import { runVerification } from "./verify.js";
@@ -119,6 +119,7 @@ async function main(): Promise<void> {
         appendFileSync(file, (cur === "" || cur.endsWith("\n") ? "" : "\n") + missing.join("\n") + "\n");
       }
     }
+    if (!resumed && job.dependsOn?.length) mergeDependencyBranches(job.worktree, job.dependsOn);
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,

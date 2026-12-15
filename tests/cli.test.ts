@@ -362,6 +362,21 @@ describe("status and logs", () => {
     expect(text()).toMatch(/no jobs/i);
   });
 
+  it("status shows which dependencies block a queued job", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    fakeJob(r, "j-a", "running");
+    fakeJob(r, "j-b", "queued");
+    for (const [id, extra] of [["j-a", { pid: process.pid }], ["j-b", { dependsOn: ["j-a"] }]] as const) {
+      const f = join(r, ".harness", "jobs", id, "job.json");
+      writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), ...extra }));
+    }
+    lines = [];
+    await statusCmd(r, out);
+    expect(text()).toMatch(/j-b\s+coder\s+queued.*blocked: j-a/);
+    expect(text()).not.toMatch(/j-a\s+coder\s+running.*blocked/);
+  });
+
   it("logs renders known events, skips unknown, tolerates garbage and missing file", async () => {
     const r = makeRepo();
     await initCmd(r, out);

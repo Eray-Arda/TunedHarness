@@ -209,16 +209,18 @@ function costCell(costUsd: number | undefined): string {
 
 export async function statusCmd(cwd: string, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
-  const jobs = new JobManager(root).status();
+  const mgr = new JobManager(root);
+  const jobs = mgr.status();
   if (jobs.length === 0) {
     out("No jobs.");
     return;
   }
   const rows = [["ID", "ROLE", "STATE", "AGE", "TOKENS", "COST", "LAST ACTIVITY"]];
   for (const j of jobs) {
-    const activity = j.lastActivity
+    const blocked = mgr.blockedBy(j);
+    const activity = (j.lastActivity
       ? `${j.lastActivityAt ? `${age(j.lastActivityAt)} ` : ""}${j.lastActivity}`
-      : "";
+      : "") + (blocked.length > 0 ? `${j.lastActivity ? " " : ""}(blocked: ${blocked.join(", ")})` : "");
     rows.push([
       j.id, j.role, j.state, age(j.createdAt), tokenCell(j.tokens), costCell(j.costUsd), activity,
     ]);
