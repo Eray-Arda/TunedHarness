@@ -16,6 +16,7 @@ import {
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, withLock, withLockSync,
 } from "./lock.js";
+import { notifyJob } from "./notify.js";
 import { buildHelperLaunch } from "./profiles.js";
 import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
 
@@ -514,10 +515,13 @@ export class JobManager {
           // The runner is gone, but its detached helper group may still be editing the worktree.
           killOrphanedHelper(job.helperPid);
           // Re-check under the job lock: the runner may have written its final state meanwhile.
-          patchJob(this.dir(job.id), (j) =>
-            j.state === "running"
-              ? { state: "failed", error: "helper process vanished", endedAt: new Date().toISOString() }
-              : null);
+          let vanished = false;
+          const next = patchJob(this.dir(job.id), (j) => {
+            if (j.state !== "running") return null;
+            vanished = true;
+            return { state: "failed", error: "helper process vanished", endedAt: new Date().toISOString() };
+          });
+          if (vanished) notifyJob(this.repoRoot, next);
         } else {
           running++;
         }

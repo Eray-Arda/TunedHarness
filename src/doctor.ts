@@ -78,6 +78,10 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     } else {
       ok("verify", "not configured");
     }
+    if (cfg.notify) {
+      const events = cfg.notify.on.join(", ") || "none";
+      ok("notify", `configured for ${events} (timeout ${cfg.notify.timeoutSeconds}s, not run by doctor): ${cfg.notify.command}`);
+    }
   }
 
   try {
