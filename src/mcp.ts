@@ -70,7 +70,7 @@ export function createServer(
   // blocked; errors are swallowed (the deferred callback is fire-and-forget).
   try {
     setImmediate(() => {
-      try { jobs.pruneStale(); } catch { /* best effort */ }
+      try { void jobs.pruneStale().catch(() => {}); } catch { /* best effort */ }
     });
   } catch { /* scheduling failed: ignore */ }
   const codeDir = opts.codeDir ?? dirname(fileURLToPath(import.meta.url));

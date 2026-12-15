@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HarnessError } from "./errors.js";
@@ -91,6 +91,123 @@ export function runWorktreeCommand(
     timedOut: err?.code === "ETIMEDOUT",
     output: `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim(),
   };
+}
+
+const MAX_WORKTREE_OUTPUT_CHARS = 1024 * 1024; // ~spawnSync's default maxBuffer
+const KILL_GRACE_MS = 2000;
+const FORCED_SETTLE_MS = 1000;
+
+/**
+ * Async sibling of `runWorktreeCommand` for `worktree.teardown`: same `sh -c` command, inherited
+ * environment and result shape, but the child leads its own process group (`detached`) so a timeout
+ * kills the shell and all of its descendants (SIGTERM to the group, then SIGKILL after 2 s). A
+ * descendant that escaped the group (setsid/daemonized) can hold the stdio pipes open forever, so
+ * the promise is also forced to settle about 1 s after the SIGKILL. Never rejects: spawn errors
+ * resolve with `ok: false`.
+ */
+export function runWorktreeCommandAsync(
+  cwd: string,
+  command: string,
+  timeoutMs?: number,
+): Promise<WorktreeCommandResult> {
+  return new Promise<WorktreeCommandResult>((resolvePromise) => {
+    let output = "";
+    const finalOutput = () => output.slice(-MAX_WORKTREE_OUTPUT_CHARS).trim();
+    const append = (chunk: string) => {
+      output += chunk;
+      // Trim only past 2x the cap so repeated appends stay cheap.
+      if (output.length > MAX_WORKTREE_OUTPUT_CHARS * 2) {
+        output = output.slice(-MAX_WORKTREE_OUTPUT_CHARS);
+      }
+    };
+    let settled = false;
+    let exited = false;
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let settleTimer: NodeJS.Timeout | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    const finish = (result: WorktreeCommandResult) => {
+      if (settled) return;
+      settled = true;
+      const pid = child?.pid;
+      if (result.timedOut && pid !== undefined) {
+        // The shell exiting on SIGTERM must not cancel escalation: make sure the rest of the group
+        // still gets SIGKILL (descendants may ignore SIGTERM).
+        try { process.kill(-pid, "SIGKILL"); } catch { /* group gone */ }
+      }
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      resolvePromise(result);
+    };
+    try {
+      child = spawn("sh", ["-c", command], {
+        cwd,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (e) {
+      finish({ ok: false, status: null, signal: null, timedOut: false, output: String(e).trim() });
+      return;
+    }
+    if (!child) return;
+    const proc = child;
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (proc.pid === undefined) return;
+      if (exited) {
+        // The pid may already belong to an unrelated process (small pid-reuse window): only signal
+        // the process group, never the recycled pid directly.
+        try { process.kill(-proc.pid, sig); } catch { /* group gone */ }
+        return;
+      }
+      try { process.kill(-proc.pid, sig); } catch { try { proc.kill(sig); } catch { /* gone */ } }
+    };
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killGroup("SIGTERM");
+        killTimer = setTimeout(() => {
+          killGroup("SIGKILL");
+          settleTimer = setTimeout(() => {
+            // A descendant in another session may keep the pipes open forever: stop listening,
+            // let the child handle go, and settle anyway.
+            proc.stdout?.destroy();
+            proc.stderr?.destroy();
+            proc.unref();
+            finish({
+              ok: false,
+              status: null,
+              signal: null,
+              timedOut: true,
+              output: finalOutput(),
+            });
+          }, FORCED_SETTLE_MS);
+          settleTimer.unref();
+        }, KILL_GRACE_MS);
+        killTimer.unref();
+      }, timeoutMs);
+      timer.unref();
+    }
+    proc.stdout?.setEncoding("utf8");
+    proc.stderr?.setEncoding("utf8");
+    proc.stdout?.on("data", append);
+    proc.stderr?.on("data", append);
+    proc.on("exit", () => { exited = true; });
+    proc.on("error", (e) => {
+      append(String(e));
+      finish({ ok: false, status: null, signal: null, timedOut, output: finalOutput() });
+    });
+    proc.on("close", (code, signal) => {
+      finish({
+        ok: !timedOut && code === 0 && signal === null,
+        status: code,
+        signal,
+        timedOut,
+        output: finalOutput(),
+      });
+    });
+  });
 }
 
 export function prepareWorktree(

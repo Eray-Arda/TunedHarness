@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JobManager, jobsDir, mergeLockGiveUpMs, TEARDOWN_TIMEOUT_MS, type Job } from "../src/jobs.js";
+import { JobManager, jobsDir, mergeLockGiveUpMs, TEARDOWN_SLOT_MS, type Job } from "../src/jobs.js";
 import { cleanCmd } from "../src/cli.js";
 import { createServer } from "../src/mcp.js";
 
@@ -276,10 +276,10 @@ describe("mergeLockGiveUpMs", () => {
   it("adds a teardown allowance only when worktree.teardown is configured", () => {
     expect(mergeLockGiveUpMs({})).toBe(90_000);
     expect(mergeLockGiveUpMs({ worktree: {} })).toBe(90_000);
-    expect(mergeLockGiveUpMs({ worktree: { teardown: "true" } })).toBe(90_000 + TEARDOWN_TIMEOUT_MS * 3);
+    expect(mergeLockGiveUpMs({ worktree: { teardown: "true" } })).toBe(90_000 + TEARDOWN_SLOT_MS * 3);
     expect(mergeLockGiveUpMs({ verify: { timeoutMinutes: 10 } })).toBe(720_000);
     expect(mergeLockGiveUpMs({ verify: { timeoutMinutes: 10 }, worktree: { teardown: "true" } }))
-      .toBe(720_000 + TEARDOWN_TIMEOUT_MS * 3);
+      .toBe(720_000 + TEARDOWN_SLOT_MS * 3);
   });
 });
 
