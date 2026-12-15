@@ -804,7 +804,7 @@ export class JobManager {
   }
 
   status(id?: string): Job[] {
-    this.tick();
+    this.tickIfFree();
     if (id === undefined) return this.listAll();
     return [this.get(id)];
   }
@@ -870,7 +870,7 @@ export class JobManager {
     mergeCheck?: { clean: boolean; conflicts: string[]; against: string }; noChanges?: true;
     findings?: Job["findings"]; findingsError?: string; readOnly?: true; note?: string;
   } {
-    this.tick();
+    this.tickIfFree();
     const job = this.get(id);
     // A dependent's own work starts after its dependencies were merged in; a branch that has since
     // merged newer main history is measured from the merge-base, not from where it first branched.
