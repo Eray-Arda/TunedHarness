@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { HarnessConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 
 export interface VerifyResult {
@@ -180,4 +181,48 @@ export function verifySandboxAvailable(): boolean {
     try { return spawnSync("bwrap", ["--version"], { stdio: "ignore" }).status === 0; } catch { return false; }
   }
   return false;
+}
+
+/** A verification outcome as stored on a job. */
+export interface VerificationRecord {
+  command: string;
+  ok: boolean;
+  exitCode?: number;
+  signal?: string;
+  timedOut?: boolean;
+  durationMs?: number;
+  outputTail?: string;
+}
+
+export function tailLines(text: string, maxLines: number): string {
+  if (!text) return "";
+  const lines = text.replace(/\r\n/g, "\n").trimEnd().split("\n");
+  if (lines.length === 1 && lines[0] === "") return "";
+  return lines.slice(-maxLines).join("\n");
+}
+
+/** Run the configured `verify` command in `cwd` with the harness's usual environment and secret scrubbing. */
+export async function runConfiguredVerification(
+  verify: NonNullable<HarnessConfig["verify"]>,
+  profiles: HarnessConfig["profiles"],
+  cwd: string,
+): Promise<{ result: VerifyResult; record: VerificationRecord }> {
+  const result = await runVerification({
+    command: verify.command,
+    cwd,
+    timeoutMs: verify.timeoutMinutes * 60_000,
+    env: process.env,
+    secretEnvNames: Object.values(profiles).map((p) => p.tokenEnv).filter((n): n is string => !!n),
+  });
+  const outputTail = tailLines(result.output, 20);
+  const record: VerificationRecord = {
+    command: verify.command,
+    ok: result.ok,
+    ...(result.exitCode !== null ? { exitCode: result.exitCode } : {}),
+    ...(result.signal ? { signal: result.signal } : {}),
+    ...(result.timedOut ? { timedOut: true } : {}),
+    durationMs: result.durationMs,
+    ...(outputTail ? { outputTail } : {}),
+  };
+  return { result, record };
 }

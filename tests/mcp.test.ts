@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -74,11 +74,11 @@ afterEach(() => {
 });
 
 describe("mcp server", { timeout: 30_000 }, () => {
-  it("lists exactly the 8 tools, no set_mode, with orchestrator guidance", async () => {
+  it("lists exactly the 10 tools, no set_mode, with orchestrator guidance", async () => {
     const client = await connect(makeRepo());
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ["cancel", "dispatch", "followUp", "get_mode", "merge", "result", "status", "wait"],
+      ["cancel", "diff", "dispatch", "followUp", "get_mode", "merge", "result", "revert", "status", "wait"],
     );
     const desc = (n: string) => tools.find((t) => t.name === n)!.description ?? "";
     expect(desc("dispatch")).toMatch(/immediately/i);
@@ -87,6 +87,13 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(desc("followUp")).toMatch(/resume/i);
     expect(desc("result")).toMatch(/read/i);
     expect(desc("merge")).toMatch(/refus/i);
+    for (const n of ["dispatch", "result", "merge"]) expect(desc(n)).toContain("`diff`");
+    expect(desc("merge")).toMatch(/dryRun/);
+    expect(desc("merge")).toMatch(/verify\.timeoutMinutes/);
+    expect(desc("merge")).toMatch(/revert/);
+    expect(desc("revert")).toMatch(/new commit/i);
+    expect(desc("revert")).toMatch(/baseRef/);
+    expect(desc("diff")).toMatch(/maxChars/);
     expect(desc("get_mode")).toMatch(/user/i);
     expect(desc("wait")).toMatch(/lastActivityAt/);
   });
@@ -209,6 +216,7 @@ describe("mcp server", { timeout: 30_000 }, () => {
     const d = await call(client, "dispatch", { role: "coder", task });
     const w = await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });
     const allowed = ["id", "role", "state", "branch", "createdAt", "endedAt", "lastActivity", "lastActivityAt", "error", "task"];
+    const allowed = ["id", "role", "state", "branch", "createdAt", "endedAt", "lastActivity", "error", "task", "queuePosition"];
     const checkCompact = (j: Record<string, unknown>) => {
       expect(Object.keys(j).every((k) => allowed.includes(k))).toBe(true);
       expect(j.task).toBe(task.slice(0, 80));
@@ -254,6 +262,114 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(c.data.job.task).toBe(task.slice(0, 80));
     expect(c.data.job).not.toHaveProperty("summary");
     expect(c.data.job).not.toHaveProperty("worktree");
+  });
+});
+
+describe("landing tools", { timeout: 30_000 }, () => {
+  async function doneJob(client: Client): Promise<string> {
+    const d = await call(client, "dispatch", { role: "coder", task: "make a file" });
+    await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });
+    return d.data.jobId as string;
+  }
+
+  it("diff returns the files, patch and truncation info, and works after merge", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const jobId = await doneJob(client);
+    const d = await call(client, "diff", { jobId });
+    expect(d.isError).toBeFalsy();
+    expect(d.data).toMatchObject({ jobId, branch: `harness/${jobId}`, truncated: false, files: ["A\tout-1.txt"] });
+    expect(d.data.baseRef).toMatch(/^[0-9a-f]{40}$/);
+    expect(d.data.patch).toContain("+output of " + jobId);
+    expect(d.data.mode).toBe("supervised");
+
+    const cut = await call(client, "diff", { jobId, maxChars: 25 });
+    expect(cut.data.patch).toHaveLength(25);
+    expect(cut.data.truncated).toBe(true);
+    expect(cut.data.totalChars).toBe(d.data.totalChars);
+    const other = await call(client, "diff", { jobId, path: "nothing-here.txt" });
+    expect(other.data).toMatchObject({ files: [], patch: "", truncated: false });
+
+    await call(client, "merge", { jobId });
+    expect((await call(client, "diff", { jobId })).data.patch).toBe(d.data.patch);
+    const missing = await call(client, "diff", { jobId: "nope" });
+    expect(missing.isError).toBe(true);
+    expect(missing.data.code).toBe("NO_SUCH_JOB");
+  });
+
+  it("result carries diffCommand and mergeCheck; merge dryRun does not merge", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const jobId = await doneJob(client);
+    const r = await call(client, "result", { jobId });
+    expect(r.data.diffCommand).toBe(`git diff ${r.data.job.baseRef}...harness/${jobId}`);
+    expect(r.data.mergeCheck).toEqual({ clean: true, conflicts: [] });
+    const head = git(repo, "rev-parse", "HEAD");
+    const dry = await call(client, "merge", { jobId, dryRun: true });
+    expect(dry.data).toMatchObject({ ok: true, dryRun: true, clean: true, conflicts: [] });
+    expect(git(repo, "rev-parse", "HEAD")).toBe(head);
+    expect((await call(client, "status", { jobId })).data.jobs[0].state).toBe("done");
+  });
+
+  it("revert undoes a merge as a new commit and refuses a second time", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const jobId = await doneJob(client);
+    const premerge = await call(client, "revert", { jobId });
+    expect(premerge.isError).toBeFalsy();
+    expect(premerge.data).toMatchObject({ ok: false, reason: "NOT_MERGED" });
+    await call(client, "merge", { jobId });
+    expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+    const rv = await call(client, "revert", { jobId });
+    expect(rv.data.ok).toBe(true);
+    expect(rv.data.commit).toBe(git(repo, "rev-parse", "HEAD").trim());
+    expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
+    expect((await call(client, "revert", { jobId })).data).toMatchObject({ ok: false, reason: "ALREADY_REVERTED" });
+  });
+
+  it("status returns totals over the listed jobs", async () => {
+    const client = await connect(makeRepo());
+    const jobId = await doneJob(client);
+    const s = await call(client, "status");
+    expect(s.data.totals).toEqual({
+      byState: { queued: 0, running: 0, done: 1, failed: 0, cancelled: 0, merged: 0 },
+      tokens: { input: 100, output: 20, cacheRead: 7 },
+      costUsd: 0.0123,
+    });
+    expect((await call(client, "status", { jobId })).data.totals.byState.done).toBe(1);
+  });
+
+  it("status omits costUsd when no cost is known", async () => {
+    process.env.FAKE_MODE = "unknown-cost";
+    const client = await connect(makeRepo());
+    await doneJob(client);
+    const s = await call(client, "status");
+    expect(s.data.totals.tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
+    expect(s.data.totals).not.toHaveProperty("costUsd");
+  });
+
+  it("status numbers queued jobs by queuePosition", async () => {
+    process.env.FAKE_MODE = "sleep";
+    process.env.FAKE_SLEEP_SEC = "20";
+    const repo = makeRepo();
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, "maxParallel: 1\n" + readFileSync(cfg, "utf8"));
+    const client = await connect(repo);
+    const ids: string[] = [];
+    for (const t of ["a", "b", "c"]) ids.push((await call(client, "dispatch", { role: "coder", task: t })).data.jobId);
+    const s = await call(client, "status");
+    const byId = Object.fromEntries(s.data.jobs.map((j: { id: string }) => [j.id, j]));
+    expect(byId[ids[0]].state).toBe("running");
+    expect(byId[ids[0]]).not.toHaveProperty("queuePosition");
+    // Queued jobs start in job-id order, which is random within one second.
+    const [first, second] = [ids[1], ids[2]].sort();
+    expect(byId[first].queuePosition).toBe(1);
+    expect(byId[second].queuePosition).toBe(2);
+    expect(s.data.totals.byState).toMatchObject({ running: 1, queued: 2 });
+    const one = await call(client, "status", { jobId: second });
+    expect(one.data.jobs[0].queuePosition).toBe(2);
+    const w = await call(client, "wait", { jobIds: [second], timeoutSec: 1 });
+    expect(w.data.jobs[0].queuePosition).toBe(2);
   });
 });
 
