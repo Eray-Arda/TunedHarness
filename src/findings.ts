@@ -33,54 +33,135 @@ const findingSchema = z.object({
   suggestion: z.unknown().optional(),
 });
 
+/** Only the last 512 KB of a message are scanned for findings fences. */
+const MAX_FENCE_SCAN_CHARS = 512 * 1024;
+
+interface FenceExtraction {
+  sawOpener: boolean;
+  /** Values of blocks whose content parsed as JSON, in source order. */
+  values: unknown[];
+  /** Error from the last opener that failed to produce a JSON value. */
+  lastError: string | undefined;
+}
+
+function lowerBound(sorted: number[], target: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
- * Find the last opening ```json fence (at the start of a line, with no tag suffix like "jsonc")
- * that yields a valid JSON parse. For each opener, candidate closers are lines containing only
- * ```; the first closer whose preceding content parses wins for that opener. Trying closers
- * makes literal backticks inside JSON string values harmless (JSON strings cannot contain raw
- * newlines, so a closing fence line can never appear inside a string).
+ * Cheap pre-check so obviously non-JSON candidate slices are rejected without flattening them
+ * in JSON.parse. Returns true when the slice might be JSON (including >1024 leading whitespace).
  */
-function parseJsonFence(text: string): { value: unknown } | { error: string } {
+function couldBeJson(s: string, start: number, end: number): boolean {
+  let i = start;
+  while (i < end) {
+    const c = s.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      i++;
+      if (i - start > 1024) return true;
+      continue;
+    }
+    if (c === 123 || c === 91 || c === 34 || c === 45) return true; // { [ " -
+    if (c >= 48 && c <= 57) return true; // digit
+    if (c === 116 || c === 102 || c === 110) return true; // t f n
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Find opening ```json fences (at the start of a line, with no tag suffix like "jsonc") and the
+ * JSON value of each block. For each opener, candidate closers are lines containing only ```;
+ * the first closer whose preceding content parses wins for that opener. Trying closers makes
+ * literal backticks inside JSON string values harmless (JSON strings cannot contain raw newlines,
+ * so a closing fence line can never appear inside a string). A trailing opener with no closer is
+ * accepted when its remaining text parses as JSON. Closer positions are found in one pass and
+ * reused for every opener, and only the last 512 KB of text are scanned, keeping this linear.
+ */
+function parseJsonFence(text: string): FenceExtraction {
+  let tail = text;
+  if (text.length > MAX_FENCE_SCAN_CHARS) {
+    const cut = text.length - MAX_FENCE_SCAN_CHARS;
+    let start = cut;
+    if (text.charCodeAt(cut - 1) !== 10) {
+      const nl = text.indexOf("\n", cut);
+      if (nl === -1) {
+        return { sawOpener: false, values: [], lastError: undefined };
+      }
+      start = nl + 1;
+    }
+    tail = text.slice(start);
+  }
+
   const openRe = /^```json[ \t]*\r?\n/gim;
   const closeRe = /^```[ \t]*\r?$/gm;
-  let sawOpener = false;
-  let found = false;
-  let value: unknown;
+
+  const contentStarts: number[] = [];
+  for (const open of tail.matchAll(openRe)) {
+    contentStarts.push((open.index ?? 0) + open[0].length);
+  }
+  if (contentStarts.length === 0) {
+    return { sawOpener: false, values: [], lastError: undefined };
+  }
+
+  const closerStarts: number[] = [];
+  for (const close of tail.matchAll(closeRe)) {
+    closerStarts.push(close.index ?? 0);
+  }
+
+  const values: unknown[] = [];
   let lastError: string | undefined;
 
-  for (const open of text.matchAll(openRe)) {
-    sawOpener = true;
-    const contentStart = (open.index ?? 0) + open[0].length;
-    const rest = text.slice(contentStart);
-    let parsedThisOpener = false;
-    let sawCloser = false;
-    for (const close of rest.matchAll(closeRe)) {
-      sawCloser = true;
-      const candidate = rest.slice(0, close.index ?? 0);
-      try {
-        value = JSON.parse(candidate);
-        found = true;
-        parsedThisOpener = true;
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e);
+  for (let oi = 0; oi < contentStarts.length; oi++) {
+    const contentStart = contentStarts[oi];
+    const firstCloser = lowerBound(closerStarts, contentStart);
+    if (firstCloser < closerStarts.length) {
+      let openerError: string | undefined;
+      let parsed = false;
+      for (let k = firstCloser; k < closerStarts.length; k++) {
+        const end = closerStarts[k];
+        if (!couldBeJson(tail, contentStart, end)) {
+          // Adding more text cannot change the first non-whitespace character, so no later
+          // closer can produce a parseable candidate either.
+          openerError = "Unexpected token in JSON";
+          break;
+        }
+        try {
+          values.push(JSON.parse(tail.slice(contentStart, end)));
+          parsed = true;
+          break;
+        } catch (e) {
+          openerError = e instanceof Error ? e.message : String(e);
+        }
       }
-      if (parsedThisOpener) break;
+      if (!parsed) lastError = openerError ?? "unexpected end of JSON input";
+      continue;
     }
-    if (!sawCloser) {
-      // No closing fence; parse the remainder only to capture a diagnostic message.
-      try {
-        JSON.parse(rest);
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e);
-      }
+
+    // Unterminated opener. Only the final opener can yield valid JSON (an earlier one's
+    // remaining text contains a later opener line, which is never valid JSON), and the final
+    // opener's error is the one that gets reported.
+    if (oi !== contentStarts.length - 1) continue;
+    if (!couldBeJson(tail, contentStart, tail.length)) {
+      lastError = "Unexpected token in JSON (missing closing ``` fence)";
+      continue;
+    }
+    try {
+      values.push(JSON.parse(tail.slice(contentStart)));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      lastError = `${msg} (missing closing \`\`\` fence)`;
     }
   }
 
-  if (!sawOpener) return { error: "no ```json findings block found in the final message" };
-  if (!found) {
-    return { error: `invalid findings JSON: ${lastError ?? "unexpected end of JSON input"}` };
-  }
-  return { value };
+  return { sawOpener: true, values, lastError };
 }
 
 function normalizeSeverity(value: unknown): FindingSeverity {
@@ -123,8 +204,22 @@ export function parseFindings(text: string | undefined, structuredOutput?: unkno
     if (source === undefined) {
       if (typeof text !== "string") return { error: "no ```json findings block found in the final message" };
       const extracted = parseJsonFence(text);
-      if ("error" in extracted) return { error: extracted.error };
-      source = extracted.value;
+      if (!extracted.sawOpener) {
+        return { error: "no ```json findings block found in the final message" };
+      }
+      let foundPayload = false;
+      for (const candidate of extracted.values) {
+        if (payloadSchema.safeParse(candidate).success) {
+          source = candidate;
+          foundPayload = true;
+        }
+      }
+      if (!foundPayload) {
+        if (extracted.values.length > 0) {
+          return { error: "invalid findings block: expected an object with a findings array" };
+        }
+        return { error: `invalid findings JSON: ${extracted.lastError ?? "unexpected end of JSON input"}` };
+      }
     }
     const top = payloadSchema.safeParse(source);
     if (!top.success) {
