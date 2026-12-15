@@ -159,6 +159,28 @@ export interface WaitDecision {
 }
 
 /**
+ * Reference timestamp (ms) used to decide whether a running job is stalled: the first parseable
+ * candidate among `lastActivityAt`, `startedAt`, `createdAt`. A `lastActivityAt` older than the
+ * current run's `startedAt` was carried over from a previous run and is ignored.
+ */
+export function stallReferenceTime(j: WaitJobLike): number | undefined {
+  const started = j.startedAt !== undefined ? Date.parse(j.startedAt) : NaN;
+  const candidates: Array<[string | undefined, boolean]> = [
+    [j.lastActivityAt, true],
+    [j.startedAt, false],
+    [j.createdAt, false],
+  ];
+  for (const [raw, isActivity] of candidates) {
+    if (raw === undefined) continue;
+    const at = Date.parse(raw);
+    if (!Number.isFinite(at)) continue;
+    if (isActivity && Number.isFinite(started) && at < started) continue;
+    return at;
+  }
+  return undefined;
+}
+
+/**
  * Decide whether `wait` should return early. `stalled` always lists running jobs whose reference
  * time (lastActivityAt, or start/creation time before the first output) is at least `stallMs` old.
  * `earlyReturn` is set only when `returnOnProblem` is true; a failed job wins over a stalled one.
@@ -173,10 +195,8 @@ export function decideEarlyReturn(
   const stalled: string[] = [];
   for (const j of jobs) {
     if (j.state !== "running") continue;
-    const ref = j.lastActivityAt ?? j.startedAt ?? j.createdAt;
-    if (ref === undefined) continue;
-    const at = Date.parse(ref);
-    if (!Number.isFinite(at)) continue;
+    const at = stallReferenceTime(j);
+    if (at === undefined) continue;
     if (now - at >= stallMs) stalled.push(j.id);
   }
   const earlyReturn: WaitDecision["earlyReturn"] = returnOnProblem
@@ -538,6 +558,7 @@ export class JobManager {
           runCount: (j.runCount ?? 1) + 1,
           followUp: true,
           startedAt: undefined,
+          lastActivityAt: undefined,
           endedAt: undefined,
           pid: undefined,
           helperPid: undefined,

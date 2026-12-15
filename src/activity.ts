@@ -7,6 +7,12 @@ export const ACTIVITY_TAIL_BYTES = 64 * 1024;
 export const MAX_ACTIVITY_ITEMS = 5;
 /** Maximum length of one action line. */
 export const MAX_ACTIVITY_CHARS = 120;
+/** Hard cap on how many bytes of the stream are scanned backwards for live activity. */
+export const MAX_ACTIVITY_SCAN_BYTES = 2 * 1024 * 1024;
+
+/** Size of one backwards read when scanning the stream for recent actions. */
+const ACTIVITY_CHUNK_BYTES = ACTIVITY_TAIL_BYTES;
+const EMPTY = Buffer.alloc(0);
 
 /**
  * Input keys that describe a tool call without echoing file contents or results, in the same
@@ -14,30 +20,62 @@ export const MAX_ACTIVITY_CHARS = 120;
  */
 const TOOL_INPUT_KEYS = ["file_path", "path", "command", "pattern", "url", "description"] as const;
 
-const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]+/g;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g;
 
 /** Replace control characters with spaces, collapse whitespace and trim. */
 function cleanText(s: string): string {
   return s.replace(CONTROL_RE, " ").replace(/\s+/g, " ").trim();
 }
 
-/** One action line such as `Edit src/foo.ts` or `Bash npm test`, at most 120 chars. */
-function actionLine(name: string, input: unknown): string {
+/**
+ * One action line such as `Edit src/foo.ts` or `Bash npm test`, at most 120 code points.
+ * Returns undefined when the cleaned tool name is empty.
+ */
+function actionLine(name: string, input: unknown): string | undefined {
   const tool = cleanText(name);
+  if (!tool) return undefined;
   let arg = "";
-  if (typeof input === "string") {
-    arg = cleanText(input);
-  } else if (input && typeof input === "object") {
+  // Only object inputs are inspected through the key whitelist; a string input is not display text.
+  if (input && typeof input === "object") {
     for (const key of TOOL_INPUT_KEYS) {
       const value = (input as Record<string, unknown>)[key];
       if (typeof value === "string" && value.trim()) {
         arg = cleanText(value);
-        break;
+        if (arg) break;
       }
     }
   }
   const line = arg ? `${tool} ${arg}` : tool;
-  return line.length > MAX_ACTIVITY_CHARS ? line.slice(0, MAX_ACTIVITY_CHARS).trimEnd() : line;
+  if (line.length <= MAX_ACTIVITY_CHARS) return line;
+  const chars = Array.from(line);
+  return chars.length > MAX_ACTIVITY_CHARS
+    ? chars.slice(0, MAX_ACTIVITY_CHARS).join("").trimEnd()
+    : line;
+}
+
+/** Extract the action lines from one complete JSONL line. */
+function actionsFromLine(raw: string): string[] {
+  if (!raw.includes("tool_use")) return [];
+  const line = raw.trim();
+  if (!line) return [];
+  let ev: unknown;
+  try {
+    ev = JSON.parse(line);
+  } catch {
+    return []; // partial line or garbage
+  }
+  if (!ev || typeof ev !== "object") return [];
+  const e = ev as { type?: unknown; message?: { content?: unknown } };
+  if (e.type !== "assistant" || !Array.isArray(e.message?.content)) return [];
+  const actions: string[] = [];
+  for (const block of e.message.content as unknown[]) {
+    if (!block || typeof block !== "object") continue;
+    const b = block as { type?: unknown; name?: unknown; input?: unknown };
+    if (b.type !== "tool_use" || typeof b.name !== "string") continue;
+    const action = actionLine(b.name, b.input);
+    if (action !== undefined) actions.push(action);
+  }
+  return actions;
 }
 
 /**
@@ -48,25 +86,7 @@ function actionLine(name: string, input: unknown): string {
  */
 export function extractActivity(tail: string): string[] {
   const actions: string[] = [];
-  for (const raw of tail.split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    let ev: unknown;
-    try {
-      ev = JSON.parse(line);
-    } catch {
-      continue; // partial first line or garbage
-    }
-    if (!ev || typeof ev !== "object") continue;
-    const e = ev as { type?: unknown; message?: { content?: unknown } };
-    if (e.type !== "assistant" || !Array.isArray(e.message?.content)) continue;
-    for (const block of e.message.content as unknown[]) {
-      if (!block || typeof block !== "object") continue;
-      const b = block as { type?: unknown; name?: unknown; input?: unknown };
-      if (b.type !== "tool_use" || typeof b.name !== "string" || !b.name.trim()) continue;
-      actions.push(actionLine(b.name, b.input));
-    }
-  }
+  for (const raw of tail.split("\n")) actions.push(...actionsFromLine(raw));
   return actions.slice(-MAX_ACTIVITY_ITEMS);
 }
 
@@ -107,10 +127,93 @@ export function readTail(file: string, maxBytes = ACTIVITY_TAIL_BYTES): string |
 }
 
 /**
+ * Scan `stream.jsonl` backwards in chunks, returning up to the last `MAX_ACTIVITY_ITEMS` actions
+ * (oldest first). Stops as soon as enough actions are found or `maxScanBytes` have been read.
+ * Lines are carried across chunk boundaries as bytes and decoded only per complete line.
+ */
+function scanRecentActions(fd: number, size: number, maxScanBytes: number): string[] {
+  const newestFirst: string[] = [];
+  let pos = size;
+  let readTotal = 0;
+  let pending: Buffer = EMPTY;
+  let skipping = false;
+
+  const acceptLine = (buf: Buffer): void => {
+    if (buf.length > maxScanBytes) return; // skip an oversized line, keep the scan going
+    const actions = actionsFromLine(buf.toString("utf8"));
+    for (let i = actions.length - 1; i >= 0 && newestFirst.length < MAX_ACTIVITY_ITEMS; i--) {
+      newestFirst.push(actions[i]);
+    }
+  };
+
+  while (pos > 0 && readTotal < maxScanBytes && newestFirst.length < MAX_ACTIVITY_ITEMS) {
+    const len = Math.min(ACTIVITY_CHUNK_BYTES, pos, maxScanBytes - readTotal);
+    const start = pos - len;
+    const buf = Buffer.allocUnsafe(len);
+    let off = 0;
+    while (off < len) {
+      const n = readSync(fd, buf, off, len - off, start + off);
+      if (n <= 0) break;
+      off += n;
+    }
+    if (off === 0) break;
+    readTotal += off;
+    pos = start;
+    const chunk = buf.subarray(0, off);
+    let end = chunk.length;
+    while (end > 0 && newestFirst.length < MAX_ACTIVITY_ITEMS) {
+      if (skipping) {
+        // Ignore bytes of the oversized line until the newline on its left.
+        const nl = chunk.lastIndexOf(0x0a, end - 1);
+        if (nl < 0) {
+          end = 0;
+          break;
+        }
+        skipping = false;
+        pending = EMPTY;
+        end = nl;
+        continue;
+      }
+      const nl = chunk.lastIndexOf(0x0a, end - 1);
+      if (nl < 0) {
+        const seg = chunk.subarray(0, end);
+        pending = pending.length === 0 ? Buffer.from(seg) : Buffer.concat([seg, pending]);
+        if (pending.length > maxScanBytes) {
+          pending = EMPTY;
+          skipping = true;
+        }
+        end = 0;
+        break;
+      }
+      const seg = chunk.subarray(nl + 1, end);
+      const full = pending.length === 0 ? seg : Buffer.concat([seg, pending]);
+      acceptLine(full);
+      pending = EMPTY;
+      end = nl;
+    }
+  }
+  // A pending line is complete only when the scan reached the start of the file.
+  if (pos === 0 && !skipping && pending.length > 0) acceptLine(pending);
+  return newestFirst.reverse();
+}
+
+/**
  * Live progress for a running job: the last few helper actions from `.harness/jobs/<id>/stream.jsonl`.
  * Undefined when the stream file is missing or unreadable (so the caller omits the field).
  */
 export function readCurrentActivity(jobDir: string): string[] | undefined {
-  const tail = readTail(join(jobDir, "stream.jsonl"));
-  return tail === undefined ? undefined : extractActivity(tail);
+  const file = join(jobDir, "stream.jsonl");
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    if (size <= 0) return [];
+    return scanRecentActions(fd, size, MAX_ACTIVITY_SCAN_BYTES);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
 }
