@@ -1,15 +1,20 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync,
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
-import { branchCommits, createWorktree, diffStat, dirtyFiles, hasNewCommits, headSha, isInHead, mergeBranch, removeWorktree } from "./git.js";
+import {
+  addDetachedWorktree, branchCommits, branchDiff, branchExists, createWorktree, diffStat, dirtyFiles, hasNewCommits,
+  headSha, isInHead, linkWorktreePaths, mergeBranch, mergeCheck as predictMerge, pruneWorktrees, removeWorktree,
+  revertCommit,
+} from "./git.js";
 import { withLock, withLockSync } from "./lock.js";
 import { buildHelperLaunch } from "./profiles.js";
+import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "merged";
 
@@ -49,15 +54,54 @@ export interface Job {
   /** Tool calls the helper was refused; above zero, its work is probably incomplete. */
   permissionDenials?: number;
   /** Result of the configured sandboxed verification command, when one ran. */
-  verification?: {
-    command: string;
-    ok: boolean;
-    exitCode?: number;
-    signal?: string;
-    timedOut?: boolean;
-    durationMs?: number;
-    outputTail?: string;
+  verification?: VerificationRecord;
+  /** The merge (or squash) commit this job landed as; absent for jobs closed without their own commit. */
+  mergeCommit?: string;
+  mergedAt?: string;
+  /** Verification run on the merge commit right after merging. */
+  mergeVerification?: VerificationRecord;
+  /** Set when `revert` undid the merge; the state stays `merged`. */
+  revertedAt?: string;
+  revertCommit?: string;
+}
+
+export type MergeResult =
+  | {
+    ok: true; commit: string; noChanges?: true; alsoMerged?: string[];
+    verification?: VerificationRecord; hint?: string;
+  }
+  | { ok: true; dryRun: true; clean: boolean; conflicts: string[] }
+  | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[]; hint?: string };
+
+export type RevertResult =
+  | { ok: true; commit: string }
+  | {
+    ok: false;
+    reason: "NOT_MERGED" | "ALREADY_REVERTED" | "NO_MERGE_COMMIT" | "NOT_IN_HEAD" | "DIRTY" | "CONFLICT";
+    conflicts?: string[]; files?: string[]; hint?: string;
   };
+
+const JOB_STATES: JobState[] = ["queued", "running", "done", "failed", "cancelled", "merged"];
+
+/** State counts, token sums and the sum of known costs over `jobs` (costUsd omitted when none is known). */
+export function jobTotals(jobs: Job[]): {
+  byState: Record<JobState, number>;
+  tokens: { input: number; output: number; cacheRead: number };
+  costUsd?: number;
+} {
+  const byState = Object.fromEntries(JOB_STATES.map((s) => [s, 0])) as Record<JobState, number>;
+  const tokens = { input: 0, output: 0, cacheRead: 0 };
+  let costUsd: number | undefined;
+  for (const j of jobs) {
+    byState[j.state]++;
+    if (j.tokens) {
+      tokens.input += j.tokens.input;
+      tokens.output += j.tokens.output;
+      tokens.cacheRead += j.tokens.cacheRead;
+    }
+    if (typeof j.costUsd === "number") costUsd = (costUsd ?? 0) + j.costUsd;
+  }
+  return { byState, tokens, ...(costUsd !== undefined ? { costUsd } : {}) };
 }
 
 const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];
@@ -153,6 +197,20 @@ export class JobManager {
     this.pollMs = opts.pollMs ?? 1000;
   }
 
+  /**
+   * Serialises merges, reverts and follow-ups. A merge may hold the lock while post-merge verification runs,
+   * so waiters give up only after the longest verification could have finished.
+   */
+  private withMergeLock<T>(fn: () => Promise<T>): Promise<T> {
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    let giveUpMs = 90_000;
+    try {
+      const v = loadConfig(this.repoRoot).verify;
+      if (v) giveUpMs = Math.max(giveUpMs, (v.timeoutMinutes + 2) * 60_000);
+    } catch { /* no usable config: keep the default */ }
+    return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), fn, giveUpMs);
+  }
+
   private dir(id: string): string {
     return join(jobsDir(this.repoRoot), id);
   }
@@ -206,8 +264,7 @@ export class JobManager {
 
   async followUp(id: string, task: string): Promise<{ jobId: string; state: JobState }> {
     const cfg = loadConfig(this.repoRoot);
-    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
-    await withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
+    await this.withMergeLock(async () => {
       withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
         const job = this.get(id);
         if (job.state !== "done" && job.state !== "failed") {
@@ -359,7 +416,10 @@ export class JobManager {
     }
   }
 
-  result(id: string): { job: Job; diffStat: string; commits: string[]; noChanges?: true } {
+  result(id: string): {
+    job: Job; diffStat: string; diffCommand: string; commits: string[];
+    mergeCheck?: { clean: boolean; conflicts: string[] }; noChanges?: true;
+  } {
     this.tick();
     const job = this.get(id);
     let stat = "";
@@ -368,18 +428,35 @@ export class JobManager {
     } catch { /* worktree removed (merged) */ }
     const commits = branchCommits(this.repoRoot, job.baseRef, job.branch);
     const noChanges = TERMINAL.includes(job.state) && commits.length === 0 ? true : undefined;
-    return { job, diffStat: stat, commits, ...(noChanges ? { noChanges: true as const } : {}) };
+    const check = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
+    return {
+      job, diffStat: stat, diffCommand: `git diff ${job.baseRef}...${job.branch}`, commits,
+      ...(check ? { mergeCheck: check } : {}),
+      ...(noChanges ? { noChanges: true as const } : {}),
+    };
   }
 
-  async merge(
-    id: string,
-    strategy: "merge" | "squash",
-  ): Promise<
-    | { ok: true; commit: string; noChanges?: true; alsoMerged?: string[] }
-    | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[]; hint?: string }
-  > {
-    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
-    return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
+  /** The job's changes (`baseRef...branch`), read from the repo root so it works after the worktree is gone. */
+  diff(id: string, opts: { maxChars?: number; path?: string } = {}): {
+    jobId: string; baseRef: string; branch: string; files: string[]; patch: string;
+    truncated: boolean; totalChars: number; hint?: string;
+  } {
+    const job = this.get(id);
+    if (!branchExists(this.repoRoot, job.branch)) {
+      throw new HarnessError("NO_BRANCH", `Branch '${job.branch}' of job '${id}' no longer exists, so its diff cannot be read.`);
+    }
+    const { files, patch } = branchDiff(this.repoRoot, job.baseRef, job.branch, opts.path);
+    const max = Math.max(0, opts.maxChars ?? 60_000);
+    const truncated = patch.length > max;
+    return {
+      jobId: id, baseRef: job.baseRef, branch: job.branch, files,
+      patch: truncated ? patch.slice(0, max) : patch, truncated, totalChars: patch.length,
+      ...(truncated ? { hint: "Patch truncated: call diff again with `path` for single files or a larger maxChars." } : {}),
+    };
+  }
+
+  async merge(id: string, strategy: "merge" | "squash", opts: { dryRun?: boolean } = {}): Promise<MergeResult> {
+    return this.withMergeLock(async (): Promise<MergeResult> => {
       this.tick();
       const job = this.get(id);
       if (job.state !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
@@ -389,11 +466,22 @@ export class JobManager {
       }
       const files = dirtyFiles(this.repoRoot, { untracked: false });
       if (files.length > 0) return { ok: false as const, reason: "DIRTY" as const, files };
+      if (opts.dryRun) {
+        const check = predictMerge(this.repoRoot, job.branch);
+        if (!check) {
+          throw new HarnessError(
+            "MERGE_CHECK_FAILED",
+            `Could not predict the merge of '${job.branch}' (needs git >= 2.38 and an existing branch).`,
+          );
+        }
+        return { ok: true as const, dryRun: true as const, ...check };
+      }
       if (!hasNewCommits(this.repoRoot, job.branch)) {
         try {
           removeWorktree(this.repoRoot, job.worktree);
         } catch { /* already gone */ }
-        patchJob(this.dir(id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
+        const now = new Date().toISOString();
+        patchJob(this.dir(id), () => ({ state: "merged", endedAt: now, mergedAt: now }));
         return { ok: true as const, commit: headSha(this.repoRoot), noChanges: true as const };
       }
       let r;
@@ -414,10 +502,108 @@ export class JobManager {
       try {
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* already gone; the merge itself succeeded */ }
-      patchJob(this.dir(id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
+      const now = new Date().toISOString();
+      patchJob(this.dir(id), () => ({ state: "merged", endedAt: now, mergedAt: now, mergeCommit: r.commit }));
       const alsoMerged = this.closeContained();
-      return { ok: true as const, commit: r.commit, ...(alsoMerged.length > 0 ? { alsoMerged } : {}) };
+      const verification = await this.verifyMerged(job, r.commit);
+      return {
+        ok: true as const, commit: r.commit,
+        ...(alsoMerged.length > 0 ? { alsoMerged } : {}),
+        ...(verification ? { verification } : {}),
+        ...(verification && !verification.ok ? {
+          hint:
+            `The merge is already on the current branch (${r.commit}) and is NOT reverted, but the project's verify command ` +
+            `fails on the merged result. Fix forward by dispatching a coder job (or followUp) that repairs it, or call ` +
+            `\`revert\` with this jobId to undo the merge.`,
+        } : {}),
+      };
     });
+  }
+
+  /**
+   * Run the configured verify command on the merge commit in a throwaway detached worktree
+   * (.harness/worktrees/verify-<id>; links applied, setup not run), which is always removed again.
+   * Never throws: the merge has already happened, so problems become a failed record.
+   */
+  private async verifyMerged(job: Job, commit: string): Promise<VerificationRecord | undefined> {
+    let cfg;
+    try {
+      cfg = loadConfig(this.repoRoot);
+    } catch {
+      return undefined;
+    }
+    if (!cfg.verify || !cfg.verify.postMerge) return undefined;
+    const wt = join(this.repoRoot, ".harness", "worktrees", `verify-${job.id}`);
+    let record: VerificationRecord;
+    try {
+      if (existsSync(wt)) this.dropWorktree(wt); // left over from a crashed run
+      addDetachedWorktree(this.repoRoot, wt, commit);
+      linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
+      ({ record } = await runConfiguredVerification(cfg.verify, cfg.profiles, wt));
+    } catch (e) {
+      record = {
+        command: cfg.verify.command, ok: false,
+        outputTail: `post-merge verification could not run: ${(e as Error).message}`.slice(0, 2000),
+      };
+    } finally {
+      this.dropWorktree(wt);
+    }
+    try {
+      patchJob(this.dir(job.id), () => ({ mergeVerification: record }));
+    } catch { /* the merge result still carries it */ }
+    return record;
+  }
+
+  /** Best-effort removal of a throwaway worktree: git first, then the directory, then stale git metadata. */
+  private dropWorktree(wt: string): void {
+    try { removeWorktree(this.repoRoot, wt); } catch { /* not registered or already gone */ }
+    try { rmSync(wt, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { pruneWorktrees(this.repoRoot); } catch { /* ignore */ }
+  }
+
+  /**
+   * Undo a merged job's merge with `git revert` on the current branch (a normal new commit).
+   * Refusals are structured results, like merge.
+   */
+  async revert(id: string): Promise<RevertResult> {
+    return this.withMergeLock(async (): Promise<RevertResult> => {
+      const job = this.get(id);
+      if (job.state !== "merged") return { ok: false, reason: "NOT_MERGED" };
+      if (job.revertedAt) {
+        return { ok: false, reason: "ALREADY_REVERTED", hint: `Already reverted${job.revertCommit ? ` by ${job.revertCommit}` : ""}.` };
+      }
+      if (!job.mergeCommit) {
+        return {
+          ok: false, reason: "NO_MERGE_COMMIT",
+          hint: "No merge commit was recorded for this job (it was closed without its own merge, e.g. its work arrived " +
+            "through another job); revert the relevant commits by hand with `git revert`.",
+        };
+      }
+      if (!isInHead(this.repoRoot, job.mergeCommit)) {
+        return { ok: false, reason: "NOT_IN_HEAD", hint: `Merge commit ${job.mergeCommit} is not an ancestor of the current HEAD.` };
+      }
+      const files = dirtyFiles(this.repoRoot, { untracked: false });
+      if (files.length > 0) return { ok: false, reason: "DIRTY", files };
+      const r = revertCommit(this.repoRoot, job.mergeCommit);
+      if (!r.ok) {
+        return {
+          ok: false, reason: "CONFLICT", conflicts: r.conflicts,
+          hint: `Reverting ${job.mergeCommit} conflicts with later changes in ${r.conflicts.join(", ")}; the tree is unchanged. ` +
+            "Revert by hand and resolve the conflicts, or dispatch a coder job to remove the work.",
+        };
+      }
+      patchJob(this.dir(id), () => ({ revertedAt: new Date().toISOString(), revertCommit: r.commit }));
+      return { ok: true, commit: r.commit };
+    });
+  }
+
+  /** 1-based position of each queued job in the order the scheduler will start them. */
+  queuePositions(): Map<string, number> {
+    const positions = new Map<string, number>();
+    for (const job of this.listAll()) {
+      if (job.state === "queued") positions.set(job.id, positions.size + 1);
+    }
+    return positions;
   }
 
   /** Mark done jobs whose work reached HEAD through another job (a follow-up built on their branch). */
@@ -432,7 +618,8 @@ export class JobManager {
         if (dirtyFiles(job.worktree, { untracked: true }).length > 0) continue;
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* worktree already gone */ }
-      patchJob(this.dir(job.id), () => ({ state: "merged", endedAt: new Date().toISOString() }));
+      const now = new Date().toISOString();
+      patchJob(this.dir(job.id), () => ({ state: "merged", endedAt: now, mergedAt: now }));
       closed.push(job.id);
     }
     return closed;

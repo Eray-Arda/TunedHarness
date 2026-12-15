@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd } from "../src/cli.js";
+import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd, revertCmd, buildProgram } from "../src/cli.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const ENV_KEYS = ["HARNESS_HOME", "HARNESS_SKIP_MODEL_PROBE", "OPENCODE_API_KEY"];
@@ -431,5 +431,62 @@ describe("status and logs", () => {
     expect(t).toContain("34");
     expect(t).toContain("56");
     expect(t).toContain("0.0123");
+  });
+});
+
+describe("status totals footer", () => {
+  it("prints a one-line footer with state counts, tokens and cost", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    fakeJob(r, "j-1", "done", { tokens: { input: 120, output: 34, cacheRead: 56 }, costUsd: 0.0123 });
+    fakeJob(r, "j-2", "merged", { tokens: { input: 1, output: 2, cacheRead: 3 }, costUsd: 0.5 });
+    lines = [];
+    await statusCmd(r, out);
+    const last = lines[lines.length - 1];
+    expect(last).toMatch(/^2 jobs/);
+    expect(last).toContain("1 done");
+    expect(last).toContain("1 merged");
+    expect(last).toContain("121/36/59");
+    expect(last).toContain("$0.5123");
+  });
+
+  it("omits the cost when none is known", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    fakeJob(r, "j-1", "done");
+    lines = [];
+    await statusCmd(r, out);
+    const last = lines[lines.length - 1];
+    expect(last).toMatch(/^1 job\b/);
+    expect(last).not.toContain("$");
+  });
+});
+
+describe("revert", () => {
+  it("registers the command and reverts a merged job's commit", async () => {
+    expect(buildProgram().commands.map((c) => c.name())).toContain("revert");
+    const r = makeRepo();
+    await initCmd(r, out);
+    writeFileSync(join(r, "b.txt"), "b\n");
+    git(r, "add", "b.txt");
+    git(r, "commit", "-q", "-m", "work");
+    const sha = git(r, "rev-parse", "HEAD").trim();
+    fakeJob(r, "j-m", "merged", { worktree: false });
+    const file = join(r, ".harness", "jobs", "j-m", "job.json");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), mergeCommit: sha }));
+    lines = [];
+    await revertCmd(r, "j-m", out);
+    expect(existsSync(join(r, "b.txt"))).toBe(false);
+    expect(text()).toContain(git(r, "rev-parse", "HEAD").trim());
+    expect(JSON.parse(readFileSync(file, "utf8")).revertedAt).toBeTruthy();
+    await expect(revertCmd(r, "j-m", out)).rejects.toThrow(/ALREADY_REVERTED/);
+  });
+
+  it("refuses a job that is not merged and an unknown job", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    fakeJob(r, "j-d", "done");
+    await expect(revertCmd(r, "j-d", out)).rejects.toThrow(/NOT_MERGED/);
+    await expect(revertCmd(r, "nope", out)).rejects.toThrow(/No job/);
   });
 });

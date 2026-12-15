@@ -8,7 +8,7 @@ import { parse, stringify } from "smol-toml";
 import { DEFAULT_CONFIG_YAML, loadConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
-import { type Job, JobManager, assertJobOwned, isValidJobId, jobsDir, readJob } from "./jobs.js";
+import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob } from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, setMode, type Mode } from "./state.js";
 import { doctorCmd } from "./doctor.js";
@@ -225,6 +225,27 @@ export async function statusCmd(cwd: string, out: Out = console.log): Promise<vo
   }
   const w = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
   for (const r of rows) out(r.map((c, i) => c.padEnd(w[i])).join("  ").trimEnd());
+  const t = jobTotals(jobs);
+  const states = Object.entries(t.byState).filter(([, n]) => n > 0).map(([state, n]) => `${n} ${state}`).join(", ");
+  out(
+    `${jobs.length} ${jobs.length === 1 ? "job" : "jobs"} (${states}) | tokens in/out/cache ` +
+    `${t.tokens.input}/${t.tokens.output}/${t.tokens.cacheRead}` +
+    (t.costUsd !== undefined ? ` | cost ${costCell(t.costUsd)}` : ""),
+  );
+}
+
+export async function revertCmd(cwd: string, jobId: string, out: Out = console.log): Promise<void> {
+  const root = repoRootOf(cwd);
+  const r = await new JobManager(root).revert(jobId);
+  if (!r.ok) {
+    const detail = [
+      r.hint,
+      r.files?.length ? `Files: ${r.files.join(", ")}` : undefined,
+      r.conflicts?.length ? `Conflicts: ${r.conflicts.join(", ")}` : undefined,
+    ].filter(Boolean).join(" ");
+    throw new HarnessError(r.reason, `Revert of ${jobId} refused (${r.reason})${detail ? `: ${detail}` : "."}`);
+  }
+  out(`Reverted ${jobId} as ${r.commit}. This is a new commit on the current branch.`);
 }
 
 function short(v: unknown, n = 80): string {
@@ -369,6 +390,8 @@ export function buildProgram(): Command {
   p.command("mode").argument("[mode]", "supervised | autonomous").description("show or set the mode")
     .action((m?: string) => run(() => modeCmd(process.cwd(), m)));
   p.command("status").description("list jobs").action(() => run(() => statusCmd(process.cwd())));
+  p.command("revert").argument("<jobId>").description("undo a merged job with git revert (a new commit)")
+    .action((id: string) => run(() => revertCmd(process.cwd(), id)));
   p.command("logs").argument("<jobId>").description("show a job's activity log")
     .action((id: string) => run(() => logsCmd(process.cwd(), id)));
   p.command("clean").option("--done", "only merged, cancelled and failed jobs")

@@ -8,7 +8,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
-import { JobManager, type Job, type JobManagerOptions } from "./jobs.js";
+import { JobManager, jobTotals, type Job, type JobManagerOptions } from "./jobs.js";
 import { getMode } from "./state.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -16,7 +16,7 @@ type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean
 const TASK_PREVIEW_CHARS = 80;
 
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
-const LOADED_MODULES = ["mcp.js", "jobs.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js"];
+const LOADED_MODULES = ["mcp.js", "jobs.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js"];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
 function codeFingerprint(dir: string): string {
@@ -28,7 +28,7 @@ function codeFingerprint(dir: string): string {
 }
 
 /** Compact job view for status/wait/cancel; full details live in `result`. */
-function compactJob(job: Job) {
+function compactJob(job: Job, queuePosition?: number) {
   return {
     id: job.id,
     role: job.role,
@@ -39,6 +39,7 @@ function compactJob(job: Job) {
     lastActivity: job.lastActivity,
     error: job.error,
     permissionDenials: job.permissionDenials,
+    queuePosition,
     task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
   };
 }
@@ -82,7 +83,7 @@ export function createServer(
         "Start a helper on a task. Returns IMMEDIATELY with a jobId; the helper (a headless Claude Code on the role's " +
         "configured model) runs in the background in its own isolated git worktree and branch, so it never touches your " +
         "working tree. Dispatch several independent tasks to run them in parallel (extra jobs queue past maxParallel). " +
-        "Next: call `wait` with the jobId(s), then `result`, and READ the diff before calling `merge`. " +
+        "Next: call `wait` with the jobId(s), then `result`, and READ the changes with `diff` before calling `merge`. " +
         "Give the helper a self-contained task; it cannot see this conversation. " +
         "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD.",
       inputSchema: {
@@ -115,10 +116,15 @@ export function createServer(
     {
       description:
         "Show the state (queued, running, done, failed, cancelled, merged) of one job, or of all jobs when jobId is omitted. " +
+        "Queued jobs carry a `queuePosition` (1 = starts next). `totals` sums job states, tokens and known cost over the listed jobs. " +
         "Returns immediately; use `wait` to block until jobs finish.",
       inputSchema: { jobId: z.string().optional().describe("A single job id; omit for all jobs.") },
     },
-    runWith(async (a: { jobId?: string }) => ({ jobs: jobs.status(a.jobId).map(compactJob) })),
+    runWith(async (a: { jobId?: string }) => {
+      const list = jobs.status(a.jobId);
+      const queue = jobs.queuePositions();
+      return { jobs: list.map((j) => compactJob(j, queue.get(j.id))), totals: jobTotals(list) };
+    }),
   );
 
   server.registerTool(
@@ -135,7 +141,8 @@ export function createServer(
     },
     runWith(async (a: { jobIds: string[]; timeoutSec: number }) => {
       const r = await jobs.wait(a.jobIds, a.timeoutSec);
-      return { jobs: r.jobs.map(compactJob), timedOut: r.timedOut };
+      const queue = jobs.queuePositions();
+      return { jobs: r.jobs.map((j) => compactJob(j, queue.get(j.id))), timedOut: r.timedOut };
     }),
   );
 
@@ -143,12 +150,30 @@ export function createServer(
     "result",
     {
       description:
-        "Get a finished job's summary, cost, verification result (when configured) and a diff stat of what it changed on its branch. " +
-        "READ and review the actual changes (inspect the branch `harness/<jobId>` or its worktree) before calling `merge`; " +
-        "never merge on the summary alone. A failed job reports its error here.",
+        "Get a finished job's summary, cost, verification result (when configured), a diff stat, the commits and a ready `diffCommand`. " +
+        "For a done job it also returns `mergeCheck` ({clean, conflicts}): a prediction of whether merging it into the current tree would conflict. " +
+        "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here.",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
     runWith(async (a: { jobId: string }) => jobs.result(a.jobId)),
+  );
+
+  server.registerTool(
+    "diff",
+    {
+      description:
+        "Read a job's changes: the name-status file list and the unified patch of `<baseRef>...harness/<jobId>`. " +
+        "Works for any job whose branch still exists, including merged jobs whose worktree is gone. " +
+        "The patch is cut at maxChars (default 60000) with `truncated` and `totalChars` set; use `path` to read one file or directory at a time. " +
+        "Read this before `merge`.",
+      inputSchema: {
+        jobId: z.string().describe("Job id."),
+        maxChars: z.number().int().min(1).optional().describe("Maximum patch characters returned. Default 60000."),
+        path: z.string().optional().describe("Limit the diff to this path (file or directory) relative to the repo root."),
+      },
+    },
+    runWith(async (a: { jobId: string; maxChars?: number; path?: string }) =>
+      jobs.diff(a.jobId, { maxChars: a.maxChars, path: a.path })),
   );
 
   server.registerTool(
@@ -156,17 +181,38 @@ export function createServer(
     {
       description:
         "Merge a reviewed, done job's branch into the main working tree (strategy 'merge' or 'squash'). " +
-        "Only call after reading the diff from `result`. The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +
+        "Only call after reading the changes with `diff`. Pass dryRun=true to only predict the outcome: it applies the same NOT_DONE/DIRTY checks, " +
+        "merges nothing and returns {ok:true, dryRun:true, clean, conflicts}. " +
+        "The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +
         "reason DIRTY means the main working tree has uncommitted changes (commit or stash them, then retry); " +
         "WORKTREE_DIRTY means the helper left uncommitted changes in its worktree; " +
         "CONFLICT means the branch conflicts with the current tree (the conflicting files are listed; the tree is left clean, so resolve by dispatching a follow-up task or merging by hand); " +
-        "NOT_DONE means the job has not finished successfully. On success returns the merge commit.",
+        "NOT_DONE means the job has not finished successfully. " +
+        "On success returns the merge commit. When `verify` is configured (and verify.postMerge is not false) the verify command then runs on the merged result " +
+        "in a throwaway worktree, so the call can take up to verify.timeoutMinutes; the outcome is `verification`. " +
+        "If `verification.ok` is false the merge is still in place (ok stays true): fix forward with a follow-up job or call `revert`.",
       inputSchema: {
         jobId: z.string().describe("Job id."),
         strategy: z.enum(["merge", "squash"]).default("merge").describe("How to integrate the branch."),
+        dryRun: z.boolean().optional().describe("Predict conflicts only; change nothing."),
       },
     },
-    runWith(async (a: { jobId: string; strategy: "merge" | "squash" }) => jobs.merge(a.jobId, a.strategy)),
+    runWith(async (a: { jobId: string; strategy: "merge" | "squash"; dryRun?: boolean }) =>
+      jobs.merge(a.jobId, a.strategy, { dryRun: a.dryRun })),
+  );
+
+  server.registerTool(
+    "revert",
+    {
+      description:
+        "Undo a merged job with `git revert` on the current branch. This is a normal new commit; nothing is rewritten. " +
+        "Refusals are normal results with ok=false and a reason: NOT_MERGED, ALREADY_REVERTED, " +
+        "NO_MERGE_COMMIT (the job was closed without its own merge commit: revert by hand), NOT_IN_HEAD (the merge commit is not in the current branch), " +
+        "DIRTY (commit or stash tracked changes first), CONFLICT (later changes overlap; the tree is left unchanged). " +
+        "To re-land the work later, dispatch a new job with `baseRef: harness/<jobId>` after reverting the revert (`git revert <revertCommit>`), or cherry-pick by hand.",
+      inputSchema: { jobId: z.string().describe("Job id of a merged job.") },
+    },
+    runWith(async (a: { jobId: string }) => jobs.revert(a.jobId)),
   );
 
   server.registerTool(

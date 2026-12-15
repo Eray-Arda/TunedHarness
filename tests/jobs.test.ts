@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
-import { JobManager, patchJob, type Job } from "../src/jobs.js";
+import { JobManager, jobTotals, patchJob, type Job } from "../src/jobs.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -799,5 +799,399 @@ worktree:
     expect(w.jobs[0].state).toBe("done");
     expect(w.jobs[0].costUsd).toBeUndefined();
     expect(w.jobs[0].tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
+  });
+
+  describe("diff, mergeCheck, dryRun, post-merge verification and revert", () => {
+    function addConfig(repo: string, block: string): void {
+      const cfg = join(repo, ".harness", "config.yaml");
+      writeFileSync(cfg, readFileSync(cfg, "utf8") + block);
+    }
+    const head = (repo: string) => git(repo, "rev-parse", "HEAD").trim();
+    const repoState = (repo: string) => ({
+      head: head(repo),
+      refs: git(repo, "for-each-ref"),
+      worktrees: git(repo, "worktree", "list", "--porcelain"),
+      status: git(repo, "status", "--porcelain", "--", ".", ":(exclude).harness"),
+    });
+    async function runJob(m: JobManager, task = "x", baseRef?: string): Promise<string> {
+      const { jobId } = await m.dispatch({ role: "coder", task, baseRef });
+      await m.wait([jobId], 20);
+      return jobId;
+    }
+
+    it("diff returns name-status lines, the patch and refs", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const job = m.status(id)[0];
+      const d = m.diff(id);
+      expect(d).toMatchObject({ jobId: id, baseRef: job.baseRef, branch: `harness/${id}`, truncated: false });
+      expect(d.files).toEqual(["A\tout-1.txt"]);
+      expect(d.patch).toContain("+output of " + id);
+      expect(d.totalChars).toBe(d.patch.length);
+    });
+
+    it("diff truncates to maxChars and reports the full size", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const full = m.diff(id);
+      const cut = m.diff(id, { maxChars: 30 });
+      expect(cut.patch).toHaveLength(30);
+      expect(cut.truncated).toBe(true);
+      expect(cut.totalChars).toBe(full.totalChars);
+      expect(full.patch.startsWith(cut.patch)).toBe(true);
+    });
+
+    it("diff still works after the worktree is removed by a merge", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const before = m.diff(id);
+      expect((await m.merge(id, "merge")).ok).toBe(true);
+      expect(existsSync(m.status(id)[0].worktree)).toBe(false);
+      expect(m.diff(id)).toEqual(before);
+    });
+
+    it("diff can be limited to a path", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const wt = m.status(id)[0].worktree;
+      writeFileSync(join(wt, "extra.txt"), "extra\n");
+      git(wt, "add", "extra.txt");
+      git(wt, "commit", "-q", "-m", "extra");
+      const all = m.diff(id);
+      expect(all.files).toEqual(["A\textra.txt", "A\tout-1.txt"]);
+      const one = m.diff(id, { path: "out-1.txt" });
+      expect(one.files).toEqual(["A\tout-1.txt"]);
+      expect(one.patch).toContain("out-1.txt");
+      expect(one.patch).not.toContain("extra.txt");
+    });
+
+    it("diff refuses unknown jobs and reports a missing branch clearly", () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      expect(() => m.diff("nope")).toThrowError(expect.objectContaining({ code: "NO_SUCH_JOB" }));
+      const job = noChangeJob(repo, "20260101-000000-d1ff");
+      git(job.worktree, "checkout", "--detach", "-q");
+      git(repo, "branch", "-D", job.branch);
+      expect(() => m.diff(job.id)).toThrowError(expect.objectContaining({ code: "NO_BRANCH" }));
+    });
+
+    it("result includes a ready diffCommand", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const r = m.result(id);
+      expect(r.diffCommand).toBe(`git diff ${r.job.baseRef}...harness/${id}`);
+      expect(git(repo, ...r.diffCommand.split(" ").slice(1))).toContain("out-1.txt");
+    });
+
+    it("result reports mergeCheck clean for a done job and nothing for other states", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(m.result(id).mergeCheck).toEqual({ clean: true, conflicts: [] });
+      await m.merge(id, "merge");
+      expect(m.result(id).mergeCheck).toBeUndefined();
+
+      process.env.FAKE_MODE = "sleep";
+      const slow = await m.dispatch({ role: "coder", task: "slow" });
+      expect(m.result(slow.jobId).mergeCheck).toBeUndefined();
+      m.cancel(slow.jobId);
+      expect(m.result(slow.jobId).mergeCheck).toBeUndefined();
+      process.env.FAKE_MODE = "fail";
+      const bad = await runJob(m);
+      expect(m.status(bad)[0].state).toBe("failed");
+      expect(m.result(bad).mergeCheck).toBeUndefined();
+    });
+
+    it("result reports the conflicting files in mergeCheck and leaves the repo alone", async () => {
+      process.env.FAKE_MODE = "conflict";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = await m.dispatch({ role: "coder", task: "a" });
+      const b = await m.dispatch({ role: "coder", task: "b" });
+      await m.wait([a.jobId, b.jobId], 20);
+      await m.merge(a.jobId, "merge");
+      const before = repoState(repo);
+      expect(m.result(b.jobId).mergeCheck).toEqual({ clean: false, conflicts: ["shared.txt"] });
+      expect(repoState(repo)).toEqual(before);
+    });
+
+    it("mergeCheck is omitted instead of throwing when it cannot be computed", () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const job = noChangeJob(repo, "20260101-000000-b4d0");
+      git(job.worktree, "checkout", "--detach", "-q");
+      git(repo, "branch", "-D", job.branch);
+      const r = m.result(job.id);
+      expect(r.job.state).toBe("done");
+      expect(r.mergeCheck).toBeUndefined();
+    });
+
+    it("merge dryRun reports clean without merging or changing anything", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const before = repoState(repo);
+      const r = await m.merge(id, "merge", { dryRun: true });
+      expect(r).toEqual({ ok: true, dryRun: true, clean: true, conflicts: [] });
+      expect(repoState(repo)).toEqual(before);
+      expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
+      expect(m.status(id)[0].state).toBe("done");
+      expect(existsSync(m.status(id)[0].worktree)).toBe(true);
+      expect(m.status(id)[0].mergeCommit).toBeUndefined();
+      expect(() => git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD")).toThrow();
+    });
+
+    it("merge dryRun lists conflicts and leaves the repo untouched", async () => {
+      process.env.FAKE_MODE = "conflict";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = await m.dispatch({ role: "coder", task: "a" });
+      const b = await m.dispatch({ role: "coder", task: "b" });
+      await m.wait([a.jobId, b.jobId], 20);
+      await m.merge(a.jobId, "merge");
+      const before = repoState(repo);
+      const r = await m.merge(b.jobId, "squash", { dryRun: true });
+      expect(r).toEqual({ ok: true, dryRun: true, clean: false, conflicts: ["shared.txt"] });
+      expect(repoState(repo)).toEqual(before);
+      expect(m.status(b.jobId)[0].state).toBe("done");
+    });
+
+    it("merge dryRun applies the NOT_DONE and DIRTY refusals", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      process.env.FAKE_MODE = "sleep";
+      const slow = await m.dispatch({ role: "coder", task: "slow" });
+      expect(await m.merge(slow.jobId, "merge", { dryRun: true })).toMatchObject({ ok: false, reason: "NOT_DONE" });
+      m.cancel(slow.jobId);
+      process.env.FAKE_MODE = "ok";
+      const id = await runJob(m);
+      writeFileSync(join(repo, "shared.txt"), "uncommitted");
+      expect(await m.merge(id, "merge", { dryRun: true })).toMatchObject({ ok: false, reason: "DIRTY", files: ["shared.txt"] });
+    });
+
+    it("merge records the merge commit and time on the job", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const r = await m.merge(id, "merge");
+      if (!r.ok || "dryRun" in r) throw new Error("expected a real merge");
+      const job = m.status(id)[0];
+      expect(job.mergeCommit).toBe(r.commit);
+      expect(job.mergeCommit).toBe(head(repo));
+      expect(Date.parse(job.mergedAt!)).toBeGreaterThan(0);
+    });
+
+    it("post-merge verification runs on the merge commit in a throwaway worktree and is recorded", async () => {
+      const repo = makeRepo();
+      addConfig(repo, "verify:\n  command: 'test -f out-1.txt'\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(m.status(id)[0].state).toBe("done");
+      const r = await m.merge(id, "merge");
+      expect(r).toMatchObject({ ok: true, verification: { command: "test -f out-1.txt", ok: true, exitCode: 0 } });
+      expect((r as { hint?: string }).hint).toBeUndefined();
+      expect(m.status(id)[0].mergeVerification).toMatchObject({ ok: true, exitCode: 0 });
+      expect(git(repo, "worktree", "list")).not.toContain("verify-");
+      expect(existsSync(join(repo, ".harness", "worktrees", `verify-${id}`))).toBe(false);
+    });
+
+    it("a failing post-merge verification keeps the merge and says how to recover", async () => {
+      const repo = makeRepo();
+      // Passes on the job branch (cwd is .harness/worktrees/<id>), fails in verify-<id>.
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(m.status(id)[0].state).toBe("done");
+      const r = (await m.merge(id, "merge")) as {
+        ok: true; commit: string; verification: { ok: boolean; exitCode: number; outputTail: string }; hint: string;
+      };
+      expect(r.ok).toBe(true);
+      expect(r.verification).toMatchObject({ ok: false, exitCode: 3 });
+      expect(r.verification.outputTail).toContain("COMBO_BROKEN");
+      expect(r.hint).toMatch(/revert/);
+      expect(r.hint).toMatch(/coder|follow/i);
+      expect(head(repo)).toBe(r.commit);
+      expect(m.status(id)[0]).toMatchObject({ state: "merged", mergeVerification: { ok: false } });
+      expect(git(repo, "worktree", "list")).not.toContain("verify-");
+      expect(existsSync(join(repo, ".harness", "worktrees", `verify-${id}`))).toBe(false);
+    });
+
+    it("a timed out post-merge verification is reported and its worktree removed", async () => {
+      const repo = makeRepo();
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(m.status(id)[0].state).toBe("done");
+      const r = (await m.merge(id, "merge")) as { ok: true; verification: { ok: boolean; timedOut?: boolean } };
+      expect(r.ok).toBe(true);
+      expect(r.verification).toMatchObject({ ok: false, timedOut: true });
+      expect(git(repo, "worktree", "list")).not.toContain("verify-");
+    });
+
+    it("post-merge verification links worktree.link paths but does not run worktree.setup", async () => {
+      const repo = makeRepo();
+      mkdirSync(join(repo, "node_modules"));
+      writeFileSync(join(repo, "node_modules", "dep.txt"), "dep\n");
+      addConfig(
+        repo,
+        "verify:\n  command: 'test -f node_modules/dep.txt && test -f out-1.txt'\n" +
+          "worktree:\n  setup: 'mkdir -p \"$FAKE_SIDE_DIR\" && echo ran >> \"$FAKE_SIDE_DIR/setup.log\"'\n  link: [node_modules]\n",
+      );
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(m.status(id)[0].state).toBe("done");
+      const setupLog = join(process.env.FAKE_SIDE_DIR!, "setup.log");
+      expect(readFileSync(setupLog, "utf8").trim().split("\n")).toHaveLength(1);
+      const r = await m.merge(id, "squash");
+      expect(r).toMatchObject({ ok: true, verification: { ok: true } });
+      expect(readFileSync(setupLog, "utf8").trim().split("\n")).toHaveLength(1);
+    });
+
+    it("verify.postMerge: false skips post-merge verification", async () => {
+      const repo = makeRepo();
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n  postMerge: false\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const r = await m.merge(id, "merge");
+      expect(r.ok).toBe(true);
+      expect(r).not.toHaveProperty("verification");
+      expect(m.status(id)[0].mergeVerification).toBeUndefined();
+    });
+
+    it("dryRun and unconfigured verify never run post-merge verification", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(await m.merge(id, "merge")).not.toHaveProperty("verification");
+
+      const repo2 = makeRepo();
+      addConfig(repo2, "verify:\n  command: 'test -f out-1.txt'\n");
+      const m2 = mgr(repo2);
+      const id2 = await runJob(m2);
+      expect(await m2.merge(id2, "merge", { dryRun: true })).not.toHaveProperty("verification");
+      expect(m2.status(id2)[0].mergeVerification).toBeUndefined();
+    });
+
+    it("reverts a merged job's merge commit as a new commit", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const mr = (await m.merge(id, "merge")) as { commit: string };
+      expect(git(repo, "rev-list", "--parents", "-n1", "HEAD").trim().split(" ")).toHaveLength(3);
+      const r = await m.revert(id);
+      expect(r).toMatchObject({ ok: true, commit: head(repo) });
+      expect(head(repo)).not.toBe(mr.commit);
+      expect(git(repo, "rev-parse", "HEAD~1").trim()).toBe(mr.commit);
+      expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
+      expect(git(repo, "status", "--porcelain", "--", ".", ":(exclude).harness").trim()).toBe("");
+      const job = m.status(id)[0];
+      expect(job.state).toBe("merged");
+      expect(job.revertCommit).toBe(head(repo));
+      expect(Date.parse(job.revertedAt!)).toBeGreaterThan(0);
+      expect(await m.revert(id)).toMatchObject({ ok: false, reason: "ALREADY_REVERTED" });
+    });
+
+    it("reverts a squash merge with a plain revert", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      await m.merge(id, "squash");
+      expect(git(repo, "rev-list", "--parents", "-n1", "HEAD").trim().split(" ")).toHaveLength(2);
+      expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+      expect(await m.revert(id)).toMatchObject({ ok: true });
+      expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
+      expect(m.status(id)[0].revertCommit).toBe(head(repo));
+    });
+
+    it("revert refuses with a structured reason when it cannot apply", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(await m.revert(id)).toMatchObject({ ok: false, reason: "NOT_MERGED" });
+      await expect(m.revert("nope")).rejects.toMatchObject({ code: "NO_SUCH_JOB" });
+
+      // Merged without a recorded commit: a no-change job and a job closed because a follow-up carried it.
+      const nc = noChangeJob(repo, "20260101-000000-0c0c");
+      await m.merge(nc.id, "merge");
+      expect(await m.revert(nc.id)).toMatchObject({ ok: false, reason: "NO_MERGE_COMMIT" });
+      const second = await runJob(m, "y", `harness/${id}`);
+      expect(await m.merge(second, "merge")).toMatchObject({ ok: true, alsoMerged: [id] });
+      const closed = await m.revert(id);
+      expect(closed).toMatchObject({ ok: false, reason: "NO_MERGE_COMMIT" });
+      expect((closed as { hint?: string }).hint).toMatch(/by hand/);
+
+      // Merge commit no longer in HEAD.
+      const third = await runJob(m, "z");
+      await m.merge(third, "merge");
+      git(repo, "reset", "-q", "--hard", "HEAD~1");
+      expect(await m.revert(third)).toMatchObject({ ok: false, reason: "NOT_IN_HEAD" });
+    });
+
+    it("revert refuses DIRTY and leaves the dirty file alone", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      await m.merge(id, "merge");
+      writeFileSync(join(repo, "shared.txt"), "uncommitted");
+      const before = head(repo);
+      expect(await m.revert(id)).toMatchObject({ ok: false, reason: "DIRTY", files: ["shared.txt"] });
+      expect(head(repo)).toBe(before);
+      expect(readFileSync(join(repo, "shared.txt"), "utf8")).toBe("uncommitted");
+    });
+
+    it("revert conflict aborts, leaves the tree clean and records nothing", async () => {
+      process.env.FAKE_MODE = "conflict";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      await m.merge(id, "merge");
+      writeFileSync(join(repo, "shared.txt"), "someone else changed it later\n");
+      git(repo, "commit", "-qam", "later change");
+      const before = repoState(repo);
+      const r = await m.revert(id);
+      expect(r).toMatchObject({ ok: false, reason: "CONFLICT", conflicts: ["shared.txt"] });
+      expect(repoState(repo)).toEqual(before);
+      expect(() => git(repo, "rev-parse", "-q", "--verify", "REVERT_HEAD")).toThrow();
+      expect(readFileSync(join(repo, "shared.txt"), "utf8")).toBe("someone else changed it later\n");
+      const job = m.status(id)[0];
+      expect(job.revertedAt).toBeUndefined();
+      expect(job.revertCommit).toBeUndefined();
+    });
+  });
+
+  describe("queue position and totals", () => {
+    it("queuePositions numbers queued jobs in start order", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const repo = makeRepo(1);
+      const m = mgr(repo);
+      const a = await m.dispatch({ role: "coder", task: "a" });
+      const b = await m.dispatch({ role: "coder", task: "b" });
+      const c = await m.dispatch({ role: "coder", task: "c" });
+      const pos = m.queuePositions();
+      expect(pos.get(a.jobId)).toBeUndefined();
+      // Queued jobs start in job-id order, which is random within one second.
+      const [first, second] = [b.jobId, c.jobId].sort();
+      expect(pos.get(first)).toBe(1);
+      expect(pos.get(second)).toBe(2);
+    });
+
+    it("jobTotals sums states, tokens and known costs", () => {
+      const mk = (state: Job["state"], extra: Partial<Job> = {}) => ({ state, ...extra }) as Job;
+      expect(jobTotals([
+        mk("done", { tokens: { input: 1, output: 2, cacheRead: 3 }, costUsd: 0.5 }),
+        mk("done", { tokens: { input: 10, output: 20, cacheRead: 30 } }),
+        mk("running"),
+      ])).toEqual({
+        byState: { queued: 0, running: 1, done: 2, failed: 0, cancelled: 0, merged: 0 },
+        tokens: { input: 11, output: 22, cacheRead: 33 },
+        costUsd: 0.5,
+      });
+      expect(jobTotals([mk("done")])).not.toHaveProperty("costUsd");
+    });
   });
 });
