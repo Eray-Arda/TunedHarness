@@ -85,9 +85,9 @@ function deadPid(): number {
 }
 
 const branches = (r: string): string[] =>
-  git(r, "branch", "--list", "harness/*")
+  git(r, "for-each-ref", "--format=%(refname:short)", "refs/heads/harness/")
     .split("\n")
-    .map((l) => l.trim().replace(/^\*\s+/, ""))
+    .map((l) => l.trim())
     .filter(Boolean);
 
 beforeEach(() => {
