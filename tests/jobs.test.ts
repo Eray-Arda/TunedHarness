@@ -1568,7 +1568,7 @@ worktree:
     it("a failing post-merge verification keeps the merge and says how to recover", async () => {
       const repo = makeRepo();
       // Passes on the job branch (cwd is .harness/worktrees/<id>), fails in verify-<id>.
-      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n  preMerge: false\n");
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n  preMerge: false\n  cache: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       expect(m.status(id)[0].state).toBe("done");
@@ -1590,7 +1590,7 @@ worktree:
 
     it("a timed out post-merge verification is reported and its worktree removed", async () => {
       const repo = makeRepo();
-      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n  preMerge: false\n");
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n  preMerge: false\n  cache: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       expect(m.status(id)[0].state).toBe("done");
@@ -1647,7 +1647,7 @@ worktree:
     it("dryRun with verify runs the verify command on the predicted merge result and merges nothing", async () => {
       const repo = makeRepo();
       // Passes on the job branch, fails on the predicted merge (cwd is .harness/worktrees/verify-<id>).
-      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo PREFLIGHT_BROKEN >&2; exit 4;; esac'\n");
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo PREFLIGHT_BROKEN >&2; exit 4;; esac'\n  cache: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       const before = head(repo);
@@ -1707,7 +1707,7 @@ worktree:
       expect(await m.merge(id, "merge")).toMatchObject({ ok: true, merged: true, verified: true });
 
       const repo2 = makeRepo();
-      addConfig(repo2, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n  preMerge: false\n");
+      addConfig(repo2, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n  preMerge: false\n  cache: false\n");
       const m2 = mgr(repo2);
       const id2 = await runJob(m2);
       expect(await m2.merge(id2, "merge")).toMatchObject({ ok: true, merged: true, verified: false });
@@ -1737,7 +1737,7 @@ worktree:
 
     describe("pre-merge verification", () => {
       const brokenOnMerge = (extra = "") =>
-        `verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n${extra}`;
+        `verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n  cache: false\n${extra}`;
       const spyVerify = (m: JobManager) => vi.spyOn(m as unknown as { verifyCommit: () => unknown }, "verifyCommit");
 
       it("refuses VERIFY_FAILED without merging and leaves HEAD, state and worktrees unchanged", async () => {
@@ -1843,7 +1843,7 @@ worktree:
 
       it("a timed out pre-merge verification refuses and removes its worktree", async () => {
         const repo = makeRepo();
-        addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n");
+        addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n  cache: false\n");
         const m = mgr(repo);
         const id = await runJob(m);
         const before = head(repo);

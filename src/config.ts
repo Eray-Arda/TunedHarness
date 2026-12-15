@@ -42,6 +42,8 @@ export interface HarnessConfig {
     preMerge: boolean;
     /** Also run it on the merge commit after each successful merge (skipped when preMerge already verified it). Default true. */
     postMerge: boolean;
+    /** Cache passing results by command string + git tree sha for clean worktrees. Default true. */
+    cache: boolean;
   };
 }
 
@@ -83,6 +85,7 @@ const configSchema = z.object({
       timeoutMinutes: z.number().positive().default(10),
       preMerge: z.boolean().default(true),
       postMerge: z.boolean().default(true),
+      cache: z.boolean().default(true),
     })
     .optional(),
   worktree: z
@@ -162,6 +165,7 @@ profiles:                   # how a helper is run
 #   timeoutMinutes: 10
 #   preMerge: true          # verify the predicted merge result BEFORE merging; a failure refuses the merge (VERIFY_FAILED) and merges nothing (default true; false skips)
 #   postMerge: true         # with preMerge: false, run it on the merged result after each merge instead (default true; false skips)
+#   cache: true             # cache passing results by command + git tree sha for clean worktrees (default true; false disables)
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   link: [node_modules]    # paths symlinked from the main tree

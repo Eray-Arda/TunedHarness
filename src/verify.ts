@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { HarnessConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
+import { readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
 
 export interface VerifyResult {
   ok: boolean;
@@ -192,6 +193,8 @@ export interface VerificationRecord {
   timedOut?: boolean;
   durationMs?: number;
   outputTail?: string;
+  /** True when this passing result came from the verify cache instead of running the command. */
+  cached?: boolean;
 }
 
 export function tailLines(text: string, maxLines: number): string {
@@ -201,13 +204,46 @@ export function tailLines(text: string, maxLines: number): string {
   return lines.slice(-maxLines).join("\n");
 }
 
-/** Run the configured `verify` command in `cwd` with the harness's usual environment and secret scrubbing. */
+function resultFromCachedRecord(record: VerificationRecord): VerifyResult {
+  return {
+    ok: true,
+    exitCode: record.exitCode ?? 0,
+    signal: null,
+    timedOut: false,
+    output: record.outputTail ?? "",
+    durationMs: 0,
+  };
+}
+
+/**
+ * Run the configured `verify` command in `cwd` with the harness's usual environment and secret scrubbing.
+ * Passing results are cached by command + git tree sha for clean worktrees; a hit does not spawn the sandbox
+ * and returns the stored record with `cached: true`. `opts.run` overrides the sandboxed runner for tests.
+ */
 export async function runConfiguredVerification(
   verify: NonNullable<HarnessConfig["verify"]>,
   profiles: HarnessConfig["profiles"],
   cwd: string,
+  opts: { run?: typeof runVerification } = {},
 ): Promise<{ result: VerifyResult; record: VerificationRecord }> {
-  const result = await runVerification({
+  let cacheCtx: ReturnType<typeof resolveVerifyCacheContext> = undefined;
+  if (verify.cache !== false) {
+    try {
+      cacheCtx = resolveVerifyCacheContext(cwd, verify.command);
+    } catch { /* cache errors never affect verification */ }
+  }
+  if (cacheCtx) {
+    let hit: VerificationRecord | undefined;
+    try {
+      hit = readVerifyCache(cacheCtx);
+    } catch { /* treat as a miss */ }
+    if (hit) {
+      const record: VerificationRecord = { ...hit, cached: true };
+      return { result: resultFromCachedRecord(record), record };
+    }
+  }
+  const run = opts.run ?? runVerification;
+  const result = await run({
     command: verify.command,
     cwd,
     timeoutMs: verify.timeoutMinutes * 60_000,
@@ -224,5 +260,10 @@ export async function runConfiguredVerification(
     durationMs: result.durationMs,
     ...(outputTail ? { outputTail } : {}),
   };
+  if (cacheCtx && record.ok) {
+    try {
+      writeVerifyCache(cacheCtx, record);
+    } catch { /* cache errors never affect verification */ }
+  }
   return { result, record };
 }

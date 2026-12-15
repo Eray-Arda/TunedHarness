@@ -87,7 +87,7 @@ describe("loadConfig", () => {
   it("parses verify.command with a default timeout and rejects an empty command", () => {
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n");
     const cfg = loadConfig(repo);
-    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10, postMerge: true, preMerge: true });
+    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10, postMerge: true, preMerge: true, cache: true });
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: ''\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
