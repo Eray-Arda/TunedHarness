@@ -23,7 +23,7 @@ export const HELPER_PREAMBLE = [
   ...HELPER_IDENTITY,
   "npx, tsc and vitest (and package installs) cannot run in this sandbox, so do not spend turns trying them.",
   "Stay within the task's requested files or scope unless adjacent changes are needed to make it work.",
-  "Run the relevant tests or checks before finishing, and fix failures you caused.",
+  "Since you cannot execute the tests, re-read your own diff and reason carefully about types and tests, and fix problems you can see; if a check is simple and runnable with plain shell tools (e.g. grep, node --check, a plain `node script.js`), you may run it.",
   "The project's verify gate runs automatically for you after you finish and commit, so write the code and tests carefully and do not report tests as 'not run' as a problem; state plainly what you did instead (for example 'tests written, not executable here; the verify gate runs them').",
   "Commit all of your work on the current branch before you finish.",
   "Finish with a short summary: what changed, how you verified it, and anything left undone or blocked.",
