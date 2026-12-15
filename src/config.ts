@@ -5,6 +5,16 @@ import { z } from "zod";
 import { HarnessError } from "./errors.js";
 
 export type Backend = "opencode-go" | "anthropic" | "custom";
+export type NotifyEvent = "done" | "failed" | "stalled";
+
+export interface NotifyConfig {
+  /** Command run via `sh -c` when a job reaches a selected terminal event. */
+  command: string;
+  /** Events that trigger the command. Defaults to all three. */
+  on: NotifyEvent[];
+  /** Kill the command's process group after this many seconds. Defaults to 10. */
+  timeoutSeconds: number;
+}
 
 export interface Profile {
   backend: Backend;
@@ -33,6 +43,8 @@ export interface HarnessConfig {
     /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
     allowLocalBinding: boolean;
   };
+  /** Optional user command run when a helper job reaches done, failed or stalled. */
+  notify?: NotifyConfig;
   worktree: {
     setup?: string;
     /** Optional command run via `sh -c` inside the worktree just before it is removed. */
@@ -87,6 +99,13 @@ const configSchema = z.object({
     })
     .default({ timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false }),
   profiles: z.record(z.string(), profileSchema).default({}),
+  notify: z
+    .object({
+      command: z.string().trim().min(1),
+      on: z.array(z.enum(["done", "failed", "stalled"])).default(["done", "failed", "stalled"]),
+      timeoutSeconds: z.number().positive().default(10),
+    })
+    .optional(),
   verify: z
     .object({
       command: z.string().trim().min(1),
@@ -183,6 +202,10 @@ profiles:                   # how a helper is run
 #   preMerge: true          # verify the predicted merge result BEFORE merging; a failure refuses the merge (VERIFY_FAILED) and merges nothing (default true; false skips)
 #   postMerge: true         # with preMerge: false, run it on the merged result after each merge instead (default true; false skips)
 #   cache: true             # cache passing results by command + git tree sha for clean worktrees (default true; false disables)
+# notify:                   # optional command run when a job reaches done, failed or stalled (not sandboxed; your user's privileges)
+#   command: osascript -e 'display notification "$HARNESS_EVENT $HARNESS_JOB_ID" with title "TunedHarness"'
+#   on: [done, failed, stalled] # events that trigger it (default: all three)
+#   timeoutSeconds: 10      # kill the command's process group after this long (default 10)
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   teardown: npm run clean # optional; run via sh -c inside the worktree before it is removed (2 min timeout; failures logged to teardown.log, never block removal)

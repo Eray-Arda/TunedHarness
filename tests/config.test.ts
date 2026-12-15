@@ -153,3 +153,45 @@ describe("resolveRole", () => {
     expect(e.message).toContain("coder, explorer, reviewer");
   });
 });
+
+describe("notify config", () => {
+  it("is absent by default and documented in DEFAULT_CONFIG_YAML", () => {
+    write(DEFAULT_CONFIG_YAML);
+    expect(loadConfig(repo).notify).toBeUndefined();
+    expect(DEFAULT_CONFIG_YAML).toContain("notify:");
+  });
+
+  it("parses notify.command with defaults", () => {
+    write(DEFAULT_CONFIG_YAML + "\nnotify:\n  command: 'echo hi'\n");
+    expect(loadConfig(repo).notify).toEqual({
+      command: "echo hi",
+      on: ["done", "failed", "stalled"],
+      timeoutSeconds: 10,
+    });
+  });
+
+  it("accepts a subset of events and a custom timeout", () => {
+    write(DEFAULT_CONFIG_YAML + "\nnotify:\n  command: 'echo hi'\n  on: [done, stalled]\n  timeoutSeconds: 2.5\n");
+    expect(loadConfig(repo).notify).toEqual({
+      command: "echo hi",
+      on: ["done", "stalled"],
+      timeoutSeconds: 2.5,
+    });
+  });
+
+  it("rejects an empty command, unknown events and non-positive timeouts", () => {
+    const bad = [
+      "notify:\n  command: ''\n",
+      "notify:\n  command: '   '\n",
+      "notify:\n  command: echo\n  on: [done, nope]\n",
+      "notify:\n  command: echo\n  on: done\n",
+      "notify:\n  command: echo\n  timeoutSeconds: 0\n",
+      "notify:\n  command: echo\n  timeoutSeconds: -1\n",
+      "notify:\n  command: echo\n  timeoutSeconds: soon\n",
+    ];
+    for (const block of bad) {
+      write(DEFAULT_CONFIG_YAML + "\n" + block);
+      expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    }
+  });
+});

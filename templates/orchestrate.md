@@ -97,6 +97,8 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
     thinking. Helpers are also killed automatically after `helper.stallMinutes` of silence, but do
     not wait for that: `cancel` it, then `followUp` the job (its leftovers are committed) or
     re-dispatch the task.
+11. If `.harness/config.yaml` sets `notify.command`, the user gets an external notification when a
+    job reaches `done`, `failed` or `stalled`; that does not replace reporting the result here.
 
 ## Rules
 

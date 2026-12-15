@@ -6,6 +6,7 @@ import { loadConfig, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
 import { mergeDependencyBranches, prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
+import { notifyJob } from "./notify.js";
 import { buildHelperLaunch } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
@@ -89,16 +90,21 @@ function hasUnknownCost(ev: any): boolean {
 async function main(): Promise<void> {
   const jobDir = process.argv[2];
   if (!jobDir) throw new Error("usage: harness-runner <jobDir>");
-  const finish = (patch: Partial<Job>) =>
-    patchJob(jobDir, (j) =>
-      j.state === "running"
-        ? { ...patch, followUp: undefined, endedAt: new Date().toISOString() }
-        : null);
+  // <repo>/.harness/jobs/<id>
+  const repoRoot = dirname(dirname(dirname(jobDir)));
+  const finish = (patch: Partial<Job>) => {
+    let applied = false;
+    const next = patchJob(jobDir, (j) => {
+      if (j.state !== "running") return null;
+      applied = true;
+      return { ...patch, followUp: undefined, endedAt: new Date().toISOString() };
+    });
+    if (applied) notifyJob(repoRoot, next);
+    return next;
+  };
 
   try {
     const job = readJob(jobDir);
-    // <repo>/.harness/jobs/<id>
-    const repoRoot = dirname(dirname(dirname(jobDir)));
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
