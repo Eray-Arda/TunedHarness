@@ -19,6 +19,11 @@ function oneLine(value: string | undefined, max = SUMMARY_MAX_CHARS): string {
   return (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
+function firstLine(value: string | undefined, max = SUMMARY_MAX_CHARS): string {
+  const line = (value ?? "").split(/\r?\n/).find((l) => l.trim() !== "");
+  return oneLine(line, max);
+}
+
 function scrubEnv(
   env: NodeJS.ProcessEnv,
   profiles: HarnessConfig["profiles"],
@@ -53,7 +58,7 @@ export function buildNotifyEnv(
     HARNESS_JOB_STATE: job.state,
     HARNESS_JOB_BRANCH: job.branch,
     HARNESS_JOB_SUMMARY: oneLine(job.summary),
-    HARNESS_JOB_ERROR: oneLine(job.error),
+    HARNESS_JOB_ERROR: firstLine(job.error),
     HARNESS_REPO_ROOT: repoRoot,
   };
 }
