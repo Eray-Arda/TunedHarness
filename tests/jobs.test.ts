@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
   mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, realpathSync, chmodSync,
@@ -992,6 +992,45 @@ worktree:
       expect(log).toContain(`fake work ${c}`);
     });
 
+    it("fails fast, without starting the helper, when two dependencies do not pass verify together", async () => {
+      process.env.FAKE_MODE = "unique";
+      const repo = makeRepo();
+      const cfg = join(repo, ".harness", "config.yaml");
+      // Each branch alone has one unique-*.txt file; the two together have two.
+      writeFileSync(cfg, readFileSync(cfg, "utf8") + "verify:\n  command: 'test $(ls | grep -c \"^unique-\") -lt 2 || { echo TOGETHER_BROKEN >&2; exit 7; }'\n");
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
+      const w = await m.wait([a, b, c], 30);
+      const [ja, jb, jc] = w.jobs;
+      expect(ja.state).toBe("done");
+      expect(jb.state).toBe("done");
+      expect(jc.state).toBe("failed");
+      expect(jc.error).toMatch(/^dependencies do not pass verify together: /);
+      expect(jc.error).toContain("TOGETHER_BROKEN");
+      expect(jc.verification).toMatchObject({ ok: false, exitCode: 7 });
+      expect(jc.ownBase).toBeDefined();
+      expect(existsSync(side(jc, "prompt.txt"))).toBe(false);
+      expect(existsSync(side(ja, "prompt.txt"))).toBe(true);
+    });
+
+    it("dependencies that pass verify together still start the helper", async () => {
+      process.env.FAKE_MODE = "unique";
+      const repo = makeRepo();
+      const cfg = join(repo, ".harness", "config.yaml");
+      writeFileSync(cfg, readFileSync(cfg, "utf8") + "verify:\n  command: 'test $(ls | grep -c \"^unique-\") -lt 3'\n");
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
+      const jc = (await m.wait([c], 30)).jobs[0];
+      expect(jc.state).toBe("failed");
+      // Helper ran (its own file makes three unique files, failing the post-run gate) rather than the fail-fast check.
+      expect(jc.error).toMatch(/^verification failed/);
+      expect(existsSync(side(jc, "prompt.txt"))).toBe(true);
+    });
+
     it("fails the dependent cleanly when the dependency is cancelled", async () => {
       process.env.FAKE_MODE = "sleep";
       const m = mgr(makeRepo());
@@ -1228,6 +1267,103 @@ worktree:
       expect(m.result(a).overlaps).toBeUndefined();
       expect(m.result(b).overlaps).toBeUndefined();
     });
+
+    describe("effective diff base", () => {
+      const commitOnMain = (repo: string, file: string): string => {
+        writeFileSync(join(repo, file), `${file}\n`);
+        git(repo, "add", file);
+        git(repo, "commit", "-q", "-m", `main adds ${file}`);
+        return git(repo, "rev-parse", "HEAD").trim();
+      };
+
+      it("a done job that merged main afterwards shows only its own work", async () => {
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+        await m.wait([a], 20);
+        const mainHead = commitOnMain(repo, "main-change.txt");
+        git(m.status(a)[0].worktree, "merge", "-q", "--no-edit", "main");
+        const r = m.result(a);
+        expect(r.commits.join("\n")).toContain(`fake work ${a}`);
+        expect(r.commits.join("\n")).not.toContain("main adds main-change.txt");
+        expect(r.diffStat).toContain("out-1.txt");
+        expect(r.diffStat).not.toContain("main-change.txt");
+        expect(r.diffCommand).toBe(`git diff ${mainHead}...harness/${a}`);
+        expect(r.inheritedCommits).toBeUndefined();
+        const d = m.diff(a);
+        expect(d.baseRef).toBe(mainHead);
+        expect(d.files).toEqual(["A\tout-1.txt"]);
+        expect(d.patch).not.toContain("main-change.txt");
+      });
+
+      it("a job whose base is still current keeps baseRef, even after main moved on", async () => {
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+        await m.wait([a], 20);
+        commitOnMain(repo, "later.txt");
+        const job = m.status(a)[0];
+        expect(m.result(a).diffCommand).toBe(`git diff ${job.baseRef}...harness/${a}`);
+        expect(m.diff(a).baseRef).toBe(job.baseRef);
+      });
+
+      it("a dependent keeps ownBase while its inherited commits are unmerged", async () => {
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+        const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+        await m.wait([a, b], 25);
+        commitOnMain(repo, "later.txt");
+        const jb = m.status(b)[0];
+        const r = m.result(b);
+        expect(r.diffCommand).toBe(`git diff ${jb.ownBase}...harness/${b}`);
+        expect(r.commits).toHaveLength(1);
+        expect(r.inheritedCommits).toHaveLength(1);
+        expect(m.diff(b).baseRef).toBe(jb.ownBase);
+        expect(m.diff(b).files).toEqual(["A\tout-2.txt"]);
+      });
+
+      it("merged jobs keep baseRef even though their branch is now part of HEAD", async () => {
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+        await m.wait([a], 20);
+        expect((await m.merge(a, "merge")).ok).toBe(true);
+        commitOnMain(repo, "later.txt");
+        const job = m.status(a)[0];
+        expect(m.result(a).diffCommand).toBe(`git diff ${job.baseRef}...harness/${a}`);
+        expect(m.result(a).commits).toHaveLength(1);
+        expect(m.diff(a).baseRef).toBe(job.baseRef);
+        expect(m.diff(a).files).toEqual(["A\tout-1.txt"]);
+      });
+
+      it("falls back to baseRef when git cannot compute a merge-base", () => {
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const job = noChangeJob(repo, "20260101-000000-ba5e");
+        git(job.worktree, "checkout", "--detach", "-q");
+        git(repo, "branch", "-D", job.branch);
+        const r = m.result(job.id);
+        expect(r.diffCommand).toBe(`git diff ${job.baseRef}...${job.branch}`);
+        expect(r.overlaps).toBeUndefined();
+      });
+
+      it("overlaps use each job's effective base", async () => {
+        process.env.FAKE_MODE = "conflict";
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+        const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+        await m.wait([a, b], 25);
+        // Main changes shared.txt; a merges it in, so its own diff against main is still shared.txt (its own edit).
+        writeFileSync(join(repo, "other.txt"), "other\n");
+        git(repo, "add", "other.txt");
+        git(repo, "commit", "-q", "-m", "main adds other.txt");
+        git(m.status(a)[0].worktree, "merge", "-q", "--no-edit", "main");
+        expect(m.result(a).overlaps).toEqual([{ jobId: b, state: "done", files: ["shared.txt"] }]);
+        expect(m.result(b).overlaps).toEqual([{ jobId: a, state: "done", files: ["shared.txt"] }]);
+      });
+    });
   });
 
   describe("diff, mergeCheck, dryRun, post-merge verification and revert", () => {
@@ -1321,7 +1457,7 @@ worktree:
       const repo = makeRepo();
       const m = mgr(repo);
       const id = await runJob(m);
-      expect(m.result(id).mergeCheck).toEqual({ clean: true, conflicts: [] });
+      expect(m.result(id).mergeCheck).toEqual({ clean: true, conflicts: [], against: head(repo).slice(0, 12) });
       await m.merge(id, "merge");
       expect(m.result(id).mergeCheck).toBeUndefined();
 
@@ -1345,7 +1481,7 @@ worktree:
       await m.wait([a.jobId, b.jobId], 20);
       await m.merge(a.jobId, "merge");
       const before = repoState(repo);
-      expect(m.result(b.jobId).mergeCheck).toEqual({ clean: false, conflicts: ["shared.txt"] });
+      expect(m.result(b.jobId).mergeCheck).toEqual({ clean: false, conflicts: ["shared.txt"], against: head(repo).slice(0, 12) });
       expect(repoState(repo)).toEqual(before);
     });
 
@@ -1417,7 +1553,7 @@ worktree:
 
     it("post-merge verification runs on the merge commit in a throwaway worktree and is recorded", async () => {
       const repo = makeRepo();
-      addConfig(repo, "verify:\n  command: 'test -f out-1.txt'\n");
+      addConfig(repo, "verify:\n  command: 'test -f out-1.txt'\n  preMerge: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       expect(m.status(id)[0].state).toBe("done");
@@ -1432,7 +1568,7 @@ worktree:
     it("a failing post-merge verification keeps the merge and says how to recover", async () => {
       const repo = makeRepo();
       // Passes on the job branch (cwd is .harness/worktrees/<id>), fails in verify-<id>.
-      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n");
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n  preMerge: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       expect(m.status(id)[0].state).toBe("done");
@@ -1443,7 +1579,9 @@ worktree:
       expect(r.verification).toMatchObject({ ok: false, exitCode: 3 });
       expect(r.verification.outputTail).toContain("COMBO_BROKEN");
       expect(r.hint).toMatch(/revert/);
-      expect(r.hint).toMatch(/coder|follow/i);
+      expect(r.hint).toMatch(/new coder job/);
+      expect(r.hint).toMatch(/followUp is unavailable/);
+      expect(r.hint).toMatch(/baseRef/);
       expect(head(repo)).toBe(r.commit);
       expect(m.status(id)[0]).toMatchObject({ state: "merged", mergeVerification: { ok: false } });
       expect(git(repo, "worktree", "list")).not.toContain("verify-");
@@ -1452,7 +1590,7 @@ worktree:
 
     it("a timed out post-merge verification is reported and its worktree removed", async () => {
       const repo = makeRepo();
-      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n");
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n  preMerge: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       expect(m.status(id)[0].state).toBe("done");
@@ -1468,7 +1606,7 @@ worktree:
       writeFileSync(join(repo, "node_modules", "dep.txt"), "dep\n");
       addConfig(
         repo,
-        "verify:\n  command: 'test -f node_modules/dep.txt && test -f out-1.txt'\n" +
+        "verify:\n  command: 'test -f node_modules/dep.txt && test -f out-1.txt'\n  preMerge: false\n" +
           "worktree:\n  setup: 'mkdir -p \"$FAKE_SIDE_DIR\" && echo ran >> \"$FAKE_SIDE_DIR/setup.log\"'\n  link: [node_modules]\n",
       );
       const m = mgr(repo);
@@ -1483,7 +1621,7 @@ worktree:
 
     it("verify.postMerge: false skips post-merge verification", async () => {
       const repo = makeRepo();
-      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n  postMerge: false\n");
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n  postMerge: false\n  preMerge: false\n");
       const m = mgr(repo);
       const id = await runJob(m);
       const r = await m.merge(id, "merge");
@@ -1569,7 +1707,7 @@ worktree:
       expect(await m.merge(id, "merge")).toMatchObject({ ok: true, merged: true, verified: true });
 
       const repo2 = makeRepo();
-      addConfig(repo2, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n");
+      addConfig(repo2, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n  preMerge: false\n");
       const m2 = mgr(repo2);
       const id2 = await runJob(m2);
       expect(await m2.merge(id2, "merge")).toMatchObject({ ok: true, merged: true, verified: false });
@@ -1580,6 +1718,141 @@ worktree:
       const r3 = (await m3.merge(id3, "merge")) as Record<string, unknown>;
       expect(r3).toMatchObject({ ok: true, merged: true });
       expect(r3).not.toHaveProperty("verified");
+    });
+
+    it("mergeCheck names the HEAD it was computed against and goes stale when main moves", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const first = m.result(id).mergeCheck!;
+      expect(first.against).toMatch(/^[0-9a-f]{12}$/);
+      expect(first.against).toBe(head(repo).slice(0, 12));
+      writeFileSync(join(repo, "later.txt"), "later\n");
+      git(repo, "add", "later.txt");
+      git(repo, "commit", "-q", "-m", "main moves on");
+      const second = m.result(id).mergeCheck!;
+      expect(second.against).toBe(head(repo).slice(0, 12));
+      expect(second.against).not.toBe(first.against);
+    });
+
+    describe("pre-merge verification", () => {
+      const brokenOnMerge = (extra = "") =>
+        `verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo COMBO_BROKEN >&2; exit 3;; esac'\n${extra}`;
+      const spyVerify = (m: JobManager) => vi.spyOn(m as unknown as { verifyCommit: () => unknown }, "verifyCommit");
+
+      it("refuses VERIFY_FAILED without merging and leaves HEAD, state and worktrees unchanged", async () => {
+        const repo = makeRepo();
+        addConfig(repo, brokenOnMerge());
+        const m = mgr(repo);
+        const id = await runJob(m);
+        expect(m.status(id)[0].state).toBe("done");
+        const before = repoState(repo);
+        const r = (await m.merge(id, "merge")) as {
+          ok: false; reason: string; hint: string; verification: { ok: boolean; exitCode: number; outputTail: string };
+        };
+        expect(r).toMatchObject({ ok: false, reason: "VERIFY_FAILED", verification: { ok: false, exitCode: 3 } });
+        expect(r.verification.outputTail).toContain("COMBO_BROKEN");
+        expect(r.hint).toMatch(/nothing was merged/i);
+        expect(r.hint).toMatch(/followUp/);
+        expect(r.hint).not.toMatch(/revert/i);
+        expect(repoState(repo)).toEqual(before);
+        expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
+        const job = m.status(id)[0];
+        expect(job.state).toBe("done");
+        expect(job.mergeCommit).toBeUndefined();
+        expect(job.mergeVerification).toMatchObject({ ok: false, exitCode: 3 });
+        expect(existsSync(job.worktree)).toBe(true);
+        expect(existsSync(join(repo, ".harness", "worktrees", `verify-${id}`))).toBe(false);
+        // The job can still be followed up.
+        await expect(m.followUp(id, "fix it")).resolves.toMatchObject({ jobId: id });
+      });
+
+      it("merges for real after one passing verification run and skips the post-merge run", async () => {
+        const repo = makeRepo();
+        addConfig(repo, "verify:\n  command: 'test -f out-1.txt'\n");
+        const m = mgr(repo);
+        const id = await runJob(m);
+        const spy = spyVerify(m);
+        const r = await m.merge(id, "merge");
+        expect(r).toMatchObject({ ok: true, merged: true, verified: true, verification: { ok: true, exitCode: 0 } });
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(head(repo)).toBe((r as { commit: string }).commit);
+        expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+        expect(m.status(id)[0]).toMatchObject({ state: "merged", mergeVerification: { ok: true } });
+        expect(git(repo, "worktree", "list")).not.toContain("verify-");
+      });
+
+      it("squash goes through the same gate", async () => {
+        const repo = makeRepo();
+        addConfig(repo, brokenOnMerge());
+        const m = mgr(repo);
+        const id = await runJob(m);
+        const before = repoState(repo);
+        expect(await m.merge(id, "squash")).toMatchObject({ ok: false, reason: "VERIFY_FAILED" });
+        expect(repoState(repo)).toEqual(before);
+
+        const repo2 = makeRepo();
+        addConfig(repo2, "verify:\n  command: 'test -f out-1.txt'\n");
+        const m2 = mgr(repo2);
+        const id2 = await runJob(m2);
+        const spy = spyVerify(m2);
+        expect(await m2.merge(id2, "squash")).toMatchObject({ ok: true, merged: true, verified: true });
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(git(repo2, "rev-list", "--parents", "-n1", "HEAD").trim().split(" ")).toHaveLength(2);
+      });
+
+      it("preMerge: false falls back to post-merge verification", async () => {
+        const repo = makeRepo();
+        addConfig(repo, brokenOnMerge("  preMerge: false\n"));
+        const m = mgr(repo);
+        const id = await runJob(m);
+        const spy = spyVerify(m);
+        const r = await m.merge(id, "merge");
+        expect(r).toMatchObject({ ok: true, merged: true, verified: false });
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(m.status(id)[0].state).toBe("merged");
+      });
+
+      it("a conflict still reports CONFLICT and nothing is verified", async () => {
+        process.env.FAKE_MODE = "conflict";
+        const repo = makeRepo();
+        addConfig(repo, "verify:\n  command: 'true'\n");
+        const m = mgr(repo);
+        const a = await runJob(m);
+        const b = await runJob(m);
+        expect((await m.merge(a, "merge")).ok).toBe(true);
+        const spy = spyVerify(m);
+        const before = repoState(repo);
+        const r = await m.merge(b, "merge");
+        expect(r).toMatchObject({ ok: false, reason: "CONFLICT", conflicts: ["shared.txt"] });
+        expect(spy).not.toHaveBeenCalled();
+        expect(repoState(repo)).toEqual(before);
+        expect(m.status(b)[0].state).toBe("done");
+      });
+
+      it("without a verify command nothing is verified and merges work as before", async () => {
+        const repo = makeRepo();
+        const m = mgr(repo);
+        const id = await runJob(m);
+        const spy = spyVerify(m);
+        const r = await m.merge(id, "merge");
+        expect(r).toMatchObject({ ok: true, merged: true });
+        expect(r).not.toHaveProperty("verified");
+        expect(spy).not.toHaveBeenCalled();
+      });
+
+      it("a timed out pre-merge verification refuses and removes its worktree", async () => {
+        const repo = makeRepo();
+        addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) sleep 20;; esac'\n  timeoutMinutes: 0.02\n");
+        const m = mgr(repo);
+        const id = await runJob(m);
+        const before = head(repo);
+        const r = (await m.merge(id, "merge")) as { ok: false; reason: string; verification: { timedOut?: boolean } };
+        expect(r).toMatchObject({ ok: false, reason: "VERIFY_FAILED" });
+        expect(r.verification.timedOut).toBe(true);
+        expect(head(repo)).toBe(before);
+        expect(git(repo, "worktree", "list")).not.toContain("verify-");
+      });
     });
 
     it("reverts a merged job's merge commit as a new commit", async () => {
@@ -1683,6 +1956,25 @@ worktree:
       const [first, second] = [b.jobId, c.jobId].sort();
       expect(pos.get(first)).toBe(1);
       expect(pos.get(second)).toBe(2);
+    });
+
+    it("dispatch reports queuePosition for a queued job and blockedBy for a blocked one", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const repo = makeRepo(1);
+      const m = mgr(repo);
+      const a = await m.dispatch({ role: "coder", task: "a" });
+      expect(a.state).toBe("running");
+      expect(a).not.toHaveProperty("queuePosition");
+      expect(a).not.toHaveProperty("blockedBy");
+      const b = await m.dispatch({ role: "coder", task: "b" });
+      expect(b).toMatchObject({ state: "queued", queuePosition: 1 });
+      expect(b).not.toHaveProperty("blockedBy");
+      const c = await m.dispatch({ role: "coder", task: "c" });
+      expect(c.queuePosition).toBe(m.queuePositions().get(c.jobId));
+      expect([1, 2]).toContain(c.queuePosition);
+      const d = await m.dispatch({ role: "coder", task: "d", dependsOn: [a.jobId] });
+      expect(d).toMatchObject({ state: "queued", blockedBy: [a.jobId] });
+      expect(d).not.toHaveProperty("queuePosition");
     });
 
     it("jobTotals sums states, tokens and known costs", () => {

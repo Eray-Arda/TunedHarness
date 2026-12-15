@@ -101,6 +101,12 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(desc("merge")).toMatch(/its own job/);
     expect(desc("get_mode")).toMatch(/user/i);
     expect(desc("wait")).toMatch(/lastActivityAt/);
+    expect(desc("merge")).toMatch(/VERIFY_FAILED/);
+    expect(desc("merge")).toMatch(/nothing was merged|merged nothing/i);
+    expect(desc("result")).toMatch(/against/);
+    expect(desc("result")).toMatch(/stale/);
+    expect(desc("dispatch")).toMatch(/queuePosition/);
+    expect(desc("dispatch")).toMatch(/blockedBy/);
   });
 
   it("status/wait/cancel include lastActivityAt for a job with output", async () => {
@@ -330,7 +336,7 @@ describe("landing tools", { timeout: 30_000 }, () => {
     const jobId = await doneJob(client);
     const r = await call(client, "result", { jobId });
     expect(r.data.diffCommand).toBe(`git diff ${r.data.job.baseRef}...harness/${jobId}`);
-    expect(r.data.mergeCheck).toEqual({ clean: true, conflicts: [] });
+    expect(r.data.mergeCheck).toEqual({ clean: true, conflicts: [], against: git(repo, "rev-parse", "HEAD").trim().slice(0, 12) });
     const head = git(repo, "rev-parse", "HEAD");
     const dry = await call(client, "merge", { jobId, dryRun: true });
     expect(dry.data).toMatchObject({ ok: true, dryRun: true, clean: true, conflicts: [] });
@@ -385,6 +391,27 @@ describe("landing tools", { timeout: 30_000 }, () => {
     const s = await call(client, "status");
     expect(s.data.totals.tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
     expect(s.data.totals).not.toHaveProperty("costUsd");
+  });
+
+  it("dispatch returns queuePosition for a queued job and blockedBy for a blocked one", async () => {
+    process.env.FAKE_MODE = "sleep";
+    process.env.FAKE_SLEEP_SEC = "20";
+    const repo = makeRepo();
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, "maxParallel: 1\n" + readFileSync(cfg, "utf8"));
+    const client = await connect(repo);
+    const a = (await call(client, "dispatch", { role: "coder", task: "a" })).data;
+    expect(a.state).toBe("running");
+    expect(a).not.toHaveProperty("queuePosition");
+    expect(a).not.toHaveProperty("blockedBy");
+    const b = (await call(client, "dispatch", { role: "coder", task: "b" })).data;
+    expect(b).toMatchObject({ state: "queued", queuePosition: 1 });
+    const d = (await call(client, "dispatch", { role: "coder", task: "d", dependsOn: [a.jobId] })).data;
+    expect(d).toMatchObject({ state: "queued", blockedBy: [a.jobId] });
+    expect(d).not.toHaveProperty("queuePosition");
+    // Stop the runner before teardown removes the repo under it.
+    for (const j of [d, b, a]) await call(client, "cancel", { jobId: j.jobId });
+    await new Promise((r) => setTimeout(r, 300));
   });
 
   it("status numbers queued jobs by queuePosition", async () => {

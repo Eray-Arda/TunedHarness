@@ -87,7 +87,7 @@ describe("loadConfig", () => {
   it("parses verify.command with a default timeout and rejects an empty command", () => {
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n");
     const cfg = loadConfig(repo);
-    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10, postMerge: true });
+    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10, postMerge: true, preMerge: true });
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: ''\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
@@ -98,6 +98,16 @@ describe("loadConfig", () => {
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n  postMerge: nope\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
     expect(DEFAULT_CONFIG_YAML).toContain("postMerge");
+  });
+
+  it("verify.preMerge defaults to true and can be turned off", () => {
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n");
+    expect(loadConfig(repo).verify?.preMerge).toBe(true);
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n  preMerge: false\n");
+    expect(loadConfig(repo).verify?.preMerge).toBe(false);
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n  preMerge: nope\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    expect(DEFAULT_CONFIG_YAML).toContain("preMerge");
   });
 
   it("config containing mode: is ignored", () => {

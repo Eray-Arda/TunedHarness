@@ -9,8 +9,8 @@ import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, diffStat, dirtyFiles, hasNewCommits,
-  headSha, isInHead, linkWorktreePaths, mergeBranch, mergeCheck as predictMerge, predictMergeCommit, pruneWorktrees, removeWorktree,
-  revertCommit,
+  headSha, isInHead, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
+  pruneWorktrees, removeWorktree, revertCommit, treeOf,
 } from "./git.js";
 import { withLock, withLockSync } from "./lock.js";
 import { buildHelperLaunch } from "./profiles.js";
@@ -67,7 +67,7 @@ export interface Job {
   /** The merge (or squash) commit this job landed as; absent for jobs closed without their own commit. */
   mergeCommit?: string;
   mergedAt?: string;
-  /** Verification run on the merge commit right after merging. */
+  /** Verification run on the predicted merge result (preMerge) or on the merge commit right after merging. */
   mergeVerification?: VerificationRecord;
   /** Set when `revert` undid the merge; the state stays `merged`. */
   revertedAt?: string;
@@ -77,7 +77,7 @@ export interface Job {
 export type MergeResult =
   | {
     ok: true; merged: true; commit: string; noChanges?: true; alsoMerged?: string[];
-    /** Present when post-merge verification ran: whether it passed. */
+    /** Present when verification ran (before the merge, or after it with preMerge off): whether it passed. */
     verified?: boolean;
     verification?: VerificationRecord; hint?: string;
   }
@@ -85,7 +85,10 @@ export type MergeResult =
     ok: true; dryRun: true; merged: false; clean: boolean; conflicts: string[];
     verified?: boolean; verification?: VerificationRecord; hint?: string;
   }
-  | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[]; hint?: string };
+  | {
+    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED";
+    conflicts?: string[]; files?: string[]; verification?: VerificationRecord; hint?: string;
+  };
 
 export type RevertResult =
   | { ok: true; commit: string }
@@ -264,7 +267,9 @@ export class JobManager {
     return jobs.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async dispatch(i: { role: string; task: string; baseRef?: string; dependsOn?: string[] }): Promise<{ jobId: string; state: JobState }> {
+  async dispatch(i: { role: string; task: string; baseRef?: string; dependsOn?: string[] }): Promise<{
+    jobId: string; state: JobState; queuePosition?: number; blockedBy?: string[];
+  }> {
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
     // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
@@ -298,7 +303,18 @@ export class JobManager {
     };
     writeJobFile(dir, job);
     this.tick();
-    return { jobId: id, state: readJob(dir).state };
+    const now = readJob(dir);
+    let queuePosition: number | undefined;
+    let blockedBy: string[] = [];
+    if (now.state === "queued") {
+      blockedBy = this.blockedBy(now);
+      if (blockedBy.length === 0) queuePosition = this.queuePositions().get(id);
+    }
+    return {
+      jobId: id, state: now.state,
+      ...(queuePosition !== undefined ? { queuePosition } : {}),
+      ...(blockedBy.length > 0 ? { blockedBy } : {}),
+    };
   }
 
   async followUp(id: string, task: string): Promise<{ jobId: string; state: JobState }> {
@@ -520,12 +536,13 @@ export class JobManager {
   result(id: string): {
     job: Job; diffStat: string; diffCommand: string; commits: string[];
     inheritedCommits?: string[]; overlaps?: { jobId: string; state: JobState; files: string[] }[];
-    mergeCheck?: { clean: boolean; conflicts: string[] }; noChanges?: true;
+    mergeCheck?: { clean: boolean; conflicts: string[]; against: string }; noChanges?: true;
   } {
     this.tick();
     const job = this.get(id);
-    // A dependent's own work starts after its dependencies were merged in.
-    const base = job.ownBase ?? job.baseRef;
+    // A dependent's own work starts after its dependencies were merged in; a branch that has since
+    // merged newer main history is measured from the merge-base, not from where it first branched.
+    const base = this.effectiveBase(job);
     let stat = "";
     try {
       stat = diffStat(job.worktree, base);
@@ -533,7 +550,8 @@ export class JobManager {
     const commits = branchCommits(this.repoRoot, base, job.branch);
     const inherited = job.ownBase ? branchCommits(this.repoRoot, job.baseRef, job.ownBase) : [];
     const noChanges = TERMINAL.includes(job.state) && commits.length === 0 ? true : undefined;
-    const check = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
+    const predicted = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
+    const check = predicted ? { ...predicted, against: headSha(this.repoRoot).slice(0, 12) } : undefined;
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
     return {
       job, diffStat: stat, diffCommand: `git diff ${base}...${job.branch}`, commits,
@@ -545,6 +563,19 @@ export class JobManager {
   }
 
   /**
+   * Where the job's own work starts: `ownBase ?? baseRef`, or the merge-base of HEAD and the branch when
+   * that is later (the branch merged newer main history, e.g. in a follow-up). Merged jobs keep
+   * `ownBase ?? baseRef`: their branch is part of HEAD, so a merge-base would hide their work.
+   * A dependent whose inherited commits are not in HEAD yet keeps `ownBase`. Falls back on any git failure.
+   */
+  private effectiveBase(job: Job): string {
+    const start = job.ownBase ?? job.baseRef;
+    if (job.state === "merged") return start;
+    const mb = mergeBase(this.repoRoot, "HEAD", job.branch);
+    return mb && isStrictAncestor(this.repoRoot, start, mb) ? mb : start;
+  }
+
+  /**
    * Other done or running jobs with commits of their own that changed some of the same files as `job`
    * (own changes only). Best effort: any git failure skips that job.
    */
@@ -552,7 +583,7 @@ export class JobManager {
     const out: { jobId: string; state: JobState; files: string[] }[] = [];
     let mine: Set<string>;
     try {
-      mine = new Set(changedFiles(this.repoRoot, job.ownBase ?? job.baseRef, job.branch));
+      mine = new Set(changedFiles(this.repoRoot, this.effectiveBase(job), job.branch));
     } catch {
       return out;
     }
@@ -562,7 +593,7 @@ export class JobManager {
       if (other.id === job.id || (other.state !== "done" && other.state !== "running")) continue;
       try {
         assertJobOwned(this.repoRoot, other);
-        const base = other.ownBase ?? other.baseRef;
+        const base = this.effectiveBase(other);
         if (!branchExists(this.repoRoot, other.branch)) continue;
         const files = changedFiles(this.repoRoot, base, other.branch).filter((f) => mine.has(f));
         if (files.length > 0) out.push({ jobId: other.id, state: other.state, files: files.slice(0, MAX_OVERLAP_FILES) });
@@ -572,7 +603,7 @@ export class JobManager {
   }
 
   /**
-   * The job's own changes (`<ownBase ?? baseRef>...branch`; `baseRef` in the result is the ref actually used),
+   * The job's own changes (`<effective base>...branch`, see effectiveBase; `baseRef` in the result is the ref actually used),
    * read from the repo root so it works after the worktree is gone.
    */
   diff(id: string, opts: { maxChars?: number; path?: string } = {}): {
@@ -583,7 +614,7 @@ export class JobManager {
     if (!branchExists(this.repoRoot, job.branch)) {
       throw new HarnessError("NO_BRANCH", `Branch '${job.branch}' of job '${id}' no longer exists, so its diff cannot be read.`);
     }
-    const base = job.ownBase ?? job.baseRef;
+    const base = this.effectiveBase(job);
     const { files, patch } = branchDiff(this.repoRoot, base, job.branch, opts.path);
     const max = Math.max(0, opts.maxChars ?? 60_000);
     const truncated = patch.length > max;
@@ -644,6 +675,29 @@ export class JobManager {
         patchJob(this.dir(id), () => ({ state: "merged", endedAt: now, mergedAt: now }));
         return { ok: true as const, merged: true as const, commit: headSha(this.repoRoot), noChanges: true as const };
       }
+      // Pre-merge gate: verify the predicted merge result and refuse, merging nothing, if it fails.
+      // A conflicting (or unpredictable) merge skips the gate: the real merge below reports CONFLICT as always.
+      let gateCfg: ReturnType<typeof loadConfig> | undefined;
+      try { gateCfg = loadConfig(this.repoRoot); } catch { /* verification is skipped without a usable config */ }
+      let predicted: string | undefined;
+      let preVerification: VerificationRecord | undefined;
+      if (gateCfg?.verify?.preMerge) {
+        predicted = predictMergeCommit(this.repoRoot, job.branch);
+        if (predicted) {
+          preVerification = await this.verifyCommit(job, predicted, gateCfg);
+          if (!preVerification.ok) {
+            const failed = preVerification;
+            try { patchJob(this.dir(id), () => ({ mergeVerification: failed })); } catch { /* the result still carries it */ }
+            return {
+              ok: false as const, reason: "VERIFY_FAILED" as const, verification: failed,
+              hint:
+                "The branch merges cleanly but the project's verify command FAILS on the combined result, so these changes " +
+                "break the merged tree. Nothing was merged: the job is still done and the main branch is unchanged. " +
+                "Fix it with followUp on this job (or a new coder job with baseRef 'harness/" + id + "'), then merge again.",
+            };
+          }
+        }
+      }
       let r;
       try {
         r = mergeBranch(this.repoRoot, job.branch, strategy);
@@ -663,9 +717,17 @@ export class JobManager {
         removeWorktree(this.repoRoot, job.worktree);
       } catch { /* already gone; the merge itself succeeded */ }
       const now = new Date().toISOString();
-      patchJob(this.dir(id), () => ({ state: "merged", endedAt: now, mergedAt: now, mergeCommit: r.commit }));
+      // The merged tree equals the verified predicted tree unless HEAD moved meanwhile; then verify afterwards as usual.
+      let reuse = false;
+      if (predicted && preVerification) {
+        try { reuse = treeOf(this.repoRoot, r.commit) === treeOf(this.repoRoot, predicted); } catch { /* verify afterwards */ }
+      }
+      patchJob(this.dir(id), () => ({
+        state: "merged", endedAt: now, mergedAt: now, mergeCommit: r.commit,
+        ...(reuse ? { mergeVerification: preVerification } : {}),
+      }));
       const alsoMerged = this.closeContained();
-      const verification = await this.verifyMerged(job, r.commit);
+      const verification = reuse ? preVerification : await this.verifyMerged(job, r.commit);
       return {
         ok: true as const, merged: true as const, commit: r.commit,
         ...(alsoMerged.length > 0 ? { alsoMerged } : {}),
@@ -673,8 +735,8 @@ export class JobManager {
         ...(verification && !verification.ok ? {
           hint:
             `The merge is already on the current branch (${r.commit}) and is NOT reverted, but the project's verify command ` +
-            `fails on the merged result. Fix forward by dispatching a coder job (or followUp) that repairs it, or call ` +
-            `\`revert\` with this jobId to undo the merge.`,
+            `fails on the merged result. This job is merged, so followUp is unavailable: dispatch a new coder job ` +
+            `(baseRef defaults to HEAD, which now includes the merge) to fix forward, or call \`revert\` with this jobId to undo the merge.`,
         } : {}),
       };
     });

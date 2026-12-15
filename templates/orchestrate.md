@@ -15,7 +15,10 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
   waiting and re-dispatching with `baseRef`: B stays queued until A is done, then starts with A's
   commits merged in. Dependents run sequentially, so use it only where the output is needed.
   `result` and `diff` for B show only B's own work (A's commits appear as `inheritedCommits`),
-  but merging B also merges A, so review A's diff through A's own job.
+  but merging B also merges A, so review A's diff through A's own job. With two or more
+  dependencies and `verify` configured, B fails fast (`dependencies do not pass verify together`)
+  if A and the others break each other, before a helper is started; fix that, then re-dispatch B.
+  `dispatch` returns `queuePosition` or `blockedBy` when the job could not start at once.
 - Do small things yourself. Dispatch only work that is large enough to be worth a helper.
 - Give each helper a self-contained task: goal, relevant files, constraints, how to verify.
   Helpers do not see this conversation.
@@ -48,13 +51,16 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    telemetry and, for a `done` job, `mergeCheck` (`{clean, conflicts}`: would it conflict with the
    current tree) and `overlaps` (other done or running jobs that changed the same files, with the
    shared files: use it to choose the merge order and expect conflicts, and combine it with
-   `merge` `dryRun`). Read the actual changes with `diff` (`path` and `maxChars` narrow it; it also works
+   `merge` `dryRun`). `mergeCheck.against` is the HEAD it was computed for and goes stale when
+   main moves: re-run `result` or `merge` `dryRun` right before merging. Read the actual changes with `diff` (`path` and `maxChars` narrow it; it also works
    after the worktree is gone), not just the summary.
 4. Only then `merge`. Never merge a job whose diff you have not read. `merge` with `dryRun: true`
    predicts textual conflicts and changes nothing; `clean` is not a test result. Add `verify: true` to
    the dry run to also run the project's verify command on the predicted merge result, which catches
    jobs that merge cleanly but break each other (`verified: false`: do not merge them as they are).
-   A real `merge` returns `merged: true` and, when verification ran, `verified`.
+   A real `merge` returns `merged: true` and, when verification ran, `verified`. With `verify`
+   configured it first verifies the predicted merge result: a `VERIFY_FAILED` refusal merged
+   nothing and the job is still `done`, so fix it with `followUp` and merge again.
 5. If a result is weak, wrong or incomplete, do not patch around it. If the job is `done` or
    `failed` and its worktree still exists, call `followUp` with the jobId and sharp
    instructions: it resumes the same helper session and worktree (faster, keeps context).
@@ -66,9 +72,11 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    check the job's summary and do not expect a merge commit. (A dependent with `noChanges` but
    `inheritedCommits` still merges its dependencies' work.)
 7. With `verify.command` configured, each branch was verified before it could be `done`, and `merge`
-   runs the command again on the merged result (it can take up to `verify.timeoutMinutes`). If the
-   merge result has `verification.ok: false`, the merge is still in place: fix forward with a new
-   job or `followUp`, or call `revert`. After merging, run the project's tests yourself and check
+   runs the command again on the predicted merge result before merging (it can take up to
+   `verify.timeoutMinutes`); a failure is refused as `VERIFY_FAILED` and nothing lands. (With
+   `verify.preMerge: false` it runs after the merge instead: if `verification.ok` is false the
+   merge is in place and the job is merged, so `followUp` is unavailable; dispatch a new coder job
+   to fix forward, or call `revert`.) After merging, run the project's tests yourself and check
    they pass.
 8. `revert` undoes a merged job with a new `git revert` commit; it refuses with a `reason` when it
    cannot (not merged, already reverted, no merge commit, not in HEAD, dirty tree, conflict).

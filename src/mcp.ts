@@ -93,7 +93,8 @@ export function createServer(
         "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD. " +
         "Use `dependsOn` when task B needs task A's output (e.g. B writes tests against the API A is building): " +
         "B stays queued until A is done, then starts with A's commits merged into its branch; `result` and `diff` for B show only B's own work, so review A through A's own job. " +
-        "Dependent jobs run sequentially, so leave `dependsOn` out for independent work.",
+        "Dependent jobs run sequentially, so leave `dependsOn` out for independent work. " +
+        "The reply carries `queuePosition` (1 = starts next) when the job is queued, or `blockedBy` (the dependencies it waits on).",
       inputSchema: {
         role: z.string().describe("Role name from .harness/config.yaml, e.g. 'coder'."),
         task: z.string().describe("Complete, self-contained instructions for the helper."),
@@ -164,9 +165,10 @@ export function createServer(
     {
       description:
         "Get a finished job's summary, cost, verification result (when configured), a diff stat, the commits and a ready `diffCommand`. " +
-        "For a done job it also returns `mergeCheck` ({clean, conflicts}): a prediction of whether merging it into the current tree would conflict textually (clean does NOT mean the tests still pass; see `merge` dryRun with verify), " +
+        "For a done job it also returns `mergeCheck` ({clean, conflicts, against}): a prediction of whether merging it into the current tree would conflict textually (clean does NOT mean the tests still pass; see `merge` dryRun with verify). " +
+        "`against` is the short sha of the HEAD it was computed for: it goes stale when the main branch moves, so re-run `result` or `merge` dryRun right before merging. " +
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
-        "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`. " +
+        "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`; a branch that has since merged newer main history is measured from the merge-base, so it shows only its own work. " +
         "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here.",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
@@ -207,9 +209,10 @@ export function createServer(
         "WORKTREE_DIRTY means the helper left uncommitted changes in its worktree; " +
         "CONFLICT means the branch conflicts with the current tree (the conflicting files are listed; the tree is left clean, so resolve by dispatching a follow-up task or merging by hand); " +
         "NOT_DONE means the job has not finished successfully. " +
-        "On success returns `merged:true` and the merge commit. When `verify` is configured (and verify.postMerge is not false) the verify command then runs on the merged result " +
-        "in a throwaway worktree, so the call can take up to verify.timeoutMinutes; the outcome is `verification`. " +
-        "`verified` mirrors `verification.ok` (absent when no verification ran). If `verified` is false the merge is still in place (ok stays true): fix forward with a follow-up job or call `revert`.",
+        "On success returns `merged:true` and the merge commit. When `verify` is configured (verify.preMerge, default true) a real merge first runs the verify command on the predicted merge result in a throwaway worktree, so the call can take up to verify.timeoutMinutes. " +
+        "If it fails the merge is REFUSED with reason VERIFY_FAILED (plus `verification` and a `hint`): nothing was merged, the job stays done, fix it with followUp. If it passes the merge proceeds and `verified:true`. " +
+        "With verify.preMerge false the command runs on the merged result after merging instead (verify.postMerge); `verified:false` then means the merge is still in place (ok stays true): the job is merged, so followUp is unavailable; dispatch a new job to fix forward or call `revert`. " +
+        "`verified` mirrors `verification.ok` (absent when no verification ran).",
       inputSchema: {
         jobId: z.string().describe("Job id."),
         strategy: z.enum(["merge", "squash"]).default("merge").describe("How to integrate the branch."),
