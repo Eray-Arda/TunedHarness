@@ -121,7 +121,7 @@ describe("findings on jobs", { timeout: 30_000 }, () => {
         suggestion: "Add a test.",
       }],
     });
-    expect(res.job.findings).toEqual(res.findings);
+    expect(res.job.findings).toBeUndefined();
     expect(res.job.findingsError).toBeUndefined();
     expect(res.findingsError).toBeUndefined();
     expect(res.readOnly).toBe(true);
@@ -209,7 +209,7 @@ describe("findings on jobs", { timeout: 30_000 }, () => {
     expect(res.findings).toBeUndefined();
     expect(res.job.findings).toBeUndefined();
     expect(res.findingsError).toBeTruthy();
-    expect(res.job.findingsError).toBe(res.findingsError);
+    expect(res.job.findingsError).toBeUndefined();
     expect(res.readOnly).toBe(true);
     expect(res.note).toBe(NOTE);
   });
