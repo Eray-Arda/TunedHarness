@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig } from "./config.js";
+import { loadConfig, roleFindings } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
 import { getMode } from "./state.js";
@@ -64,7 +64,12 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       ok("tokens", "no token variables required by configured profiles");
     }
     for (const [role, entry] of Object.entries(cfg.roles)) {
-      const flags = [entry.profile, entry.readOnly ? "readOnly" : "writable", entry.instructions ? "instructions" : ""].filter(Boolean);
+      const flags = [
+        entry.profile,
+        entry.readOnly ? "readOnly" : "writable",
+        roleFindings(entry) ? "findings" : "",
+        entry.instructions ? "instructions" : "",
+      ].filter(Boolean);
       out(`     role ${role}: ${flags.join(", ")}`);
     }
     if (cfg.verify) {
