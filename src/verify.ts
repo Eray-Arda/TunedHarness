@@ -1,8 +1,8 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { loadConfig, type HarnessConfig } from "./config.js";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { loadConfig, mcpEnvNames, type HarnessConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
 
@@ -227,17 +227,32 @@ function replaceAllLiteral(text: string, needle: string, replacement: string): s
   return text.split(needle).join(replacement);
 }
 
+/** Best-effort load of the main repo's helper config, for callers that only pass profiles (e.g. jobs.ts). */
+function discoveredHelper(cwd: string): HarnessConfig["helper"] | undefined {
+  try {
+    const common = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (!common) return undefined;
+    const commonDir = isAbsolute(common) ? common : resolve(cwd, common);
+    return loadConfig(dirname(commonDir)).helper;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Run the configured `verify` command in `cwd` with the harness's usual environment and secret scrubbing.
  * Passing results are cached by command + git tree sha + a fingerprint of the configured `worktree.link`
  * paths for clean worktrees; a hit does not spawn the sandbox and returns the stored record with `cached: true`.
  * `opts.run` overrides the sandboxed runner for tests; `opts.link` overrides the configured link list.
+ * `opts.helper` supplies MCP env names to scrub; when omitted the main repo config is loaded best-effort.
  */
 export async function runConfiguredVerification(
   verify: NonNullable<HarnessConfig["verify"]>,
   profiles: HarnessConfig["profiles"],
   cwd: string,
-  opts: { run?: typeof runVerification; link?: string[] } = {},
+  opts: { run?: typeof runVerification; link?: string[]; helper?: HarnessConfig["helper"] } = {},
 ): Promise<{ result: VerifyResult; record: VerificationRecord }> {
   let cacheCtx: ReturnType<typeof resolveVerifyCacheContext> = undefined;
   if (verify.cache !== false) {
@@ -279,12 +294,17 @@ export async function runConfiguredVerification(
     }
   }
   const run = opts.run ?? runVerification;
+  const helper = opts.helper ?? discoveredHelper(cwd);
+  const secretEnvNames = [...new Set([
+    ...Object.values(profiles).map((p) => p.tokenEnv).filter((n): n is string => !!n),
+    ...mcpEnvNames(helper),
+  ])];
   const result = await run({
     command: verify.command,
     cwd,
     timeoutMs: verify.timeoutMinutes * 60_000,
     env: process.env,
-    secretEnvNames: Object.values(profiles).map((p) => p.tokenEnv).filter((n): n is string => !!n),
+    secretEnvNames,
   });
   const outputTail = tailLines(result.output, 20);
   let verifiedWorktreePath: string | undefined;

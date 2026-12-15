@@ -140,7 +140,7 @@ async function main(): Promise<void> {
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
       // Several dependencies can break each other even though each passes alone: find out before spending a helper run.
       if (job.dependsOn.length >= 2 && cfg.verify && !cfg.roles[job.role].readOnly) {
-        const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree);
+        const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper });
         if (!v.ok) {
           const tail = record.outputTail ?? "";
           const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify)}: ${cfg.verify.command}` +
@@ -393,7 +393,7 @@ async function main(): Promise<void> {
       if (cfg.verify && !cfg.roles[job.role].readOnly) {
         const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
-          const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree);
+          const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper });
           const outputTail = record.outputTail ?? "";
           verification = record;
           if (!v.ok) {

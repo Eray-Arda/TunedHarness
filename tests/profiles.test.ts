@@ -207,7 +207,7 @@ describe("buildHelperLaunch", () => {
       strictAllowlist: true,
     });
     const d = disallowedOf(l).split(",");
-    expect(d).toEqual(BASE_DISALLOWED);
+    expect(d).toEqual([...BASE_DISALLOWED, "WebSearch"]);
   });
 
   it("helper.allowLocalBinding adds sandbox.network.allowLocalBinding", () => {
