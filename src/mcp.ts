@@ -9,7 +9,7 @@ import { z } from "zod";
 import { HarnessError } from "./errors.js";
 import { readCurrentActivity } from "./activity.js";
 import { repoRootOf } from "./git.js";
-import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions } from "./jobs.js";
+import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
 import { getMode } from "./state.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -161,13 +161,39 @@ export function createServer(
         "Queued jobs carry a `queuePosition` (1 = starts next). `totals` sums job states, tokens and known cost over the listed jobs. " +
         "Each running job carries `currentActivity`: the last up to 5 helper tool actions, oldest first (e.g. 'Edit src/foo.ts', " +
         "'Bash npm test'), omitted when its stream log is unavailable. " +
+        "Without jobId, optionally filter by `state` (one of queued, running, done, failed, cancelled, merged) " +
+        "and/or limit to the `limit` newest jobs by createdAt, newest first (1-200). " +
+        "When filtering or limiting hides jobs the response also carries `total` (jobs before filtering) and `shown` (jobs listed). " +
+        "Both are ignored when jobId is given. " +
         "Returns immediately; use `wait` to block until jobs finish.",
-      inputSchema: { jobId: z.string().optional().describe("A single job id; omit for all jobs.") },
+      inputSchema: {
+        jobId: z.string().optional().describe("A single job id; omit for all jobs."),
+        state: z.enum(["queued", "running", "done", "failed", "cancelled", "merged"]).optional().describe(
+          "Only list jobs in this state. Ignored when jobId is given.",
+        ),
+        limit: z.number().int().min(1).max(200).optional().describe(
+          "Only list the newest N jobs by createdAt, newest first (1-200). Ignored when jobId is given.",
+        ),
+      },
     },
-    runWith(async (a: { jobId?: string }) => {
-      const list = jobs.status(a.jobId);
+    runWith(async (a: { jobId?: string; state?: JobState; limit?: number }) => {
+      const all = jobs.status(a.jobId);
+      let list = all;
+      if (a.jobId === undefined) {
+        if (a.state !== undefined) list = list.filter((j) => j.state === a.state);
+        if (a.limit !== undefined) {
+          list = [...list]
+            .sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt) || y.id.localeCompare(x.id))
+            .slice(0, a.limit);
+        }
+      }
       const queue = jobs.queuePositions();
-      return { jobs: list.map((j) => view(j, queue, true)), totals: jobTotals(list) };
+      const hidden = a.jobId === undefined && list.length < all.length;
+      return {
+        jobs: list.map((j) => view(j, queue, true)),
+        totals: jobTotals(list),
+        ...(hidden ? { total: all.length, shown: list.length } : {}),
+      };
     }),
   );
 
