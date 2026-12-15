@@ -95,7 +95,7 @@ export function createServer(
   };
   const view = (job: Job, queue?: Map<string, number>, withActivity = false) => {
     const currentActivity = withActivity && job.state === "running"
-      ? readCurrentActivity(join(jobsDir(repoRoot), job.id))
+      ? readCurrentActivity(join(jobsDir(repoRoot), job.id), job.streamStartOffset)
       : undefined;
     return compactJob(job, jobs.blockedBy(job), queue?.get(job.id), currentActivity);
   };

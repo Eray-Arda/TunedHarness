@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
@@ -168,6 +168,13 @@ async function main(): Promise<void> {
       if (!existsSync(streamFile)) writeFileSync(streamFile, "");
       if (!existsSync(stderrFile)) writeFileSync(stderrFile, "");
     }
+    // The stream is appended across runs: record where this run's output starts so live activity
+    // never shows the previous run's actions, and replace any stale follow-up queue text right away.
+    const streamStartOffset = statSync(streamFile).size;
+    const runStartedAt = new Date().toISOString();
+    patchJob(jobDir, (j) => (j.state === "running"
+      ? { streamStartOffset, lastActivity: "helper started", lastActivityAt: runStartedAt }
+      : null));
 
     const child = spawn(launch.bin, launch.args, {
       cwd: job.worktree,
