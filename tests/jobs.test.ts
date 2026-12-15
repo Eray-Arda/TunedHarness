@@ -188,6 +188,42 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(await until(() => !alive(job.pid!))).toBe(true);
   });
 
+  it("a vanished runner does not leave its helper running", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
+    const helperPid = Number(readFileSync(side(job, "helper.pid"), "utf8"));
+    expect(await until(() => m.status(jobId)[0].helperPid === helperPid)).toBe(true);
+    process.kill(job.pid!, "SIGKILL"); // the runner only: SIGKILL gives it no chance to stop the helper
+    expect(await until(() => !alive(job.pid!))).toBe(true);
+    expect(alive(helperPid)).toBe(true);
+    const after = await until(() => m.status(jobId)[0].state === "failed");
+    expect(after).toBe(true);
+    expect(m.status(jobId)[0].error).toContain("helper process vanished");
+    expect(await until(() => !alive(helperPid), 5000)).toBe(true);
+  });
+
+  it("a vanished runner's helperPid that was recycled by another process is left alone", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
+    const realHelper = Number(readFileSync(side(job, "helper.pid"), "utf8"));
+    const other = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    other.unref();
+    patchJob(join(repo, ".harness", "jobs", jobId), () => ({ helperPid: other.pid }));
+    process.kill(job.pid!, "SIGKILL");
+    expect(await until(() => m.status(jobId)[0].state === "failed")).toBe(true);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(alive(other.pid!)).toBe(true);
+    try { process.kill(other.pid!, "SIGKILL"); } catch { /* gone */ }
+    try { process.kill(-realHelper, "SIGKILL"); } catch { /* gone */ }
+  });
+
   it("cancel does not kill a pid that is not a runner", async () => {
     process.env.FAKE_MODE = "sleep";
     const repo = makeRepo();
@@ -621,6 +657,58 @@ worktree:
     expect(await until(() => !alive(helperPid), 3000)).toBe(true);
     expect(existsSync(join(w.jobs[0].worktree, "partial-kill.txt"))).toBe(true);
   }, 25_000);
+
+  function setStallMinutes(repo: string, minutes: number): void {
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, readFileSync(cfg, "utf8") + `helper:\n  stallMinutes: ${minutes}\n`);
+  }
+
+  it("fails a helper that goes silent after stallMinutes, long before the timeout", async () => {
+    process.env.FAKE_MODE = "stall";
+    const repo = makeRepo();
+    setStallMinutes(repo, 0.02);
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job0 = m.status(jobId)[0];
+    const helperPidFile = side(job0, "helper.pid");
+    expect(await until(() => existsSync(helperPidFile))).toBe(true);
+    const helperPid = Number(readFileSync(helperPidFile, "utf8"));
+    const started = Date.now();
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error).toContain("helper stalled: no output for 0.02 minutes");
+    expect(job.error).not.toContain("timed out");
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(await until(() => !alive(helperPid), 5000)).toBe(true);
+    expect(git(job.worktree, "status", "--porcelain").trim()).toBe("");
+    expect(git(job.worktree, "log", "-1", "--format=%s").trim()).toBe("harness: uncommitted changes from helper");
+    expect(existsSync(join(job.worktree, "partial-stall.txt"))).toBe(true);
+  });
+
+  it("a helper that keeps emitting output survives a short stall window", async () => {
+    process.env.FAKE_MODE = "chatty";
+    const repo = makeRepo();
+    setStallMinutes(repo, 0.02);
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.error).toBeUndefined();
+  });
+
+  it("stall check does not override the total timeout report", async () => {
+    process.env.FAKE_MODE = "stall";
+    const repo = makeRepo();
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, readFileSync(cfg, "utf8") + "helper:\n  timeoutMinutes: 0.02\n  stallMinutes: 0.02\n");
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("failed");
+    const stalled = job.error!.includes("helper stalled");
+    const timedOut = job.error!.includes("helper timed out");
+    expect(stalled !== timedOut).toBe(true);
+  });
 
   it("captures the helper session id and records it on the job", async () => {
     const m = mgr(makeRepo());

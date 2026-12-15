@@ -88,6 +88,19 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(desc("result")).toMatch(/read/i);
     expect(desc("merge")).toMatch(/refus/i);
     expect(desc("get_mode")).toMatch(/user/i);
+    expect(desc("wait")).toMatch(/lastActivityAt/);
+  });
+
+  it("status/wait/cancel include lastActivityAt for a job with output", async () => {
+    const client = await connect(makeRepo());
+    const d = await call(client, "dispatch", { role: "coder", task: "make a file" });
+    const jobId = d.data.jobId as string;
+    const w = await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(w.data.jobs[0].lastActivityAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const s = await call(client, "status", { jobId });
+    expect(s.data.jobs[0].lastActivityAt).toBe(w.data.jobs[0].lastActivityAt);
+    const c = await call(client, "cancel", { jobId });
+    expect(c.data.job.lastActivityAt).toBe(w.data.jobs[0].lastActivityAt);
   });
 
   it("says so when the harness was rebuilt after the server started", async () => {
@@ -195,7 +208,7 @@ describe("mcp server", { timeout: 30_000 }, () => {
     const task = "x".repeat(200);
     const d = await call(client, "dispatch", { role: "coder", task });
     const w = await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });
-    const allowed = ["id", "role", "state", "branch", "createdAt", "endedAt", "lastActivity", "error", "task"];
+    const allowed = ["id", "role", "state", "branch", "createdAt", "endedAt", "lastActivity", "lastActivityAt", "error", "task"];
     const checkCompact = (j: Record<string, unknown>) => {
       expect(Object.keys(j).every((k) => allowed.includes(k))).toBe(true);
       expect(j.task).toBe(task.slice(0, 80));

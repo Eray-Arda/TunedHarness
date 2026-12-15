@@ -60,6 +60,17 @@ describe("loadConfig", () => {
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
 
+  it("helper.stallMinutes defaults to 15, accepts fractions and rejects non-positive values", () => {
+    write(DEFAULT_CONFIG_YAML);
+    expect(loadConfig(repo).helper.stallMinutes).toBe(15);
+    write(DEFAULT_CONFIG_YAML + "\nhelper:\n  timeoutMinutes: 5\n");
+    expect(loadConfig(repo).helper.stallMinutes).toBe(15);
+    write(DEFAULT_CONFIG_YAML + "\nhelper:\n  stallMinutes: 0.02\n");
+    expect(loadConfig(repo).helper.stallMinutes).toBe(0.02);
+    write(DEFAULT_CONFIG_YAML + "\nhelper:\n  stallMinutes: 0\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+  });
+
   it("role pointing to unknown profile", () => {
     write("roles:\n  coder: { profile: ghost }\nprofiles:\n  real: { backend: anthropic, model: sonnet }\n");
     const e = codeOf(() => loadConfig(repo));

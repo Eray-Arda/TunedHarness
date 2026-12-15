@@ -37,6 +37,7 @@ function compactJob(job: Job) {
     createdAt: job.createdAt,
     endedAt: job.endedAt,
     lastActivity: job.lastActivity,
+    lastActivityAt: job.lastActivityAt,
     error: job.error,
     permissionDenials: job.permissionDenials,
     task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
@@ -127,6 +128,7 @@ export function createServer(
       description:
         "Block until all the given jobs reach a final state or timeoutSec elapses (default 300, max 600). " +
         "Returns the jobs and `timedOut`; if timedOut is true the jobs are still running, so call `wait` again. " +
+        "Each job carries `lastActivityAt`; on a running job that is far in the past, the helper is probably stalled: `cancel` it and `followUp` or re-dispatch. " +
         "After they finish, call `result` for each job.",
       inputSchema: {
         jobIds: z.array(z.string()).min(1).describe("Job ids returned by dispatch."),
