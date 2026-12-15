@@ -794,6 +794,8 @@ export class JobManager {
 
   result(id: string): {
     job: Job; diffStat: string; diffCommand: string; commits: string[];
+    /** Ref diffStat/commits/diffCommand are measured from (same as diff.baseRef); omitted when unknown. */
+    effectiveBase?: string;
     inheritedCommits?: string[]; overlaps?: { jobId: string; state: JobState; files: string[] }[];
     mergeCheck?: { clean: boolean; conflicts: string[]; against: string }; noChanges?: true;
     findings?: Job["findings"]; findingsError?: string; readOnly?: true; note?: string;
@@ -817,6 +819,7 @@ export class JobManager {
     try { readOnly = loadConfig(this.repoRoot).roles[job.role]?.readOnly === true; } catch { /* no usable config */ }
     return {
       job, diffStat: stat, diffCommand: `git diff ${base}...${job.branch}`, commits,
+      ...(base ? { effectiveBase: base } : {}),
       ...(job.findings ? { findings: job.findings } : {}),
       ...(job.findingsError ? { findingsError: job.findingsError } : {}),
       ...(readOnly ? { readOnly: true as const, note: "read-only role: no commits expected; see summary/findings" } : {}),
