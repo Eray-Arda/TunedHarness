@@ -5,8 +5,9 @@ import {
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { loadConfig, resolveRole } from "./config.js";
+import { loadConfig, resolveRole, roleFindings } from "./config.js";
 import { HarnessError } from "./errors.js";
+import type { Finding } from "./findings.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
   headSha, isInHead, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
@@ -55,6 +56,10 @@ export interface Job {
   startedAt?: string;
   endedAt?: string;
   summary?: string;
+  /** Structured findings parsed from a findings-enabled helper's final message. */
+  findings?: { verdict?: string; items: Finding[]; truncated?: boolean };
+  /** Why a findings-enabled helper's final message had no parseable findings block. */
+  findingsError?: string;
   lastActivity?: string;
   lastActivityAt?: string;
   costUsd?: number;
@@ -373,6 +378,7 @@ export class JobManager {
     buildHelperLaunch({
       profileName, profile, worktree: this.repoRoot, prompt: i.task, env: process.env,
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
+      findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
     });
 
@@ -459,6 +465,7 @@ export class JobManager {
         buildHelperLaunch({
           profileName, profile, worktree: job.worktree, prompt: task, env: process.env,
           helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
+          findings: roleFindings(cfg.roles[job.role]),
           roleInstructions: cfg.roles[job.role].instructions,
           resumeSessionId: job.sessionId,
         });
@@ -475,6 +482,8 @@ export class JobManager {
           exitCode: undefined,
           error: undefined,
           summary: undefined,
+          findings: undefined,
+          findingsError: undefined,
           verification: undefined,
           permissionDenials: undefined,
           lastActivity: "queued for follow-up",
@@ -633,6 +642,7 @@ export class JobManager {
     job: Job; diffStat: string; diffCommand: string; commits: string[];
     inheritedCommits?: string[]; overlaps?: { jobId: string; state: JobState; files: string[] }[];
     mergeCheck?: { clean: boolean; conflicts: string[]; against: string }; noChanges?: true;
+    findings?: Job["findings"]; findingsError?: string; readOnly?: true; note?: string;
   } {
     this.tick();
     const job = this.get(id);
@@ -649,8 +659,13 @@ export class JobManager {
     const predicted = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
     const check = predicted ? { ...predicted, against: headSha(this.repoRoot).slice(0, 12) } : undefined;
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
+    let readOnly = false;
+    try { readOnly = loadConfig(this.repoRoot).roles[job.role]?.readOnly === true; } catch { /* no usable config */ }
     return {
       job, diffStat: stat, diffCommand: `git diff ${base}...${job.branch}`, commits,
+      ...(job.findings ? { findings: job.findings } : {}),
+      ...(job.findingsError ? { findingsError: job.findingsError } : {}),
+      ...(readOnly ? { readOnly: true as const, note: "read-only role: no commits expected; see summary/findings" } : {}),
       ...(inherited.length > 0 ? { inheritedCommits: inherited } : {}),
       ...(overlaps.length > 0 ? { overlaps } : {}),
       ...(check ? { mergeCheck: check } : {}),

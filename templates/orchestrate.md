@@ -34,6 +34,12 @@ The roles below are the usual ones. Roles are whatever `.harness/config.yaml` de
 - `coder`: making changes in a worktree.
 - `reviewer`: a second look at a branch or diff.
 - A role with `readOnly: true` cannot edit files or write via Bash; it only reports findings.
+  For a read-only (or `findings: true`) role, `result` carries structured `findings`
+  (`{verdict, items: [{severity, title, file?, line?, detail, suggestion?}]}`) and for a
+  read-only role `readOnly: true` with a `note` explaining that no commits are expected.
+  Read `findings`, rank them by severity, and act on `critical` and `high` first;
+  `findingsError` means the helper's final message had no parseable findings block (fall back
+  to its prose `summary`).
 - If a role has `instructions` in `.harness/config.yaml`, follow them; they are appended to the helper's brief.
 
 Use `get_mode` to check the current mode.
@@ -48,12 +54,15 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
 2. Call `wait` on the job ids; use `status` to check progress (queued jobs show `queuePosition`;
    `totals` sums states, tokens and cost; `logs` via CLI if needed).
 3. Call `result` for each finished job: summary, diff stat, commits, verification result, run
-   telemetry and, for a `done` job, `mergeCheck` (`{clean, conflicts}`: would it conflict with the
+   telemetry, structured `findings`/`findingsError` for read-only or findings-enabled roles and,
+   for a `done` job, `mergeCheck` (`{clean, conflicts}`: would it conflict with the
    current tree) and `overlaps` (other done or running jobs that changed the same files, with the
    shared files: use it to choose the merge order and expect conflicts, and combine it with
    `merge` `dryRun`). `mergeCheck.against` is the HEAD it was computed for and goes stale when
    main moves: re-run `result` or `merge` `dryRun` right before merging. Read the actual changes with `diff` (`path` and `maxChars` narrow it; it also works
-   after the worktree is gone), not just the summary.
+   after the worktree is gone), not just the summary. When a reviewer/explorer returns `findings`,
+   rank them by severity and act on `critical` and `high` first; a read-only job's `noChanges` and
+   empty `diffStat` are expected (see its `note`).
 4. Only then `merge`. Never merge a job whose diff you have not read. `merge` with `dryRun: true`
    predicts textual conflicts and changes nothing; `clean` is not a test result. Add `verify: true` to
    the dry run to also run the project's verify command on the predicted merge result, which catches

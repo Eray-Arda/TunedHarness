@@ -2,7 +2,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { loadConfig, resolveRole } from "./config.js";
+import { loadConfig, resolveRole, roleFindings } from "./config.js";
+import { parseFindings } from "./findings.js";
 import { mergeDependencyBranches, prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
@@ -142,6 +143,7 @@ async function main(): Promise<void> {
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
+      findings: roleFindings(cfg.roles[job.role]),
       roleInstructions: cfg.roles[job.role].instructions,
       resumeSessionId: resumed ? job.sessionId : undefined,
     });
@@ -187,6 +189,7 @@ async function main(): Promise<void> {
     let resultIsError = false;
     let resultSubtype: string | undefined;
     let resultText: string | undefined;
+    let structuredOutput: unknown;
     let lastActivity: string | undefined;
     let flushedActivity: string | undefined;
     let lastFlush = 0;
@@ -256,6 +259,7 @@ async function main(): Promise<void> {
         } else if (Array.isArray(ev.errors) && ev.errors.length > 0) {
           resultText = ev.errors.map(String).join("; ");
         }
+        if (ev.structured_output !== undefined) structuredOutput = ev.structured_output;
         if (typeof ev.subtype === "string") resultSubtype = ev.subtype;
         if (ev.is_error === true) resultIsError = true;
         if (typeof ev.num_turns === "number" && Number.isFinite(ev.num_turns)) numTurns = ev.num_turns;
@@ -382,7 +386,22 @@ async function main(): Promise<void> {
           }
         }
       }
-      finish({ ...base, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
+      let findingsPatch: Partial<Job> = {};
+      if (roleFindings(cfg.roles[job.role])) {
+        const parsed = parseFindings(resultText, structuredOutput);
+        if ("error" in parsed) {
+          findingsPatch = { findingsError: parsed.error };
+        } else {
+          findingsPatch = {
+            findings: {
+              ...(parsed.verdict !== undefined ? { verdict: parsed.verdict } : {}),
+              items: parsed.findings,
+              ...(parsed.truncated ? { truncated: true } : {}),
+            },
+          };
+        }
+      }
+      finish({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
     } else {
       commitLeftoversQuietly(job.worktree);
       const baseError = code !== null

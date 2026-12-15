@@ -34,6 +34,12 @@ export const HELPER_READONLY_PREAMBLE = [
   "Finish with a short summary of what you checked, what you found, and anything left undone.",
 ].join("\n");
 
+export const FINDINGS_INSTRUCTIONS = [
+  "After your short prose summary, end your final message with exactly ONE fenced block (```json ... ```) containing a single JSON object of this shape:",
+  '{"verdict": "<one short sentence>", "findings": [{"severity": "critical|high|medium|low|info", "title": "...", "file": "path (optional)", "line": 123 (optional integer), "detail": "...", "suggestion": "... (optional)"}]}',
+  "Use severity critical, high, medium, low or info; use an empty findings array when nothing is wrong; put nothing after the block.",
+].join("\n");
+
 const BASE_DISALLOWED_TOOLS = [
   "Task", "Agent", "Workflow", "SendMessage", "ListAgents", "CronCreate", "CronDelete",
   "CronList", "ScheduleWakeup", "RemoteTrigger", "EnterWorktree", "ExitWorktree",
@@ -72,6 +78,8 @@ export function buildHelperLaunch(input: {
   env: NodeJS.ProcessEnv;
   helper?: HarnessConfig["helper"];
   readOnly?: boolean;
+  /** Ask the helper to end its final message with the structured findings JSON block. Defaults to readOnly. */
+  findings?: boolean;
   /** Common git dir of the repository; its hooks/config/exclude stay read-only to helpers. */
   gitCommonDir?: string;
   /** Extra role-specific guidance appended to the preamble. */
@@ -177,8 +185,10 @@ export function buildHelperLaunch(input: {
   renameSync(tmpFile, settingsFile);
 
   const basePreamble = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE;
+  const findings = input.findings ?? readOnly;
+  const findingsBlock = findings ? `\n\n${FINDINGS_INSTRUCTIONS}` : "";
   const extra = input.roleInstructions?.trim();
-  const preamble = extra ? `${basePreamble}\n\nRole instructions:\n${extra}` : basePreamble;
+  const preamble = `${basePreamble}${findingsBlock}${extra ? `\n\nRole instructions:\n${extra}` : ""}`;
   const args = [
     "-p", preamble + "\n\n" + prompt,
     "--settings", settingsFile,

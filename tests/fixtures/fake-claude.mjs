@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE:
-// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty | noop (commits nothing).
+// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty | noop (commits nothing) | findings (commits nothing; result text carries a fenced json findings block; override with FAKE_RESULT_TEXT and/or FAKE_STRUCTURED_OUTPUT).
 // stall: emit init then hang silently. chatty: keep emitting events for ~3 s, then behave like ok.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
@@ -43,6 +43,34 @@ if (mode === "denied") {
   process.exit(0);
 }
 
+if (mode === "findings") {
+  const defaultText = [
+    "Reviewed the requested files.",
+    "",
+    "```json",
+    JSON.stringify({
+      verdict: "One issue worth fixing before merge.",
+      findings: [{
+        severity: "high",
+        title: "Missing edge-case test",
+        file: "src/a.ts",
+        line: 12,
+        detail: "The error path is untested.",
+        suggestion: "Add a test.",
+      }],
+    }, null, 2),
+    "```",
+  ].join("\n");
+  const text = process.env.FAKE_RESULT_TEXT ?? defaultText;
+  const structured = process.env.FAKE_STRUCTURED_OUTPUT ? JSON.parse(process.env.FAKE_STRUCTURED_OUTPUT) : undefined;
+  emit({ type: "assistant", message: { content: [{ type: "text", text: "reviewing" }] } });
+  emit({
+    type: "result", subtype: "success", result: text,
+    ...(structured !== undefined ? { structured_output: structured } : {}),
+    total_cost_usd: 0.01, usage, num_turns: 1, duration_ms: 10,
+  });
+  process.exit(0);
+}
 if (mode === "fail") {
   process.stderr.write("fake failure\n");
   process.exit(3);

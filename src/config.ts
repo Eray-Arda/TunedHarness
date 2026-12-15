@@ -15,7 +15,7 @@ export interface Profile {
 
 export interface HarnessConfig {
   maxParallel: number;
-  roles: Record<string, { profile: string; readOnly?: boolean; instructions?: string }>;
+  roles: Record<string, { profile: string; readOnly?: boolean; findings?: boolean; instructions?: string }>;
   profiles: Record<string, Profile>;
   helper: {
     /** A helper still running after this many minutes is killed and marked failed. */
@@ -71,6 +71,7 @@ const configSchema = z.object({
     .record(z.string(), z.object({
       profile: z.string(),
       readOnly: z.boolean().optional(),
+      findings: z.boolean().optional(),
       instructions: z.string().optional(),
     }))
     .default({}),
@@ -138,6 +139,11 @@ export function loadConfig(repoRoot: string): HarnessConfig {
   return cfg;
 }
 
+/** Structured findings are on by default for read-only roles and off for writable ones. */
+export function roleFindings(role: { readOnly?: boolean; findings?: boolean }): boolean {
+  return role.findings ?? role.readOnly === true;
+}
+
 export function resolveRole(
   cfg: HarnessConfig,
   role: string,
@@ -157,6 +163,8 @@ roles:                      # what the orchestrator asks for
   coder:    { profile: go-deepseek }
   explorer: { profile: go-deepseek, readOnly: true }
   reviewer: { profile: go-deepseek, readOnly: true }
+# roles also accept: instructions: "..." (extra helper guidance) and findings: true|false
+#   (structured JSON findings block; default: true for readOnly roles, false otherwise)
 profiles:                   # how a helper is run
   go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom

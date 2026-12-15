@@ -16,7 +16,7 @@ type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean
 const TASK_PREVIEW_CHARS = 80;
 
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
-const LOADED_MODULES = ["mcp.js", "jobs.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js"];
+const LOADED_MODULES = ["mcp.js", "jobs.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js"];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
 function codeFingerprint(dir: string): string {
@@ -176,6 +176,7 @@ export function createServer(
         "`against` is the short sha of the HEAD it was computed for: it goes stale when the main branch moves, so re-run `result` or `merge` dryRun right before merging. " +
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
         "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`; a branch that has since merged newer main history is measured from the merge-base, so it shows only its own work. " +
+        "For a findings-enabled role (read-only roles by default) it also returns top-level `findings` ({verdict, items: [{severity, title, file?, line?, detail, suggestion?}], truncated?}) or `findingsError` when the helper's final message had no parseable findings block; a read-only role returns `readOnly: true` and a `note` (no commits expected). " +
         "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here.",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
