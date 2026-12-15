@@ -140,11 +140,7 @@ function elapsedText(job: Job, now: number): string {
 
 /** Time since the last helper action (lastActivityAt; falling back to start/creation before any output). */
 function idleMs(job: Job, now: number): number | undefined {
-  const started = parseMs(job.startedAt);
-  const last = parseMs(job.lastActivityAt);
-  const ref = last !== undefined && (started === undefined || last >= started)
-    ? last
-    : (started ?? parseMs(job.createdAt));
+  const ref = parseMs(job.lastActivityAt) ?? parseMs(job.startedAt) ?? parseMs(job.createdAt);
   if (ref === undefined) return undefined;
   return Math.max(0, now - ref);
 }
