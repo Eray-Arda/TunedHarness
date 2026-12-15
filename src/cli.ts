@@ -411,9 +411,9 @@ export function buildProgram(): Command {
     .action((id: string) => run(() => revertCmd(process.cwd(), id)));
   p.command("logs").argument("<jobId>").description("show a job's activity log")
     .action((id: string) => run(() => logsCmd(process.cwd(), id)));
-  p.command("clean").option("--done", "only merged, cancelled and failed jobs")
-    .option("--stale", "prune stale worktrees, locks and old jobs (worktree.retainDays) instead")
-    .description("remove worktrees and branches of finished jobs")
+  p.command("clean").option("--done", "keep unmerged done jobs: remove only merged, cancelled and failed jobs")
+    .option("--stale", "instead prune stale worktrees, locks and old jobs (worktree.retainDays); never touches queued, running or done jobs")
+    .description("remove worktrees, branches and job dirs of finished jobs (merged, cancelled, failed); also unmerged done jobs unless --done is given. Queued and running jobs are kept.")
     .action((o: { done?: boolean; stale?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
   p.command("doctor").description("check config, tokens, tools, sandbox and host setup")
     .action(() => run(async () => {
