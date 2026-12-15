@@ -1366,7 +1366,7 @@ worktree:
       const id = await runJob(m);
       const before = repoState(repo);
       const r = await m.merge(id, "merge", { dryRun: true });
-      expect(r).toEqual({ ok: true, dryRun: true, clean: true, conflicts: [] });
+      expect(r).toEqual({ ok: true, dryRun: true, merged: false, clean: true, conflicts: [] });
       expect(repoState(repo)).toEqual(before);
       expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
       expect(m.status(id)[0].state).toBe("done");
@@ -1385,7 +1385,7 @@ worktree:
       await m.merge(a.jobId, "merge");
       const before = repoState(repo);
       const r = await m.merge(b.jobId, "squash", { dryRun: true });
-      expect(r).toEqual({ ok: true, dryRun: true, clean: false, conflicts: ["shared.txt"] });
+      expect(r).toEqual({ ok: true, dryRun: true, merged: false, clean: false, conflicts: ["shared.txt"] });
       expect(repoState(repo)).toEqual(before);
       expect(m.status(b.jobId)[0].state).toBe("done");
     });
@@ -1504,6 +1504,82 @@ worktree:
       const id2 = await runJob(m2);
       expect(await m2.merge(id2, "merge", { dryRun: true })).not.toHaveProperty("verification");
       expect(m2.status(id2)[0].mergeVerification).toBeUndefined();
+    });
+
+    it("dryRun with verify runs the verify command on the predicted merge result and merges nothing", async () => {
+      const repo = makeRepo();
+      // Passes on the job branch, fails on the predicted merge (cwd is .harness/worktrees/verify-<id>).
+      addConfig(repo, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) echo PREFLIGHT_BROKEN >&2; exit 4;; esac'\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const before = head(repo);
+      const r = (await m.merge(id, "merge", { dryRun: true, verify: true })) as {
+        ok: true; dryRun: true; merged: false; clean: boolean; verified?: boolean;
+        verification?: { ok: boolean; exitCode: number; outputTail: string };
+      };
+      expect(r).toMatchObject({ ok: true, dryRun: true, merged: false, clean: true, verified: false });
+      expect(r.verification).toMatchObject({ ok: false, exitCode: 4 });
+      expect(r.verification!.outputTail).toContain("PREFLIGHT_BROKEN");
+      expect(head(repo)).toBe(before);
+      expect(m.status(id)[0].state).toBe("done");
+      expect(m.status(id)[0].mergeVerification).toBeUndefined();
+      expect(git(repo, "worktree", "list")).not.toContain("verify-");
+      expect(existsSync(join(repo, ".harness", "worktrees", `verify-${id}`))).toBe(false);
+      expect(git(repo, "status", "--porcelain", "--", ".", ":(exclude).harness").trim()).toBe("");
+    });
+
+    it("dryRun with verify passes when the combination is green and skips verification on conflicts", async () => {
+      const repo = makeRepo();
+      addConfig(repo, "verify:\n  command: 'test -f out-1.txt'\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(await m.merge(id, "merge", { dryRun: true, verify: true }))
+        .toMatchObject({ ok: true, dryRun: true, clean: true, verified: true, verification: { ok: true } });
+
+      // A conflicting job: main changes shared.txt after the job branched.
+      const repo2 = makeRepo();
+      addConfig(repo2, "verify:\n  command: 'true'\n");
+      process.env.FAKE_MODE = "conflict";
+      const m2 = mgr(repo2);
+      const id2 = await runJob(m2);
+      writeFileSync(join(repo2, "shared.txt"), "main change\n");
+      git(repo2, "add", "shared.txt");
+      git(repo2, "commit", "-q", "-m", "main edits shared");
+      const r2 = (await m2.merge(id2, "merge", { dryRun: true, verify: true })) as Record<string, unknown>;
+      expect(r2).toMatchObject({ ok: true, dryRun: true, clean: false });
+      expect(r2.verification).toBeUndefined();
+      expect(r2.hint).toMatch(/conflict/i);
+    });
+
+    it("dryRun with verify says so when no verify command is configured", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const id = await runJob(m);
+      const r = (await m.merge(id, "merge", { dryRun: true, verify: true })) as Record<string, unknown>;
+      expect(r).toMatchObject({ ok: true, dryRun: true, clean: true });
+      expect(r.verification).toBeUndefined();
+      expect(String(r.hint)).toMatch(/no verify/i);
+    });
+
+    it("a real merge reports merged:true and verified from the post-merge verification", async () => {
+      const repo = makeRepo();
+      addConfig(repo, "verify:\n  command: 'test -f out-1.txt'\n");
+      const m = mgr(repo);
+      const id = await runJob(m);
+      expect(await m.merge(id, "merge")).toMatchObject({ ok: true, merged: true, verified: true });
+
+      const repo2 = makeRepo();
+      addConfig(repo2, "verify:\n  command: 'case \"$(pwd -P)\" in *verify-*) exit 3;; esac'\n");
+      const m2 = mgr(repo2);
+      const id2 = await runJob(m2);
+      expect(await m2.merge(id2, "merge")).toMatchObject({ ok: true, merged: true, verified: false });
+
+      const repo3 = makeRepo();
+      const m3 = mgr(repo3);
+      const id3 = await runJob(m3);
+      const r3 = (await m3.merge(id3, "merge")) as Record<string, unknown>;
+      expect(r3).toMatchObject({ ok: true, merged: true });
+      expect(r3).not.toHaveProperty("verified");
     });
 
     it("reverts a merged job's merge commit as a new commit", async () => {

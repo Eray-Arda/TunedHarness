@@ -9,7 +9,7 @@ import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, diffStat, dirtyFiles, hasNewCommits,
-  headSha, isInHead, linkWorktreePaths, mergeBranch, mergeCheck as predictMerge, pruneWorktrees, removeWorktree,
+  headSha, isInHead, linkWorktreePaths, mergeBranch, mergeCheck as predictMerge, predictMergeCommit, pruneWorktrees, removeWorktree,
   revertCommit,
 } from "./git.js";
 import { withLock, withLockSync } from "./lock.js";
@@ -76,10 +76,15 @@ export interface Job {
 
 export type MergeResult =
   | {
-    ok: true; commit: string; noChanges?: true; alsoMerged?: string[];
+    ok: true; merged: true; commit: string; noChanges?: true; alsoMerged?: string[];
+    /** Present when post-merge verification ran: whether it passed. */
+    verified?: boolean;
     verification?: VerificationRecord; hint?: string;
   }
-  | { ok: true; dryRun: true; clean: boolean; conflicts: string[] }
+  | {
+    ok: true; dryRun: true; merged: false; clean: boolean; conflicts: string[];
+    verified?: boolean; verification?: VerificationRecord; hint?: string;
+  }
   | { ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY"; conflicts?: string[]; files?: string[]; hint?: string };
 
 export type RevertResult =
@@ -590,7 +595,7 @@ export class JobManager {
     };
   }
 
-  async merge(id: string, strategy: "merge" | "squash", opts: { dryRun?: boolean } = {}): Promise<MergeResult> {
+  async merge(id: string, strategy: "merge" | "squash", opts: { dryRun?: boolean; verify?: boolean } = {}): Promise<MergeResult> {
     return this.withMergeLock(async (): Promise<MergeResult> => {
       this.tick();
       const job = this.get(id);
@@ -609,7 +614,27 @@ export class JobManager {
             `Could not predict the merge of '${job.branch}' (needs git >= 2.38 and an existing branch).`,
           );
         }
-        return { ok: true as const, dryRun: true as const, ...check };
+        const base = { ok: true as const, dryRun: true as const, merged: false as const, ...check };
+        if (!opts.verify) return base;
+        if (!check.clean) {
+          return { ...base, hint: "The merge would conflict, so nothing was verified; resolve the conflicts first." };
+        }
+        const cfg = loadConfig(this.repoRoot);
+        if (!cfg.verify) {
+          return { ...base, hint: "No verify command is configured in .harness/config.yaml, so there was nothing to run." };
+        }
+        const commit = predictMergeCommit(this.repoRoot, job.branch);
+        if (!commit) {
+          return { ...base, hint: "Could not build the predicted merge result, so nothing was verified." };
+        }
+        const verification = await this.verifyCommit(job, commit, cfg);
+        return {
+          ...base, verified: verification.ok, verification,
+          ...(verification.ok ? {} : {
+            hint: "The merge applies cleanly but the verify command FAILS on the predicted result: these changes break each other. " +
+              "Do not merge as is; fix with followUp or a new job first.",
+          }),
+        };
       }
       if (!hasNewCommits(this.repoRoot, job.branch)) {
         try {
@@ -617,7 +642,7 @@ export class JobManager {
         } catch { /* already gone */ }
         const now = new Date().toISOString();
         patchJob(this.dir(id), () => ({ state: "merged", endedAt: now, mergedAt: now }));
-        return { ok: true as const, commit: headSha(this.repoRoot), noChanges: true as const };
+        return { ok: true as const, merged: true as const, commit: headSha(this.repoRoot), noChanges: true as const };
       }
       let r;
       try {
@@ -642,9 +667,9 @@ export class JobManager {
       const alsoMerged = this.closeContained();
       const verification = await this.verifyMerged(job, r.commit);
       return {
-        ok: true as const, commit: r.commit,
+        ok: true as const, merged: true as const, commit: r.commit,
         ...(alsoMerged.length > 0 ? { alsoMerged } : {}),
-        ...(verification ? { verification } : {}),
+        ...(verification ? { verification, verified: verification.ok } : {}),
         ...(verification && !verification.ok ? {
           hint:
             `The merge is already on the current branch (${r.commit}) and is NOT reverted, but the project's verify command ` +
@@ -668,24 +693,31 @@ export class JobManager {
       return undefined;
     }
     if (!cfg.verify || !cfg.verify.postMerge) return undefined;
+    const record = await this.verifyCommit(job, commit, cfg);
+    try {
+      patchJob(this.dir(job.id), () => ({ mergeVerification: record }));
+    } catch { /* the merge result still carries it */ }
+    return record;
+  }
+
+  /** Run the verify command on `commit` in a throwaway detached worktree that is always removed. Never throws. */
+  private async verifyCommit(job: Job, commit: string, cfg: ReturnType<typeof loadConfig>): Promise<VerificationRecord> {
+    const verify = cfg.verify!;
     const wt = join(this.repoRoot, ".harness", "worktrees", `verify-${job.id}`);
     let record: VerificationRecord;
     try {
       if (existsSync(wt)) this.dropWorktree(wt); // left over from a crashed run
       addDetachedWorktree(this.repoRoot, wt, commit);
       linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
-      ({ record } = await runConfiguredVerification(cfg.verify, cfg.profiles, wt));
+      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt));
     } catch (e) {
       record = {
-        command: cfg.verify.command, ok: false,
-        outputTail: `post-merge verification could not run: ${(e as Error).message}`.slice(0, 2000),
+        command: verify.command, ok: false,
+        outputTail: `verification could not run: ${(e as Error).message}`.slice(0, 2000),
       };
     } finally {
       this.dropWorktree(wt);
     }
-    try {
-      patchJob(this.dir(job.id), () => ({ mergeVerification: record }));
-    } catch { /* the merge result still carries it */ }
     return record;
   }
 

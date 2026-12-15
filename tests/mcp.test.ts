@@ -222,7 +222,7 @@ describe("mcp server", { timeout: 30_000 }, () => {
     const w = await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });
     const allowed = [
       "id", "role", "state", "branch", "createdAt", "endedAt", "lastActivity", "lastActivityAt", "error", "task",
-      "dependsOn", "blockedBy", "queuePosition",
+      "dependsOn", "blockedBy", "queuePosition", "reverted",
     ];
     const checkCompact = (j: Record<string, unknown>) => {
       expect(Object.keys(j).every((k) => allowed.includes(k))).toBe(true);
@@ -352,6 +352,18 @@ describe("landing tools", { timeout: 30_000 }, () => {
     expect(rv.data.commit).toBe(git(repo, "rev-parse", "HEAD").trim());
     expect(existsSync(join(repo, "out-1.txt"))).toBe(false);
     expect((await call(client, "revert", { jobId })).data).toMatchObject({ ok: false, reason: "ALREADY_REVERTED" });
+    const st = await call(client, "status", { jobId });
+    expect(st.data.jobs[0]).toMatchObject({ state: "merged", reverted: true });
+  });
+
+  it("merge and result descriptions say clean is not a test result and describe the preflight and flags", async () => {
+    const client = await connect(makeRepo());
+    const tools = (await client.listTools()).tools;
+    const desc = (n: string) => tools.find((t) => t.name === n)!.description ?? "";
+    expect(desc("merge")).toMatch(/verify/);
+    expect(desc("merge")).toMatch(/verified/);
+    expect(desc("merge")).toMatch(/not.*(tests|test)/i);
+    expect(desc("result")).toMatch(/textual|text/i);
   });
 
   it("status returns totals over the listed jobs", async () => {

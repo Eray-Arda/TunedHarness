@@ -51,7 +51,10 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    `merge` `dryRun`). Read the actual changes with `diff` (`path` and `maxChars` narrow it; it also works
    after the worktree is gone), not just the summary.
 4. Only then `merge`. Never merge a job whose diff you have not read. `merge` with `dryRun: true`
-   predicts conflicts and changes nothing.
+   predicts textual conflicts and changes nothing; `clean` is not a test result. Add `verify: true` to
+   the dry run to also run the project's verify command on the predicted merge result, which catches
+   jobs that merge cleanly but break each other (`verified: false`: do not merge them as they are).
+   A real `merge` returns `merged: true` and, when verification ran, `verified`.
 5. If a result is weak, wrong or incomplete, do not patch around it. If the job is `done` or
    `failed` and its worktree still exists, call `followUp` with the jobId and sharp
    instructions: it resumes the same helper session and worktree (faster, keeps context).

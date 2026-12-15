@@ -278,6 +278,29 @@ export function mergeCheck(repoRoot: string, branch: string): { clean: boolean; 
   return { clean: false, conflicts };
 }
 
+/**
+ * Build (without touching the tree, index or any ref) a commit object for the merge of `branch` into HEAD,
+ * so the result can be checked out and tested before merging for real. Undefined when the merge would
+ * conflict or git cannot tell. The commit is unreachable and is garbage-collected by git later.
+ */
+export function predictMergeCommit(repoRoot: string, branch: string): string | undefined {
+  const r = spawnSync("git", ["merge-tree", "--write-tree", "HEAD", branch], {
+    cwd: repoRoot, encoding: "utf8", maxBuffer: MAX_GIT_OUTPUT,
+  });
+  if (r.error || r.status !== 0) return undefined;
+  const tree = r.stdout.split("\n")[0].trim();
+  if (!/^[0-9a-f]{40,64}$/.test(tree)) return undefined;
+  const c = spawnSync(
+    "git",
+    ["-c", "user.name=harness", "-c", "user.email=harness@localhost", "-c", "commit.gpgsign=false",
+      "commit-tree", tree, "-p", "HEAD", "-p", branch, "-m", "harness: preflight merge"],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  if (c.error || c.status !== 0) return undefined;
+  const sha = c.stdout.trim();
+  return /^[0-9a-f]{40,64}$/.test(sha) ? sha : undefined;
+}
+
 /** Number of parents of `commit`. */
 export function parentCount(repoRoot: string, commit: string): number {
   return git(repoRoot, ["rev-list", "--parents", "-n", "1", commit]).trim().split(/\s+/).length - 1;

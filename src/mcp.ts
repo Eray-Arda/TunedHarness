@@ -43,6 +43,7 @@ function compactJob(job: Job, blockedBy: string[] = [], queuePosition?: number) 
     dependsOn: job.dependsOn,
     blockedBy: blockedBy.length > 0 ? blockedBy : undefined,
     queuePosition,
+    reverted: job.revertedAt ? true : undefined,
     task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
   };
 }
@@ -163,7 +164,7 @@ export function createServer(
     {
       description:
         "Get a finished job's summary, cost, verification result (when configured), a diff stat, the commits and a ready `diffCommand`. " +
-        "For a done job it also returns `mergeCheck` ({clean, conflicts}): a prediction of whether merging it into the current tree would conflict, " +
+        "For a done job it also returns `mergeCheck` ({clean, conflicts}): a prediction of whether merging it into the current tree would conflict textually (clean does NOT mean the tests still pass; see `merge` dryRun with verify), " +
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
         "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`. " +
         "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here.",
@@ -198,23 +199,26 @@ export function createServer(
         "Merge a reviewed, done job's branch into the main working tree (strategy 'merge' or 'squash'). " +
         "Only call after reading the changes with `diff`. Merging a job that has `dependsOn` also integrates its dependencies' commits (their jobs are then marked merged), so review ALL of their diffs first (each through its own job: the dependent's diff shows only its own work), and prefer strategy 'merge' for it (a squash leaves the dependency jobs unmerged). " +
         "Pass dryRun=true to only predict the outcome: it applies the same NOT_DONE/DIRTY checks, " +
-        "merges nothing and returns {ok:true, dryRun:true, clean, conflicts}. " +
+        "merges nothing and returns {ok:true, dryRun:true, merged:false, clean, conflicts}; `clean` only means no textual conflicts, it is not a test result. " +
+        "Add verify=true to a dryRun to also run the project's verify command on the predicted merge result in a throwaway worktree (nothing is merged): " +
+        "`verified:false` then means these changes break each other even though they merge cleanly, so do not merge them as they are. This takes up to verify.timeoutMinutes. " +
         "The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +
         "reason DIRTY means the main working tree has uncommitted changes (commit or stash them, then retry); " +
         "WORKTREE_DIRTY means the helper left uncommitted changes in its worktree; " +
         "CONFLICT means the branch conflicts with the current tree (the conflicting files are listed; the tree is left clean, so resolve by dispatching a follow-up task or merging by hand); " +
         "NOT_DONE means the job has not finished successfully. " +
-        "On success returns the merge commit. When `verify` is configured (and verify.postMerge is not false) the verify command then runs on the merged result " +
+        "On success returns `merged:true` and the merge commit. When `verify` is configured (and verify.postMerge is not false) the verify command then runs on the merged result " +
         "in a throwaway worktree, so the call can take up to verify.timeoutMinutes; the outcome is `verification`. " +
-        "If `verification.ok` is false the merge is still in place (ok stays true): fix forward with a follow-up job or call `revert`.",
+        "`verified` mirrors `verification.ok` (absent when no verification ran). If `verified` is false the merge is still in place (ok stays true): fix forward with a follow-up job or call `revert`.",
       inputSchema: {
         jobId: z.string().describe("Job id."),
         strategy: z.enum(["merge", "squash"]).default("merge").describe("How to integrate the branch."),
         dryRun: z.boolean().optional().describe("Predict conflicts only; change nothing."),
+        verify: z.boolean().optional().describe("With dryRun: also run the verify command on the predicted merge result."),
       },
     },
-    runWith(async (a: { jobId: string; strategy: "merge" | "squash"; dryRun?: boolean }) =>
-      jobs.merge(a.jobId, a.strategy, { dryRun: a.dryRun })),
+    runWith(async (a: { jobId: string; strategy: "merge" | "squash"; dryRun?: boolean; verify?: boolean }) =>
+      jobs.merge(a.jobId, a.strategy, { dryRun: a.dryRun, verify: a.verify })),
   );
 
   server.registerTool(
