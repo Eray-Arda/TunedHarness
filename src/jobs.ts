@@ -893,8 +893,10 @@ export class JobManager {
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
     let readOnly = false;
     try { readOnly = loadConfig(this.repoRoot).roles[job.role]?.readOnly === true; } catch { /* no usable config */ }
+    // findings/findingsError are returned at the top level only, not duplicated inside job.
+    const { findings: _findings, findingsError: _findingsError, ...jobWithoutFindings } = job;
     return {
-      job, diffStat: stat, diffCommand: neverStarted ? "" : `git diff ${base}...${job.branch}`, commits,
+      job: jobWithoutFindings, diffStat: stat, diffCommand: neverStarted ? "" : `git diff ${base}...${job.branch}`, commits,
       ...(base ? { effectiveBase: base } : {}),
       ...(job.findings ? { findings: job.findings } : {}),
       ...(job.findingsError ? { findingsError: job.findingsError } : {}),
