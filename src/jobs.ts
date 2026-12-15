@@ -825,7 +825,11 @@ export class JobManager {
       const now = Date.now();
       const decision = decideEarlyReturn(jobs, now, stallMs, returnOnProblem);
       if (jobs.every((j) => TERMINAL.includes(j.state))) {
-        return { jobs, timedOut: false, anyFailed: decision.anyFailed, stalled: decision.stalled };
+        // Everything is terminal: with returnOnProblem a failed job is still reported as the problem.
+        return {
+          jobs, timedOut: false, anyFailed: decision.anyFailed, stalled: decision.stalled,
+          ...(returnOnProblem && decision.anyFailed ? { earlyReturn: "failed" as const } : {}),
+        };
       }
       if (decision.earlyReturn !== undefined) {
         return {

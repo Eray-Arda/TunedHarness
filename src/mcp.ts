@@ -205,7 +205,7 @@ export function createServer(
         "Returns the jobs, `timedOut`, `anyFailed` (whether any watched job is in state failed) and `stalled` " +
         "(ids of running jobs with lastActivityAt older than helper.stallMinutes); if timedOut is true the jobs are still running, so call `wait` again. " +
         "Set `returnOnProblem: true` to return as soon as any watched job has failed or looks stalled instead of waiting for all jobs: " +
-        "the response then carries `earlyReturn` ('failed' or 'stalled') and timedOut is false; with the default false the wait blocks until all jobs are final or timeout. " +
+        "the response then carries `earlyReturn` ('failed' or 'stalled', also 'failed' when every watched job is already final and one failed) and timedOut is false; with the default false the wait blocks until all jobs are final or timeout. " +
         "Each running job also carries `currentActivity` (last up to 5 helper tool actions, oldest first; omitted when unavailable). " +
         "Each job carries `lastActivityAt`; on a running job that is far in the past, the helper is probably stalled: `cancel` it and `followUp` or re-dispatch. " +
         "After they finish, call `result` for each job.",
