@@ -1116,6 +1116,8 @@ worktree:
       const jb = (await m.wait([b], 25)).jobs[0];
       expect(jb.state).toBe("done");
       expect(m.blockedBy(jb)).toEqual([]);
+    });
+  });
 
   describe("diff, mergeCheck, dryRun, post-merge verification and revert", () => {
     function addConfig(repo: string, block: string): void {
