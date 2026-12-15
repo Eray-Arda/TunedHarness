@@ -38,7 +38,7 @@ export interface HarnessConfig {
     maxBudgetUsd?: number;
     /** Domains sandboxed Bash may reach. Empty means no network. */
     allowedDomains: string[];
-    /** Give helpers the WebFetch and WebSearch tools. */
+    /** Give helpers WebFetch; WebSearch is also allowed only on the anthropic backend (always disallowed elsewhere). */
     web: boolean;
     /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
     allowLocalBinding: boolean;
@@ -67,6 +67,44 @@ export interface HarnessConfig {
     cache: boolean;
   };
 }
+
+/** Backend/harness variables scrubbed from inherited helper env; also reserved against helper.mcpServers[].env. */
+export const SCRUBBED_ENV_NAMES = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  // Silently drops a headless helper out of bypassPermissions; sandbox.credentials hides the keys instead.
+  "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+];
+
+/** Credential variables denied to sandboxed helper Bash; also reserved against helper.mcpServers[].env. */
+export const CREDENTIAL_ENV_NAMES = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"];
+
+/** True when an MCP server env name collides with a harness/backend variable and would be scrubbed or overridden. */
+export function isReservedMcpEnvName(name: string): boolean {
+  return name.startsWith("ANTHROPIC_") || SCRUBBED_ENV_NAMES.includes(name) || CREDENTIAL_ENV_NAMES.includes(name);
+}
+
+/** Unique environment variable names listed by all configured helper MCP servers, in first-seen order. */
+export function mcpEnvNames(
+  helper: { mcpServers?: HarnessConfig["helper"]["mcpServers"] } | undefined,
+): string[] {
+  const servers = helper?.mcpServers;
+  if (!servers) return [];
+  return [...new Set(Object.values(servers).flatMap((s) => s.env ?? []))];
+}
+
+const mcpEnvNameSchema = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  .refine((name) => !isReservedMcpEnvName(name), {
+    message: "MCP env name is reserved by the harness and cannot be listed in helper.mcpServers[].env",
+  });
 
 const profileSchema = z
   .object({
@@ -104,7 +142,7 @@ const configSchema = z.object({
           z.object({
             command: z.string().trim().min(1),
             args: z.array(z.string()).optional(),
-            env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).optional(),
+            env: z.array(mcpEnvNameSchema).optional(),
           }),
         )
         .default({}),
@@ -213,7 +251,7 @@ profiles:                   # how a helper is run
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
 #   maxBudgetUsd: 2         # --max-budget-usd cap (client-side estimate; optional)
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
-#   web: true               # WebFetch / WebSearch; false keeps helpers offline
+#   web: true               # WebFetch (and WebSearch on the anthropic backend only); false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
 #   mcpServers:             # extra MCP servers given to every helper; env lists variable NAMES (values stay out of the file)
 #     brave:                # tools appear to the helper as mcp__brave__*

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { Command } from "commander";
 import { parse, stringify } from "smol-toml";
-import { DEFAULT_CONFIG_YAML, loadConfig } from "./config.js";
+import { DEFAULT_CONFIG_YAML, loadConfig, mcpEnvNames } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob, runTeardown } from "./jobs.js";
@@ -76,9 +76,12 @@ function writeCodexServer(root: string): void {
   let timeoutSec = 660;
   try {
     const cfg = loadConfig(root);
-    tokenEnvs = Object.values(cfg.profiles)
-      .map((p) => p.tokenEnv)
-      .filter((x): x is string => typeof x === "string");
+    tokenEnvs = [
+      ...Object.values(cfg.profiles)
+        .map((p) => p.tokenEnv)
+        .filter((x): x is string => typeof x === "string"),
+      ...mcpEnvNames(cfg.helper),
+    ];
     if (cfg.verify) timeoutSec = Math.max(timeoutSec, Math.ceil(cfg.verify.timeoutMinutes * 60) + 120);
   } catch { /* config missing or invalid: forward the defaults only */ }
   const existing: unknown[] = Array.isArray(server.env_vars) ? server.env_vars : [];

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, roleFindings } from "./config.js";
+import { loadConfig, mcpEnvNames, roleFindings } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
 import { getMode } from "./state.js";
@@ -49,6 +49,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
   if (cfg) {
     const required = new Set<string>();
     const missing = new Set<string>();
+    const mcpNames = mcpEnvNames(cfg.helper);
     for (const profile of Object.values(cfg.profiles)) {
       const name = profile.backend === "opencode-go" ? "OPENCODE_API_KEY"
         : profile.backend === "custom" ? profile.tokenEnv : undefined;
@@ -56,8 +57,13 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       required.add(name);
       if (!env[name]) missing.add(name);
     }
+    for (const name of mcpNames) {
+      required.add(name);
+      if (!env[name]) missing.add(name);
+    }
     if (missing.size > 0) {
-      warn("tokens", `missing from this environment: ${[...missing].join(", ")} (helpers using those profiles fail dispatch)`);
+      const who = mcpNames.length > 0 ? "helpers and MCP servers" : "helpers using those profiles";
+      warn("tokens", `missing from this environment: ${[...missing].join(", ")} (${who} fail dispatch)`);
     } else if (required.size > 0) {
       ok("tokens", `${[...required].join(", ")} set (values not shown)`);
     } else {

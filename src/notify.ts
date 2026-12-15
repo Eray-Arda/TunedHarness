@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { loadConfig, type HarnessConfig, type NotifyEvent } from "./config.js";
+import { loadConfig, mcpEnvNames, type HarnessConfig, type NotifyEvent } from "./config.js";
 import type { Job } from "./jobs.js";
 
 export type { NotifyEvent };
@@ -19,8 +19,12 @@ function oneLine(value: string | undefined, max = SUMMARY_MAX_CHARS): string {
   return (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
-function scrubEnv(env: NodeJS.ProcessEnv, profiles: HarnessConfig["profiles"]): Record<string, string> {
-  const tokenNames = new Set<string>();
+function scrubEnv(
+  env: NodeJS.ProcessEnv,
+  profiles: HarnessConfig["profiles"],
+  extraSecretNames: string[] = [],
+): Record<string, string> {
+  const tokenNames = new Set<string>(extraSecretNames);
   for (const profile of Object.values(profiles)) {
     if (profile.tokenEnv) tokenNames.add(profile.tokenEnv);
   }
@@ -39,9 +43,10 @@ export function buildNotifyEnv(
   event: NotifyEvent,
   env: NodeJS.ProcessEnv,
   profiles: HarnessConfig["profiles"],
+  extraSecretNames: string[] = [],
 ): Record<string, string> {
   return {
-    ...scrubEnv(env, profiles),
+    ...scrubEnv(env, profiles, extraSecretNames),
     HARNESS_EVENT: event,
     HARNESS_JOB_ID: job.id,
     HARNESS_JOB_ROLE: job.role,
@@ -69,7 +74,7 @@ export function notifyJob(repoRoot: string, job: Job, event?: NotifyEvent): void
 
     const child = spawn("sh", ["-c", notify.command], {
       cwd: repoRoot,
-      env: buildNotifyEnv(repoRoot, job, ev, process.env, cfg.profiles),
+      env: buildNotifyEnv(repoRoot, job, ev, process.env, cfg.profiles, mcpEnvNames(cfg.helper)),
       detached: true,
       stdio: "ignore",
     });

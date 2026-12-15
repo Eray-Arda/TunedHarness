@@ -1,7 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { HarnessConfig, Profile } from "./config.js";
+import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
 
@@ -50,23 +50,12 @@ const BASE_DISALLOWED_TOOLS = [
   "DesignSync", "Monitor", "Skill(orchestrate)",
 ];
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-const CREDENTIAL_VARS = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"];
+const CREDENTIAL_VARS = CREDENTIAL_ENV_NAMES;
 
 const OPENCODE_GO_URL = "https://opencode.ai/inference/go/anthropic";
 
 // Inherited vars that would override (or leak into) the helper's backend config.
-const SCRUBBED = [
-  "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_API_KEY",
-  "CLAUDE_CONFIG_DIR",
-  "ANTHROPIC_SMALL_FAST_MODEL",
-  "ANTHROPIC_CUSTOM_HEADERS",
-  "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX",
-  // Silently drops a headless helper out of bypassPermissions; sandbox.credentials hides the keys instead.
-  "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
-];
+const SCRUBBED = SCRUBBED_ENV_NAMES;
 
 function confineHookCommand(): string {
   const hookPath = fileURLToPath(new URL("./hooks/confine.js", import.meta.url));
@@ -95,7 +84,7 @@ export function buildHelperLaunch(input: {
   const readOnly = input.readOnly ?? false;
   const home = harnessHome(input.env);
   const mcpServers = helper.mcpServers ?? {};
-  const mcpEnvNames = [...new Set(Object.values(mcpServers).flatMap((s) => s.env ?? []))];
+  const mcpEnvVarNames = mcpEnvNames(helper);
   for (const [name, server] of Object.entries(mcpServers)) {
     for (const varName of server.env ?? []) {
       if (!input.env[varName]) {
@@ -142,7 +131,7 @@ export function buildHelperLaunch(input: {
   const credentialNames = [...new Set([
     ...CREDENTIAL_VARS,
     ...(profile.tokenEnv ? [profile.tokenEnv] : []),
-    ...mcpEnvNames,
+    ...mcpEnvVarNames,
   ])];
 
   const denyWrite: string[] = [];
