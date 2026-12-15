@@ -69,7 +69,7 @@ describe("parseFindings hardening 2: unterminated trailing fence", () => {
     expect("error" in r).toBe(true);
     if ("error" in r) {
       expect(r.error).toMatch(/^invalid findings JSON: /);
-      expect(r.error).toMatch(/closing fence/i);
+      expect(r.error).toMatch(/missing closing .*fence/i);
     }
   });
 
@@ -78,7 +78,7 @@ describe("parseFindings hardening 2: unterminated trailing fence", () => {
     expect("error" in r).toBe(true);
     if ("error" in r) {
       expect(r.error).toMatch(/^invalid findings JSON: /);
-      expect(r.error).toMatch(/closing fence/i);
+      expect(r.error).toMatch(/missing closing .*fence/i);
     }
   });
 
