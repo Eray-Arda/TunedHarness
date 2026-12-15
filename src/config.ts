@@ -26,8 +26,12 @@ export interface HarnessConfig {
     allowedDomains: string[];
     /** Give helpers the WebFetch and WebSearch tools. */
     web: boolean;
+    /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
+    allowLocalBinding: boolean;
   };
   worktree: { setup?: string; link: string[] };
+  /** Optional sandboxed command run in the worktree after a helper changes files. */
+  verify?: { command: string; timeoutMinutes: number };
 }
 
 const profileSchema = z
@@ -50,9 +54,16 @@ const configSchema = z.object({
       maxTurns: z.number().int().positive().optional(),
       allowedDomains: z.array(z.string()).default([]),
       web: z.boolean().default(true),
+      allowLocalBinding: z.boolean().default(false),
     })
-    .default({ timeoutMinutes: 30, allowedDomains: [], web: true }),
+    .default({ timeoutMinutes: 30, allowedDomains: [], web: true, allowLocalBinding: false }),
   profiles: z.record(z.string(), profileSchema).default({}),
+  verify: z
+    .object({
+      command: z.string().trim().min(1),
+      timeoutMinutes: z.number().positive().default(10),
+    })
+    .optional(),
   worktree: z
     .object({
       setup: z.string().optional(),
@@ -122,6 +133,10 @@ profiles:                   # how a helper is run
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch / WebSearch; false keeps helpers offline
+#   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
+# verify:                   # optional sandboxed check run after a helper commits changes
+#   command: npm test       # failure/timeout fails the job with the output tail
+#   timeoutMinutes: 10
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   link: [node_modules]    # paths symlinked from the main tree

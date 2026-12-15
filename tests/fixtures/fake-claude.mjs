@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE:
 // ok | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
@@ -64,7 +64,12 @@ if (mode === "error-result") {
   });
   process.exit(0);
 }
-if (mode === "sleep" || mode === "sleep-dirty") {
+if (mode === "grandchild") {
+  writeFileSync("partial-grandchild.txt", `grandchild work by ${id}\n`);
+  spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 6000)"], { stdio: "inherit" });
+  emit({ type: "assistant", message: { content: [{ type: "text", text: "spawned grandchild holding stdout" }] } });
+  setTimeout(() => process.exit(0), 30_000);
+} else if (mode === "sleep" || mode === "sleep-dirty") {
   if (mode === "sleep-dirty") writeFileSync("partial-timeout.txt", `timed out work by ${id}\n`);
   emit({ type: "assistant", message: { content: [{ type: "text", text: "sleeping" }] } });
   setTimeout(() => process.exit(0), Number(process.env.FAKE_SLEEP_SEC ?? 30) * 1000);

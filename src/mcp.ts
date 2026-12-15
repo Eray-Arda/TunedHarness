@@ -127,7 +127,7 @@ export function createServer(
     "result",
     {
       description:
-        "Get a finished job's summary, cost and a diff stat of what it changed on its branch. " +
+        "Get a finished job's summary, cost, verification result (when configured) and a diff stat of what it changed on its branch. " +
         "READ and review the actual changes (inspect the branch `harness/<jobId>` or its worktree) before calling `merge`; " +
         "never merge on the summary alone. A failed job reports its error here.",
       inputSchema: { jobId: z.string().describe("Job id.") },

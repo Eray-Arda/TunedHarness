@@ -16,7 +16,7 @@ function build(
   env: Record<string, string>,
   prompt = "do it",
   name = "p1",
-  extra: { helper?: any; readOnly?: boolean } = {},
+  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string } = {},
 ) {
   return buildHelperLaunch({
     profileName: name,
@@ -79,6 +79,11 @@ describe("buildHelperLaunch", () => {
         ],
       },
     });
+    expect(s.json.permissions).toEqual({
+      blockReadsOutsideWorkingDirectories: true,
+      blockWritesOutsideWorkingDirectories: true,
+    });
+    expect(s.json.sandbox.filesystem).toBeUndefined();
     const hook = s.json.hooks.PreToolUse[0];
     expect(hook.matcher).toBe("Edit|Write|MultiEdit|NotebookEdit");
     expect(hook.hooks[0].type).toBe("command");
@@ -205,6 +210,15 @@ describe("buildHelperLaunch", () => {
     expect(d).toEqual(BASE_DISALLOWED);
   });
 
+  it("helper.allowLocalBinding adds sandbox.network.allowLocalBinding", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
+      helper: { timeoutMinutes: 30, allowedDomains: [], web: false, allowLocalBinding: true },
+    });
+    expect(settingsOf(l).json.sandbox.network).toEqual({
+      allowedDomains: [], strictAllowlist: true, allowLocalBinding: true,
+    });
+  });
+
   it("helper.maxTurns adds --max-turns", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
       helper: { timeoutMinutes: 30, maxTurns: 60, allowedDomains: [], web: false },
@@ -228,6 +242,29 @@ describe("buildHelperLaunch", () => {
     expect(l.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
     expect(l.args[1]).toContain("Do not modify or commit anything");
     expect(l.args[1]).not.toContain("Commit all of your work");
+  });
+
+  it("readOnly also blocks shell writes inside the worktree", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { readOnly: true });
+    expect(settingsOf(l).json.sandbox.filesystem.denyWrite).toContain("/wt/a b");
+  });
+
+  it("writable roles do not block shell writes to the worktree", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { gitCommonDir: "/repo/.git" });
+    const deny = settingsOf(l).json.sandbox.filesystem.denyWrite;
+    expect(deny).toEqual(["/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude"]);
+    expect(deny).not.toContain("/wt/a b");
+  });
+
+  it("protects shared git hooks, config and exclude even for writable roles", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { gitCommonDir: "/repo/.git" });
+    expect(l.args).not.toContain("--max-turns");
+    const deny = settingsOf(l).json.sandbox.filesystem.denyWrite;
+    expect(deny).toEqual(["/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude"]);
+    const ro = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { readOnly: true, gitCommonDir: "/repo/.git" });
+    expect(settingsOf(ro).json.sandbox.filesystem.denyWrite).toEqual([
+      "/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude", "/wt/a b",
+    ]);
   });
 
   it("writable preamble says helper not orchestrator and ignore dispatch instructions", () => {

@@ -619,6 +619,75 @@ worktree:
     expect(existsSync(join(w.jobs[0].worktree, "partial-kill.txt"))).toBe(true);
   }, 25_000);
 
+  it("rejects invalid job ids and tampered job records", () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    expect(() => m.status("../../outside")).toThrow(/No job/);
+    expect(() => m.result("not-a-job")).toThrow(/No job/);
+    const job = noChangeJob(repo, "20260101-000000-abcd");
+    const file = join(repo, ".harness", "jobs", job.id, "job.json");
+    const tampered = { ...job, worktree: join(repo, "..", "elsewhere"), branch: "main" };
+    writeFileSync(file, JSON.stringify(tampered));
+    expect(() => m.result(job.id)).toThrow(/invalid job record/i);
+    expect(() => m.status(job.id)).toThrow(/invalid job record/i);
+  });
+
+  function addVerify(repo: string, block: string): void {
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfg, readFileSync(cfg, "utf8") + block);
+  }
+
+  it("runs the configured verify command and records it on success", async () => {
+    const repo = makeRepo();
+    addVerify(repo, "verify:\n  command: 'test -f out-1.txt'\n");
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.verification).toMatchObject({ command: "test -f out-1.txt", ok: true, exitCode: 0 });
+  });
+
+  it("marks a job failed when verification fails, with output and the commit kept", async () => {
+    const repo = makeRepo();
+    addVerify(repo, "verify:\n  command: 'echo VERIFY_BOOM >&2; exit 5'\n");
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.exitCode).toBe(0);
+    expect(job.error).toContain("verification failed");
+    expect(job.error).toContain("exit 5");
+    expect(job.error).toContain("VERIFY_BOOM");
+    expect(job.verification).toMatchObject({ command: "echo VERIFY_BOOM >&2; exit 5", ok: false, exitCode: 5 });
+    expect(git(job.worktree, "status", "--porcelain").trim()).toBe("");
+    expect(git(job.worktree, "log", "-1", "--format=%s").trim()).toMatch(/fake work/);
+  });
+
+  it("marks a job failed when verification times out", async () => {
+    const repo = makeRepo();
+    addVerify(repo, "verify:\n  command: 'sleep 20'\n  timeoutMinutes: 0.02\n");
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error).toMatch(/verification timed out/i);
+    expect(job.verification).toMatchObject({ ok: false, timedOut: true });
+  });
+
+  it("timeout kills the helper process group even when a grandchild holds stdout", async () => {
+    process.env.FAKE_MODE = "grandchild";
+    const repo = makeRepo();
+    setTimeoutMinutes(repo, 0.02);
+    const m = mgr(repo);
+    const start = Date.now();
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("failed");
+    expect(job.error).toContain("helper timed out after 0.02 minutes");
+    expect(Date.now() - start).toBeLessThan(4000);
+    expect(existsSync(join(job.worktree, "partial-grandchild.txt"))).toBe(true);
+  }, 20_000);
+
   it("does not record costUsd when modelUsage has costBasis unknown", async () => {
     process.env.FAKE_MODE = "unknown-cost";
     const repo = makeRepo();

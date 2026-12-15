@@ -97,6 +97,7 @@ describe("init", () => {
     expect(settings.env).toBeUndefined();
     expect(settings.permissions.allow).not.toContain("mcp__harness__merge");
     expect(text()).toMatch(/trusted/i);
+    expect(text()).toContain("install:copy");
   });
 
   it("works from a subdirectory and reports non-git dirs clearly", async () => {
@@ -276,6 +277,22 @@ describe("clean", () => {
     expect(text()).toMatch(/Kept j-locked.*could not remove worktree/);
     expect(text()).not.toMatch(/Removed j-locked/);
     git(r, "worktree", "unlock", f.wt);
+  });
+
+  it("skips tampered job records and rejects path-like job ids in logs", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const f = fakeJob(r, "j-tampered", "failed");
+    const job = JSON.parse(readFileSync(join(f.dir, "job.json"), "utf8"));
+    job.worktree = join(r, "..", "escape");
+    writeFileSync(join(f.dir, "job.json"), JSON.stringify(job));
+    lines = [];
+    await cleanCmd(r, { done: true }, out);
+    expect(existsSync(f.dir)).toBe(true);
+    expect(existsSync(f.wt)).toBe(true);
+    expect(branches(r)).toContain("harness/j-tampered");
+    expect(text()).toMatch(/Kept j-tampered.*invalid job record/i);
+    await expect(logsCmd(r, "../escape", out)).rejects.toThrow(/No job/);
   });
 
   it("without --done also removes done jobs but never running", async () => {

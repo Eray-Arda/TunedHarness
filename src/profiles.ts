@@ -68,9 +68,11 @@ export function buildHelperLaunch(input: {
   env: NodeJS.ProcessEnv;
   helper?: HarnessConfig["helper"];
   readOnly?: boolean;
+  /** Common git dir of the repository; its hooks/config/exclude stay read-only to helpers. */
+  gitCommonDir?: string;
 }): HelperLaunch {
   const { profileName, profile, worktree, prompt } = input;
-  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0 };
+  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, allowLocalBinding: false };
   const readOnly = input.readOnly ?? false;
   const home = harnessHome(input.env);
 
@@ -110,7 +112,21 @@ export function buildHelperLaunch(input: {
     ...(profile.tokenEnv ? [profile.tokenEnv] : []),
   ])];
 
+  const denyWrite: string[] = [];
+  if (input.gitCommonDir) {
+    denyWrite.push(
+      join(input.gitCommonDir, "hooks"),
+      join(input.gitCommonDir, "config"),
+      join(input.gitCommonDir, "info", "exclude"),
+    );
+  }
+  if (readOnly) denyWrite.push(worktree);
+
   const settings = {
+    permissions: {
+      blockReadsOutsideWorkingDirectories: true,
+      blockWritesOutsideWorkingDirectories: true,
+    },
     env: {
       ...(baseUrl ? { ANTHROPIC_BASE_URL: baseUrl } : {}),
       ANTHROPIC_DEFAULT_OPUS_MODEL: profile.model,
@@ -136,10 +152,12 @@ export function buildHelperLaunch(input: {
       network: {
         allowedDomains: helper.allowedDomains,
         strictAllowlist: true,
+        ...(helper.allowLocalBinding ? { allowLocalBinding: true } : {}),
       },
       credentials: {
         envVars: credentialNames.map((name) => ({ name, mode: "deny" as const })),
       },
+      ...(denyWrite.length > 0 ? { filesystem: { denyWrite } } : {}),
     },
   };
   const profilesDir = join(home, "profiles");

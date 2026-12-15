@@ -1,0 +1,183 @@
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { HarnessError } from "./errors.js";
+
+export interface VerifyResult {
+  ok: boolean;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  output: string;
+  durationMs: number;
+}
+
+const MAX_OUTPUT_CHARS = 20_000;
+const CREDENTIAL_VARS = [
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "OPENCODE_API_KEY",
+  "ANTHROPIC_CUSTOM_HEADERS",
+];
+const SENSITIVE_HOME_PATHS = [
+  ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".claude", ".harness",
+  ".config/gcloud", ".npmrc", ".git-credentials", ".netrc", ".vault-token",
+  ".terraform.d/credentials.tfrc.json", ".terraformrc",
+];
+
+function sbpl(path: string): string {
+  return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/** macOS sandbox profile: no network, writes only in cwd/temp, reads blocked for sensitive HOME files. */
+function darwinProfile(cwd: string, tempDir: string, home: string): string {
+  const lines = [
+    "(version 1)",
+    "(allow default)",
+    "(deny network-outbound)",
+    "(deny network-inbound)",
+    "(deny network-bind)",
+    `(allow network-bind (local ip "localhost:*"))`,
+    `(allow network-inbound (local ip "localhost:*"))`,
+    `(allow network-outbound (remote ip "localhost:*"))`,
+    "(deny file-write*)",
+    `(allow file-write* (subpath ${sbpl(cwd)}) (subpath ${sbpl(tempDir)}) ` +
+      '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") ' +
+      '(literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/fd"))',
+  ];
+  for (const rel of SENSITIVE_HOME_PATHS) {
+    lines.push(`(deny file-read* (subpath ${sbpl(resolve(home, rel))}))`);
+  }
+  return lines.join("\n");
+}
+
+function commandForSandbox(command: string, cwd: string, tempDir: string, env: NodeJS.ProcessEnv): {
+  bin: string;
+  args: string[];
+} {
+  if (process.platform === "darwin") {
+    if (!existsSync("/usr/bin/sandbox-exec")) {
+      throw new HarnessError("VERIFY_SANDBOX_UNAVAILABLE", "verify needs /usr/bin/sandbox-exec on macOS");
+    }
+    const home = env.HOME ? realpathSync(env.HOME) : tmpdir();
+    return {
+      bin: "/usr/bin/sandbox-exec",
+      args: ["-p", darwinProfile(cwd, tempDir, home), "/bin/sh", "-c", command],
+    };
+  }
+  const bwrap = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
+  if (process.platform === "linux" && bwrap) {
+    return {
+      bin: bwrap,
+      args: [
+        "--die-with-parent", "--unshare-net", "--proc", "/proc", "--dev", "/dev",
+        "--ro-bind", "/", "/", "--bind", cwd, cwd, "--bind", tempDir, tempDir,
+        "--chdir", cwd, "--", "/bin/sh", "-c", command,
+      ],
+    };
+  }
+  throw new HarnessError(
+    "VERIFY_SANDBOX_UNAVAILABLE",
+    `verify needs sandbox-exec (macOS) or bubblewrap/bwrap (Linux); unavailable on ${process.platform}`,
+  );
+}
+
+function scrubEnv(env: NodeJS.ProcessEnv, extraNames: string[] = []): Record<string, string> {
+  const drop = new Set([...CREDENTIAL_VARS, ...extraNames]);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined || drop.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** Run a project's verification command inside an OS sandbox (no network, no writes outside cwd/temp). */
+export async function runVerification(input: {
+  command: string;
+  cwd: string;
+  timeoutMs: number;
+  env?: NodeJS.ProcessEnv;
+  secretEnvNames?: string[];
+}): Promise<VerifyResult> {
+  const started = Date.now();
+  const cwd = realpathSync(input.cwd);
+  const tempDir = realpathSync(mkdtempSync(join(tmpdir(), "harness-verify-")));
+  mkdirSync(join(tempDir, "npm-logs"), { recursive: true });
+  const baseEnv = input.env ?? process.env;
+  const env: Record<string, string> = {
+    ...scrubEnv(baseEnv, input.secretEnvNames),
+    TMPDIR: tempDir,
+    npm_config_logs_dir: join(tempDir, "npm-logs"),
+  };
+  const { bin, args } = commandForSandbox(input.command, cwd, tempDir, env);
+
+  let output = "";
+  const append = (chunk: Buffer | string) => {
+    output += chunk.toString();
+    if (output.length > MAX_OUTPUT_CHARS) output = output.slice(-MAX_OUTPUT_CHARS);
+  };
+
+  try {
+    return await new Promise<VerifyResult>((resolvePromise) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+      } catch (e) {
+        resolvePromise({
+          ok: false, exitCode: null, signal: null, timedOut: false,
+          output: e instanceof Error ? e.message : String(e), durationMs: Date.now() - started,
+        });
+        return;
+      }
+      let timedOut = false;
+      let killTimer: NodeJS.Timeout | undefined;
+      const killGroup = (sig: NodeJS.Signals) => {
+        if (child.pid === undefined) return;
+        try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } }
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killGroup("SIGTERM");
+        killTimer = setTimeout(() => killGroup("SIGKILL"), 2000);
+        killTimer.unref();
+      }, input.timeoutMs);
+      timer.unref();
+      child.stdout?.on("data", append);
+      child.stderr?.on("data", append);
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        append(e.message);
+        resolvePromise({
+          ok: false, exitCode: null, signal: null, timedOut, output: output.trim(), durationMs: Date.now() - started,
+        });
+      });
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        resolvePromise({
+          ok: !timedOut && code === 0 && signal === null,
+          exitCode: code,
+          signal,
+          timedOut,
+          output: output.trim(),
+          durationMs: Date.now() - started,
+        });
+      });
+    });
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/** True when this platform has a sandbox executable runVerification can use. */
+export function verifySandboxAvailable(): boolean {
+  if (process.platform === "darwin") return existsSync("/usr/bin/sandbox-exec");
+  if (process.platform === "linux") {
+    if (["/usr/bin/bwrap", "/bin/bwrap"].some((p) => existsSync(p))) return true;
+    try { return spawnSync("bwrap", ["--version"], { stdio: "ignore" }).status === 0; } catch { return false; }
+  }
+  return false;
+}

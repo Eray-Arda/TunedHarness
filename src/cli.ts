@@ -8,7 +8,7 @@ import { parse, stringify } from "smol-toml";
 import { DEFAULT_CONFIG_YAML, loadConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
-import { type Job, JobManager, jobsDir, readJob } from "./jobs.js";
+import { type Job, JobManager, assertJobOwned, isValidJobId, jobsDir, readJob } from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, setMode, type Mode } from "./state.js";
 
@@ -139,7 +139,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   applyCodexPermissions(root, mode);
 
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
-  out("Claude Code: registered in .mcp.json (command 'harness-mcp'; run `npm link` in the TunedHarness checkout so it is on PATH).");
+  out("Claude Code: registered in .mcp.json (command 'harness-mcp'; run `npm run install:copy` in the TunedHarness checkout so it is on PATH).");
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml.");
   await probeModels(out);
 }
@@ -253,8 +253,10 @@ export function renderEvent(ev: any): string[] {
 
 export async function logsCmd(cwd: string, jobId: string, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
+  if (!isValidJobId(jobId)) throw new HarnessError("NO_SUCH_JOB", `No job '${jobId}'.`);
   const dir = join(jobsDir(root), jobId);
   if (!existsSync(join(dir, "job.json"))) throw new HarnessError("NO_SUCH_JOB", `No job '${jobId}'.`);
+  assertJobOwned(root, readJob(dir));
   const file = join(dir, "stream.jsonl");
   if (!existsSync(file)) {
     out(`No stream log for ${jobId} (job has not produced output yet).`);
@@ -296,6 +298,12 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean }, out: Out =
     const dir = join(base, e.name);
     let job: Job;
     try { job = readJob(dir); } catch { continue; }
+    try {
+      assertJobOwned(root, job);
+    } catch (e) {
+      out(`Kept ${job.id}: ${(e as Error).message}`);
+      continue;
+    }
     if (!states.includes(job.state)) continue;
     const what: string[] = [];
     if (existsSync(job.worktree)) {

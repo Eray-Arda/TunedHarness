@@ -34,6 +34,7 @@ describe("loadConfig", () => {
     expect(Object.keys(cfg.profiles)).toEqual(["go-deepseek"]);
     expect(cfg.profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
     expect(cfg.worktree).toEqual({ link: [] });
+    expect(cfg.helper).toMatchObject({ timeoutMinutes: 30, allowedDomains: [], web: true, allowLocalBinding: false });
   });
 
   it("missing file", () => {
@@ -52,6 +53,14 @@ describe("loadConfig", () => {
 
   it("custom without tokenEnv", () => {
     write("roles:\n  coder: { profile: c }\nprofiles:\n  c: { backend: custom, model: m, baseUrl: 'http://x' }\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+  });
+
+  it("parses verify.command with a default timeout and rejects an empty command", () => {
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n");
+    const cfg = loadConfig(repo);
+    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10 });
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: ''\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
 

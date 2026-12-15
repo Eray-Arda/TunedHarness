@@ -6,6 +6,7 @@ import { loadConfig, resolveRole } from "./config.js";
 import { prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
+import { runVerification } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
 
@@ -41,6 +42,13 @@ function commitLeftoversQuietly(worktree: string): void {
   try {
     commitLeftovers(worktree);
   } catch { /* keep the original error */ }
+}
+
+function tailLines(text: string, maxLines: number): string {
+  if (!text) return "";
+  const lines = text.replace(/\r\n/g, "\n").trimEnd().split("\n");
+  if (lines.length === 1 && lines[0] === "") return "";
+  return lines.slice(-maxLines).join("\n");
 }
 
 function lastStderrLines(file: string, maxLines: number): string {
@@ -88,6 +96,7 @@ async function main(): Promise<void> {
     const repoRoot = dirname(dirname(dirname(jobDir)));
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
+    const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
     prepareWorktree(repoRoot, job.worktree, cfg.worktree);
     // Linked paths (e.g. node_modules) are symlinks into the main tree; never auto-commit them.
     if (cfg.worktree.link.length > 0) {
@@ -105,7 +114,7 @@ async function main(): Promise<void> {
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,
-      helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
+      helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
     });
 
     const streamFile = join(jobDir, "stream.jsonl");
@@ -117,6 +126,22 @@ async function main(): Promise<void> {
       cwd: job.worktree,
       env: launch.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    });
+    if (child.pid !== undefined) {
+      patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid } : null));
+    }
+    const killHelper = (sig: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* already gone */ } }
+    };
+    let stopping = false;
+    process.on("SIGTERM", () => {
+      if (stopping) return;
+      stopping = true;
+      killHelper("SIGTERM");
+      const t = setTimeout(() => { killHelper("SIGKILL"); process.exit(143); }, 1500);
+      t.unref();
     });
 
     let summary: string | undefined;
@@ -137,10 +162,8 @@ async function main(): Promise<void> {
     let killTimer: NodeJS.Timeout | undefined;
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      try { child.kill("SIGTERM"); } catch { /* already gone */ }
-      killTimer = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch { /* already gone */ }
-      }, 5000);
+      killHelper("SIGTERM");
+      killTimer = setTimeout(() => killHelper("SIGKILL"), 5000);
       killTimer.unref();
     }, timeoutMs);
     timeoutTimer.unref();
@@ -155,7 +178,7 @@ async function main(): Promise<void> {
       if (ev.type === "system" && ev.subtype === "init" && typeof ev.permissionMode === "string"
         && ev.permissionMode !== "bypassPermissions") {
         wrongMode = ev.permissionMode;
-        child.kill("SIGTERM");
+        killHelper("SIGTERM");
       }
       if (ev.type === "result") {
         if (Array.isArray(ev.permission_denials)) permissionDenials = ev.permission_denials.length;
@@ -243,7 +266,42 @@ async function main(): Promise<void> {
         finish({ ...base, state: "failed", exitCode: 0, error: `could not commit leftover changes: ${(e as Error).message}` });
         return;
       }
-      finish({ ...base, state: "done", exitCode: 0 });
+      let verification: Job["verification"];
+      if (cfg.verify && !cfg.roles[job.role].readOnly) {
+        const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
+        if (head !== job.baseRef) {
+          const v = await runVerification({
+            command: cfg.verify.command,
+            cwd: job.worktree,
+            timeoutMs: cfg.verify.timeoutMinutes * 60_000,
+            env: process.env,
+            secretEnvNames: Object.values(cfg.profiles)
+              .map((p) => p.tokenEnv)
+              .filter((n): n is string => !!n),
+          });
+          const outputTail = tailLines(v.output, 20);
+          verification = {
+            command: cfg.verify.command,
+            ok: v.ok,
+            ...(v.exitCode !== null ? { exitCode: v.exitCode } : {}),
+            ...(v.signal ? { signal: v.signal } : {}),
+            ...(v.timedOut ? { timedOut: true } : {}),
+            durationMs: v.durationMs,
+            ...(outputTail ? { outputTail } : {}),
+          };
+          if (!v.ok) {
+            const reason = v.timedOut
+              ? `verification timed out after ${cfg.verify.timeoutMinutes} minutes`
+              : v.exitCode !== null
+                ? `verification failed (exit ${v.exitCode})`
+                : `verification failed (${v.signal ?? "error"})`;
+            const msg = `${reason}: ${cfg.verify.command}` + (outputTail ? `\n${outputTail}` : "");
+            finish({ ...base, verification, state: "failed", exitCode: 0, error: msg.slice(0, MAX_ERROR_CHARS) });
+            return;
+          }
+        }
+      }
+      finish({ ...base, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
     } else {
       commitLeftoversQuietly(job.worktree);
       const baseError = code !== null

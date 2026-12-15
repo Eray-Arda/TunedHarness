@@ -25,6 +25,7 @@ The roles below are the usual ones. Roles are whatever `.harness/config.yaml` de
 - `explorer`: reading, searching, summarising code. Read-only questions.
 - `coder`: making changes in a worktree.
 - `reviewer`: a second look at a branch or diff.
+- A role with `readOnly: true` cannot edit files or write via Bash; it only reports findings.
 
 Use `get_mode` to check the current mode.
 In supervised mode, present your plan and wait for the user's go-ahead
@@ -41,9 +42,14 @@ before the first dispatch. In autonomous mode you may proceed directly.
 5. If a result is weak, wrong or incomplete, do not patch around it:
    to continue or correct the job, dispatch again with `baseRef: "harness/<jobId>"`
    and sharper instructions naming what was missing, rather than starting over.
+   A job failed by the configured `verify.command` includes the failing output in
+   `result.error`; fix it with a follow-up job on that branch.
 6. If `result` or `merge` reports `noChanges: true`, the helper committed nothing new;
    check the job's summary and do not expect a merge commit.
-7. After merging, run the project's tests yourself and check they pass.
+7. After merging, run the project's tests yourself and check they pass. If
+   `.harness/config.yaml` sets `verify.command`, the runner already ran it in a
+   sandbox after the helper committed and only `done` jobs can merge, but still
+   check anything the diff touched.
 8. Use `cancel` for jobs that are no longer needed.
 
 ## Rules

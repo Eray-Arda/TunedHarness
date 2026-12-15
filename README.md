@@ -10,15 +10,18 @@ Full design: `docs/superpowers/specs/2026-12-15-tuned-harness-design.md`. Spike 
 
 ## Requirements
 
-Node >= 22, git, the `claude` CLI (helpers always run `claude -p`), and for the Codex host the `codex` CLI. An OpenCode Go key if you use the `opencode-go` backend.
+Node >= 22, git, the `claude` CLI (helpers always run `claude -p`; Claude Code >= 2.1.314 is recommended for the file-confinement settings), and for the Codex host the `codex` CLI. An OpenCode Go key if you use the `opencode-go` backend.
 
 ## Install
 
 ```sh
-npm i && npm run build && npm link
+npm i
+npm run install:copy
 ```
 
-`npm link` puts `harness`, `harness-mcp`, `harness-confine-hook` and `harness-runner` on your PATH. The project's `.mcp.json` launches `harness-mcp` by name, so it must be on PATH for the host that starts it.
+`npm run install:copy` builds the package, packs it and installs the packed copy globally, putting `harness`, `harness-mcp`, `harness-confine-hook` and `harness-runner` on your PATH. A packed copy is isolated: later `npm run build` or `npm test` runs in this checkout do not change the harness that running projects use.
+
+For active harness development you can instead use `npm link`, which points the global `harness*` binaries straight at this checkout. Be aware that every project then runs this exact code, so a rebuild changes the harness under all of them at once (each MCP server reports a `stale` warning until reconnected). The project's `.mcp.json` launches `harness-mcp` by name, so it must be on PATH for the host that starts it.
 
 Put your OpenCode Go key in your shell profile (never in a file in a repo):
 
@@ -101,13 +104,18 @@ helper:                     # limits and confinement for every helper
   # maxTurns: 60            # cap on agentic turns; unset means no cap
   allowedDomains: []        # hosts sandboxed Bash may reach; empty means no network
   web: true                 # WebFetch and WebSearch; false keeps helpers offline
+  allowLocalBinding: false  # true lets sandboxed Bash use localhost (dev servers/tests)
+verify:                     # optional sandboxed check after a helper commits changes
+  command: npm test         # a failing/timed-out check fails the job
+  timeoutMinutes: 10
 worktree:
   setup: npm ci             # optional; run via `sh -c` inside each new worktree
   link: [node_modules, .env]  # optional; gitignored paths symlinked from the main tree
 ```
 
-- **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles. `readOnly: true` (default `false`) disallows Edit/Write/MultiEdit/NotebookEdit and tells the helper only to report findings.
-- **helper** defaults: `timeoutMinutes` 30; `maxTurns` unset (no cap); `allowedDomains` `[]` (no network; matching is a strict allowlist); `web` `true` (set `false` to disallow WebFetch and WebSearch).
+- **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles. `readOnly: true` (default `false`) disallows Edit/Write/MultiEdit/NotebookEdit, blocks sandboxed Bash writes to the worktree too, and tells the helper only to report findings.
+- **helper** defaults: `timeoutMinutes` 30; `maxTurns` unset (no cap); `allowedDomains` `[]` (no network; matching is a strict allowlist); `web` `true` (set `false` to disallow WebFetch and WebSearch); `allowLocalBinding` `false` (set `true` if helpers need to bind or connect to localhost, e.g. running web tests or a dev server).
+- **verify** is optional: when set, after a helper succeeds and commits changes (and the role is not `readOnly`), the runner runs `command` via `sh -c` in the worktree inside an OS sandbox (no external network, localhost allowed so web tests can bind; writes only the worktree and a private temp dir, sensitive paths under `$HOME` unreadable, credential variables removed from its environment). On success the result is recorded as `job.verification`; on failure/timeout the job becomes `failed` with `verification failed`/`verification timed out`, the exit code and the output tail in `error`, so only verified `done` jobs can merge. Requires `/usr/bin/sandbox-exec` on macOS or `bwrap` on Linux; `verifySandboxAvailable()` reports support.
 - **worktree.link** symlinks existing paths from the main tree and adds them to the shared `info/exclude` (e.g. `node_modules`), so helpers' leftover auto-commits do not include them.
 - **backends**:
   - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
@@ -120,25 +128,25 @@ worktree:
 
 ## How helpers run and what confines them
 
-Each job: create worktree `.harness/worktrees/<id>` on branch `harness/<id>` from `baseRef` (default `HEAD`), run `worktree.setup`, then run a detached `claude -p ... --permission-mode bypassPermissions` with cwd set to the worktree. Job state lives in `.harness/jobs/<id>/job.json` (plus `stream.jsonl` and `stderr.log`), so jobs survive host restarts and both hosts see the same jobs. Helpers auto-commit leftovers (best-effort on failure and timeout too). The runner fails a job whose helper starts in a permission mode other than `bypassPermissions`, or that runs longer than `helper.timeoutMinutes` (SIGTERM, then SIGKILL after 5 s).
+Each job: create worktree `.harness/worktrees/<id>` on branch `harness/<id>` from `baseRef` (default `HEAD`), run `worktree.setup`, then run a detached `claude -p ... --permission-mode bypassPermissions` with cwd set to the worktree. The helper is a detached process group; timeouts and cancellation signal the whole group so grandchildren cannot hold the output pipe open. Job state lives in `.harness/jobs/<id>/job.json` (plus `stream.jsonl` and `stderr.log`), so jobs survive host restarts and both hosts see the same jobs. Helpers auto-commit leftovers (best-effort on failure and timeout too). The runner fails a job whose helper starts in a permission mode other than `bypassPermissions`, runs longer than `helper.timeoutMinutes` (SIGTERM, then SIGKILL after 5 s), or fails the configured `verify.command`.
 
-`result` returns the job's summary, diff stat and branch commits. Jobs record token counts (`input`/`output`/`cacheRead`), a cost only when Claude Code knows the model's price (`costUsd` is omitted when `modelUsage` reports `costBasis: "unknown"`), and `permissionDenials` (tool calls the helper was refused) when above zero; `result` also reports `noChanges: true` for a finished job whose branch has no commits. `harness status` shows tokens and cost per job.
+`result` returns the job's summary, diff stat, branch commits and `verification` when configured. Jobs record token counts (`input`/`output`/`cacheRead`), a cost only when Claude Code knows the model's price (`costUsd` is omitted when `modelUsage` reports `costBasis: "unknown"`), and `permissionDenials` (tool calls the helper was refused) when above zero; `result` also reports `noChanges: true` for a finished job whose branch has no commits. `harness status` shows tokens and cost per job.
 
 `merge` accepts only a `done` job. In the helper's worktree, uncommitted or untracked files refuse with `WORKTREE_DIRTY`. In the main tree, tracked uncommitted changes refuse with `DIRTY` and list the files; untracked files do not block a merge. If the branch has no new commits, the worktree is removed, the job becomes `merged`, and the response is `ok: true` with `noChanges: true`. On conflict the merge is aborted, the main tree is reset to its previous state, the conflicting files are listed, and a `hint` suggests dispatching a coder job with `baseRef` set to the job's branch to merge current `HEAD`, resolve the conflicts so both changes work, run the project's tests and commit, then merge that new job. After a successful merge the worktree is removed; the branch stays until `harness clean`.
 
 Helpers run with `bypassPermissions`, which is only acceptable because of these confinement layers:
 
 1. No MCP servers: `--strict-mcp-config` with none configured, and `harness-mcp` refuses to serve when `HARNESS_WORKTREE` is set (so the project's `.mcp.json` cannot leak tools into a helper). `--disallowedTools` removes `Task`, `Agent`, `Workflow`, `SendMessage`, `ListAgents`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `EnterWorktree`, `ExitWorktree`, `DesignSync`, `Monitor` and `Skill(orchestrate)`, plus WebFetch/WebSearch unless `helper.web` is true, and Edit/Write/MultiEdit/NotebookEdit for a `readOnly` role.
-2. A `PreToolUse` hook (`harness-confine-hook`) denies Edit/Write/MultiEdit/NotebookEdit whose path resolves outside the worktree.
-3. Claude Code's OS sandbox for Bash (`failIfUnavailable`, no unsandboxed retry), whose default write scope is the worktree plus temp dirs. Shell network access is blocked except for `helper.allowedDomains` (strict allowlist; empty means none), and credential variables (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY` and the profile's `tokenEnv`) are denied to shell commands.
-4. The runner kills and fails a helper whose startup event reports any permission mode other than `bypassPermissions`; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is also scrubbed from the helper's environment because it can silently drop a helper out of that mode.
+2. Helper settings set `permissions.blockReadsOutsideWorkingDirectories` and `permissions.blockWritesOutsideWorkingDirectories`, so Claude Code's Read/Grep/Glob/LSP and Edit/Write tools refuse paths outside the worktree even in `bypassPermissions` (and sandboxed Bash cannot read `$HOME` roots). A `PreToolUse` hook (`harness-confine-hook`) also denies Edit/Write/MultiEdit/NotebookEdit outside the worktree (including symlink escapes) as a fallback.
+3. Claude Code's OS sandbox for Bash (`failIfUnavailable`, no unsandboxed retry), whose default write scope is the worktree plus temp dirs. Shell network access is blocked except for `helper.allowedDomains` (strict allowlist; empty means none), and credential variables (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY` and the profile's `tokenEnv`) are denied to shell commands. `sandbox.filesystem.denyWrite` blocks helpers from changing the shared `.git/hooks`, `.git/config` and `.git/info/exclude` (so git commits still work but cannot plant hooks or rewrite git config), and for a `readOnly` role it blocks shell writes to the worktree too.
+4. The runner kills and fails a helper whose startup event reports any permission mode other than `bypassPermissions`, and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is scrubbed from the helper's environment because it can silently drop a helper out of that mode.
 
 Limits you should know:
 
 - The hook is POSIX-oriented (path resolution assumes POSIX paths) and checks paths at call time, so there is a theoretical TOCTOU window (for example a symlink swapped between check and write).
 - The sandbox allows writes to temp dirs by design, and Claude Code documents sandboxing as not a hard security boundary. This stops an accidental or confused helper, not a determined attacker. The API token is in the helper's process environment (it must be, to authenticate), but it is hidden from the helper's shell commands by the sandbox credential deny list.
-- Worktrees share the main repo's `.git` directory, so a helper can write there (hooks, `.git/config`). v1 trusts helpers with this; review diffs and do not run helpers on repos where that matters.
-- The hook runs outside the sandbox with your user's access; it ships with this package, so only run it from a build you trust.
+- Worktrees share the main repo's `.git` directory. Hooks, config and `info/exclude` are denied writes, but a helper can still write git objects/refs (needed to commit) and other `.git` files; v1 trusts helpers with that, so review diffs and do not run helpers on repos where that matters.
+- The hook runs outside the sandbox with your user's access; it ships with this package, so only run it from a build you trust. The verify command runs in an OS sandbox with no external network (localhost is allowed for tests) and writes limited to the worktree and a private temp dir, but like Claude's sandbox this is not a hard security boundary.
 
 ## Troubleshooting
 
@@ -148,14 +156,16 @@ From the spike (`spike/FINDINGS.md`):
 - **No onboarding or trust prompt blocks a helper**: a fresh `CLAUDE_CONFIG_DIR` works headless; nothing needs pre-seeding.
 - **`unrecognized_model` line in helper stderr**: harmless telemetry. The helper settings pin every Claude model alias to the profile's model.
 - **Confinement tests in temp dirs are not blocked**: the sandbox allows temp dirs. Test under `$HOME`.
+- **A helper's Bash command fails with `listen EPERM` / cannot bind localhost**: set `helper.allowLocalBinding: true` (helpers' sandbox blocks localhost by default; the `verify` sandbox already allows localhost).
 
 Other:
 
-- **`harness-mcp: command not found` in the host**: run `npm link`, or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
+- **`harness-mcp: command not found` in the host**: run `npm run install:copy` (or `npm link` for development), or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
 - **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not in the environment of the process that started the server. Hosts start the server from their own environment: start the host from a shell that has the variable. Codex in particular passes a restricted environment to MCP servers (see Smoke test); `harness init` writes `env_vars = ["OPENCODE_API_KEY", "HARNESS_HOME", ...]` (variable names only, never values) and `tool_timeout_sec = 660` under `[mcp_servers.harness]` in `.codex/config.toml`, so Codex forwards those variables from its own environment and does not cut `wait` off at its 60 s default. It also adds the `tokenEnv` of every custom profile; after adding a custom profile, re-run `harness init`. Existing `env_vars` entries are kept.
 - **Server in a non-git directory or a repo with no commits**: exits with a clear message; run it from a repo with at least one commit.
 - **`stale` warning in tool responses**: the harness was rebuilt after this server started, so it still runs the old code. Reconnect the server (in Claude Code: `/mcp`, `harness`, Reconnect).
-- **A rebuild changes every project at once**: if you installed the harness with `npm link`, all projects run the same checkout. `npm run build` or `npm test` in the harness checkout changes the running harness in every project at once (and triggers the `stale` warning until each server reconnects).
+- **A rebuild changes every project at once**: if you installed the harness with `npm link`, all projects run the same checkout. `npm run build` or `npm test` in the harness checkout changes the running harness in every project at once (and triggers the `stale` warning until each server reconnects). Prefer `npm run install:copy` for normal use.
+- **A helper job fails with `verification failed` / `verification timed out`**: the error contains the command output tail (also in `job.verification.outputTail`). Fix the branch with a follow-up job (`baseRef: "harness/<jobId>"`), then merge it. `verify` needs `/usr/bin/sandbox-exec` (macOS) or `bwrap` (Linux).
 - **Tools that write caches into the parent `node_modules` (e.g. vite/vitest) are denied in a worktree**: use `worktree.setup` or `worktree.link` (for example `node_modules`), or run vitest with `--configLoader runner`.
 - **Merge refused DIRTY**: commit or stash tracked changes in the main tree, then retry. Untracked files do not block a merge.
 - **Merge refused CONFLICT**: follow the returned `hint` (dispatch a coder job on the job's branch, resolve, test and commit, then merge that job).
@@ -163,6 +173,8 @@ Other:
 - **A job seems stuck**: `harness status`, `harness logs <id>`, or ask the orchestrator to `cancel` it.
 
 ## Smoke test
+
+Run the real-`claude` smoke test with `npm run smoke` (needs `OPENCODE_API_KEY`, `claude` on PATH or `HARNESS_CLAUDE_BIN`, and a few minutes). It creates a throwaway repo under `$HOME`, dispatches one tiny helper job via `JobManager`, and checks that the helper edited and committed a file, merged cleanly, could not reach the network from Bash, could not see the API key in Bash, and could not read a canary file outside its worktree. On failure it keeps the throwaway repo and prints its path for inspection (`--keep` keeps it on success too).
 
 Run 2026-12-15 on macOS with `claude` 2.1.310 and `codex-cli` 0.175.0, in a throwaway repo under `$HOME` (not a temp dir, so confinement is observable). Binaries were reached through a scratch bin dir on PATH, `HARNESS_HOME` pointed at a scratch dir, and nothing global was installed or edited.
 

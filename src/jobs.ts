@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
@@ -23,6 +23,8 @@ export interface Job {
   worktree: string;
   state: JobState;
   pid?: number;
+  /** Process id of the current helper (a detached process group leader). */
+  helperPid?: number;
   exitCode?: number;
   error?: string;
   createdAt: string;
@@ -34,6 +36,16 @@ export interface Job {
   tokens?: { input: number; output: number; cacheRead: number };
   /** Tool calls the helper was refused; above zero, its work is probably incomplete. */
   permissionDenials?: number;
+  /** Result of the configured sandboxed verification command, when one ran. */
+  verification?: {
+    command: string;
+    ok: boolean;
+    exitCode?: number;
+    signal?: string;
+    timedOut?: boolean;
+    durationMs?: number;
+    outputTail?: string;
+  };
 }
 
 const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];
@@ -42,6 +54,23 @@ const NO_PID_GRACE_MS = 15_000;
 
 export function jobsDir(repoRoot: string): string {
   return join(repoRoot, ".harness", "jobs");
+}
+
+const JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+export function isValidJobId(id: string): boolean {
+  return JOB_ID_RE.test(id);
+}
+
+/** Guard against a tampered job.json pointing at paths or branches outside this job. */
+export function assertJobOwned(repoRoot: string, job: Job): void {
+  const expectedWorktree = resolve(repoRoot, ".harness", "worktrees", job.id);
+  if (!isValidJobId(job.id) || job.branch !== `harness/${job.id}` || resolve(job.worktree) !== expectedWorktree) {
+    throw new HarnessError(
+      "BAD_JOB",
+      `Job record ${job.id} is an invalid job record: worktree or branch does not belong to this repo's .harness/worktrees/${job.id}.`,
+    );
+  }
 }
 
 export function readJob(jobDir: string): Job {
@@ -223,11 +252,14 @@ export class JobManager {
   }
 
   private get(id: string): Job {
+    if (!isValidJobId(id)) throw new HarnessError("NO_SUCH_JOB", `No job '${id}'.`);
     const dir = this.dir(id);
     if (!existsSync(join(dir, "job.json"))) {
       throw new HarnessError("NO_SUCH_JOB", `No job '${id}'.`);
     }
-    return readJob(dir);
+    const job = readJob(dir);
+    assertJobOwned(this.repoRoot, job);
+    return job;
   }
 
   async wait(ids: string[], timeoutSec: number): Promise<{ jobs: Job[]; timedOut: boolean }> {
@@ -325,10 +357,17 @@ export class JobManager {
     return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
       const job = this.get(id);
       if (job.state !== "queued" && job.state !== "running") return job;
-      if (job.pid !== undefined && isRunnerPid(job.pid)) {
-        // The runner leads its own process group and the helper is in it: kill both.
+      const runnerOk = job.pid !== undefined && isRunnerPid(job.pid);
+      if (runnerOk) {
+        // The runner leads its own process group; its SIGTERM handler also stops the helper group.
         // (Skipped when the pid was recycled by an unrelated process.)
-        try { process.kill(-job.pid, "SIGTERM"); } catch { /* already gone */ }
+        try { process.kill(-job.pid!, "SIGTERM"); } catch { /* already gone */ }
+      }
+      if (job.helperPid !== undefined && (runnerOk || job.pid === undefined) && pidAlive(job.helperPid)) {
+        // The helper is the leader of its own detached group; stop it even if the runner is slow to react.
+        try { process.kill(-job.helperPid, "SIGTERM"); } catch {
+          try { process.kill(job.helperPid, "SIGTERM"); } catch { /* already gone */ }
+        }
       }
       return patchJob(this.dir(id), (j) =>
         j.state === "queued" || j.state === "running"
