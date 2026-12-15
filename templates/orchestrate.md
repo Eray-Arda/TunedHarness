@@ -73,11 +73,13 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    `inheritedCommits` still merges its dependencies' work.)
 7. With `verify.command` configured, each branch was verified before it could be `done`, and `merge`
    runs the command again on the predicted merge result before merging (it can take up to
-   `verify.timeoutMinutes`); a failure is refused as `VERIFY_FAILED` and nothing lands. (With
-   `verify.preMerge: false` it runs after the merge instead: if `verification.ok` is false the
-   merge is in place and the job is merged, so `followUp` is unavailable; dispatch a new coder job
-   to fix forward, or call `revert`.) After merging, run the project's tests yourself and check
-   they pass.
+   `verify.timeoutMinutes`); a failure is refused as `VERIFY_FAILED` and nothing lands. Passing
+   results are cached by command + git tree, so a clean tree already verified (e.g. by the helper
+   job or a dry run) returns `cached: true` without re-running (`verify.cache: false` disables
+   this). (With `verify.preMerge: false` it runs after the merge instead: if `verification.ok` is
+   false the merge is in place and the job is merged, so `followUp` is unavailable; dispatch a new
+   coder job to fix forward, or call `revert`.) After merging, run the project's tests yourself and
+   check they pass.
 8. `revert` undoes a merged job with a new `git revert` commit; it refuses with a `reason` when it
    cannot (not merged, already reverted, no merge commit, not in HEAD, dirty tree, conflict).
    To land that work again, dispatch from `baseRef: "harness/<jobId>"` after reverting the revert.
