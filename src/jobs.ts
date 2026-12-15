@@ -498,14 +498,23 @@ export class JobManager {
     const planned = { path: join(this.repoRoot, ".harness", "worktrees", id), branch: `harness/${id}` };
     const wt = dependsOn.length > 0 ? planned : createWorktree(this.repoRoot, id, baseRef);
     const dir = this.dir(id);
-    mkdirSync(dir, { recursive: true });
     const job: Job = {
       id, role: i.role, profileName, model: profile.model, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
       ...(dependsOn.length > 0 && dependsOnMode === "merged" ? { dependsOnMode } : {}),
     };
-    writeJobFile(dir, job);
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeJobFile(dir, job);
+    } catch (e) {
+      // Nothing tracks this worktree without a job record, so roll it back instead of orphaning it.
+      if (dependsOn.length === 0) {
+        try { removeWorktree(this.repoRoot, wt.path); } catch { /* best effort */ }
+        try { deleteBranch(this.repoRoot, wt.branch); } catch { /* best effort */ }
+      }
+      throw e;
+    }
     this.tick();
     const now = readJob(dir);
     let queuePosition: number | undefined;

@@ -1,9 +1,16 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { ALWAYS_ALLOWED, HARNESS_TOOLS, type Mode } from "./state.js";
 
 const PREFIX = "mcp__harness__";
+
+/** Write via a temp file and rename so a crash never leaves a truncated settings file. */
+function writeAtomic(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, file);
+}
 
 function readJson(file: string): Record<string, any> {
   try {
@@ -26,7 +33,7 @@ export function applyClaudePermissions(repoRoot: string, mode: Mode): void {
   const tools = mode === "autonomous" ? HARNESS_TOOLS : ALWAYS_ALLOWED;
   permissions.allow = [...kept, ...tools.map((t) => PREFIX + t)];
   mkdirSync(dir, { recursive: true });
-  writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
+  writeAtomic(file, JSON.stringify(settings, null, 2) + "\n");
 }
 
 /**
@@ -54,6 +61,6 @@ export function applyCodexPermissions(repoRoot: string, mode: Mode): { perTool: 
     HARNESS_TOOLS.map((t) => [t, { approval_mode: approved.has(t) ? "approve" : "prompt" }]),
   );
   mkdirSync(dir, { recursive: true });
-  writeFileSync(file, stringify(cfg) + "\n");
+  writeAtomic(file, stringify(cfg) + "\n");
   return { perTool: true };
 }

@@ -3,6 +3,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
+import { HarnessError } from "./errors.js";
 
 const GIVE_UP_MS = 90_000;
 
@@ -110,7 +111,7 @@ export async function withLock<T>(file: string, fn: () => T | Promise<T>, giveUp
   mkdirSync(dirname(file), { recursive: true });
   const start = Date.now();
   while (!tryAcquireLock(file)) {
-    if (Date.now() - start > giveUpMs) throw new Error(`Timed out waiting for lock ${file}`);
+    if (Date.now() - start > giveUpMs) throw new HarnessError("LOCK_TIMEOUT", `Timed out waiting for lock ${file}`);
     await new Promise((r) => setTimeout(r, 25));
   }
   try {
@@ -126,7 +127,7 @@ export function withLockSync<T>(file: string, fn: () => T): T {
   const start = Date.now();
   const cell = new Int32Array(new SharedArrayBuffer(4));
   while (!tryAcquireLock(file)) {
-    if (Date.now() - start > GIVE_UP_MS) throw new Error(`Timed out waiting for lock ${file}`);
+    if (Date.now() - start > GIVE_UP_MS) throw new HarnessError("LOCK_TIMEOUT", `Timed out waiting for lock ${file}`);
     Atomics.wait(cell, 0, 0, 10);
   }
   try {
