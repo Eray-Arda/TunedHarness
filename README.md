@@ -55,9 +55,12 @@ harness mode [supervised|autonomous]   show or set the mode
 harness status                     list jobs, with a totals footer (states, tokens, cost)
 harness revert <jobId>             undo a merged job with git revert (a new commit)
 harness logs <jobId>               readable activity log of a job
+harness watch [--all] [--interval <ms>] [--once]   live view of helper jobs for a terminal panel beside the chat
 harness clean [--done] [--stale]   remove worktrees/branches/job dirs of merged, cancelled and failed jobs, plus unmerged done unless --done; --stale prunes stale state instead
 harness doctor                     check config, tokens, tool binaries, sandbox and host setup
 ```
+
+`watch` is read-only: it only reads job files and activity streams, and never changes job state.
 
 `clean` removes worktrees, branches and job dirs of merged, cancelled and failed jobs (running `worktree.teardown` inside each worktree first); without `--done` it also removes jobs that finished (`done`) but were not merged. With `--done` those unmerged `done` jobs are kept and only merged, cancelled and failed jobs are removed. Queued and running jobs are always kept. If a worktree or branch cannot be removed, the job record is kept so you can retry. `clean --stale` instead runs `JobManager.pruneStale()` once and prints what it removed: `git worktree prune`, leftover throwaway `.harness/worktrees/verify-*` worktrees (skipped while a live merge holds the merge lock), stale lock/temp files (`*.stale.*` and `*.tmp` older than one hour, and lock files whose owner pid is dead — never by age), and, when `worktree.retainDays` is set, old merged/cancelled/failed jobs (skipped while a live merge holds the merge lock). The same prune also runs deferred (fire-and-forget) when the MCP server starts. It is idempotent and safe next to a live runner; it never touches queued/running/`done` jobs.
 

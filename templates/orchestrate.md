@@ -56,7 +56,7 @@ before the first dispatch. In autonomous mode you may proceed directly.
 
 If the harness tools are not loaded (only listed as deferred tools), load them with the host's tool search first, e.g. in Claude Code `ToolSearch` with `select:mcp__harness__dispatch,mcp__harness__followUp,mcp__harness__status,mcp__harness__wait,mcp__harness__result,mcp__harness__diff,mcp__harness__merge,mcp__harness__revert,mcp__harness__cancel,mcp__harness__get_mode`.
 
-1. `dispatch` every independent task first (they run in parallel, up to the configured limit).
+1. `dispatch` every independent task first (they run in parallel, up to the configured limit). After the first dispatch, mention to the user that `harness watch` in a terminal panel beside the chat shows live helper activity.
 2. Call `wait` on the job ids; use `status` to check progress (queued jobs show `queuePosition`;
    `totals` sums states, tokens and cost; `logs` via CLI if needed). Running jobs carry
    `currentActivity` (last up to 5 helper tool actions, oldest first, e.g. `Edit src/foo.ts`) in

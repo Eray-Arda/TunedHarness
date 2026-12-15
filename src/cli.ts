@@ -12,6 +12,7 @@ import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir,
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, setMode, type Mode } from "./state.js";
 import { doctorCmd } from "./doctor.js";
+import { watchCmd } from "./watch.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -418,6 +419,15 @@ export function buildProgram(): Command {
     .option("--stale", "instead prune stale worktrees, locks and old jobs (worktree.retainDays); never touches queued, running or done jobs")
     .description("remove worktrees, branches and job dirs of finished jobs (merged, cancelled, failed); also unmerged done jobs unless --done is given. Queued and running jobs are kept.")
     .action((o: { done?: boolean; stale?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
+  p.command("watch").description("live view of helper jobs, meant for a terminal panel beside the chat")
+    .option("--all", "show every job, including merged, cancelled and old finished jobs")
+    .option("--interval <ms>", "refresh interval in milliseconds", "1000")
+    .option("--once", "print one plain frame and exit")
+    .action((o: { all?: boolean; interval?: string; once?: boolean }) => run(() => watchCmd(process.cwd(), {
+      all: o.all === true,
+      interval: o.interval !== undefined ? Number(o.interval) : undefined,
+      once: o.once === true,
+    })));
   p.command("doctor").description("check config, tokens, tools, sandbox and host setup")
     .action(() => run(async () => {
       const r = doctorCmd(process.cwd(), console.log);
