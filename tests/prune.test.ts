@@ -84,7 +84,11 @@ function deadPid(): number {
   return Number(execFileSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" }).trim());
 }
 
-const branches = (r: string) => git(r, "branch", "--list", "harness/*");
+const branches = (r: string): string[] =>
+  git(r, "branch", "--list", "harness/*")
+    .split("\n")
+    .map((l) => l.trim().replace(/^\*\s+/, ""))
+    .filter(Boolean);
 
 beforeEach(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
