@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
+  lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { harnessHome } from "./paths.js";
@@ -24,9 +24,60 @@ export function verifyCacheDir(repoRoot: string, env: NodeJS.ProcessEnv = proces
   return join(harnessHome(env), "verify-cache", repoKey(repoRoot));
 }
 
-/** Cache key: sha256 of the verify command string and the git tree sha. */
-export function verifyCacheKey(command: string, treeSha: string): string {
-  return createHash("sha256").update(command).update("\0").update(treeSha).digest("hex");
+/**
+ * Cache key: sha256 of the verify command string, the git tree sha and an optional fingerprint of the
+ * configured `worktree.link` paths. An empty fingerprint produces the legacy key.
+ */
+export function verifyCacheKey(command: string, treeSha: string, linkFingerprint = ""): string {
+  const hash = createHash("sha256").update(command).update("\0").update(treeSha);
+  if (linkFingerprint !== "") hash.update("\0").update(linkFingerprint);
+  return hash.digest("hex");
+}
+
+function isMissingError(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * Short fingerprint of the configured `worktree.link` paths relative to the main repo root: for each path,
+ * the mtimeMs+size of `<P>/.package-lock.json` when present, else the lstat mtimeMs (or "missing"), plus the
+ * realpath when P is a symlink. Empty for no paths; "unavailable" on any fs error. Never throws.
+ */
+export function verifyLinkFingerprint(repoRoot: string, linkPaths: string[]): string {
+  if (linkPaths.length === 0) return "";
+  try {
+    const parts: string[] = [];
+    for (const rel of linkPaths) {
+      const path = join(repoRoot, rel);
+      let entry: string;
+      let lockStat: ReturnType<typeof statSync> | undefined = undefined;
+      try {
+        lockStat = statSync(join(path, ".package-lock.json"));
+      } catch (e) {
+        if (!isMissingError(e)) return "unavailable";
+      }
+      if (lockStat) {
+        entry = `${rel}:lock:${lockStat.mtimeMs}:${lockStat.size}`;
+      } else {
+        try {
+          entry = `${rel}:lstat:${lstatSync(path).mtimeMs}`;
+        } catch (e) {
+          if (!isMissingError(e)) return "unavailable";
+          entry = `${rel}:missing`;
+        }
+      }
+      try {
+        if (lstatSync(path).isSymbolicLink()) entry += `:link:${realpathSync(path)}`;
+      } catch (e) {
+        if (!isMissingError(e)) return "unavailable";
+      }
+      parts.push(entry);
+    }
+    return parts.join("|");
+  } catch {
+    return "unavailable";
+  }
 }
 
 function git(cwd: string, args: string[]): string {
@@ -42,7 +93,11 @@ function git(cwd: string, args: string[]): string {
  * not a git worktree, detached from a HEAD tree, or any uncommitted change (untracked included,
  * gitignored files excluded by `git status --porcelain`). Never throws.
  */
-export function resolveVerifyCacheContext(cwd: string, command: string): VerifyCacheContext | undefined {
+export function resolveVerifyCacheContext(
+  cwd: string,
+  command: string,
+  linkPaths: string[] = [],
+): VerifyCacheContext | undefined {
   try {
     if (cwd.trim() === "") return undefined;
     if (git(cwd, ["status", "--porcelain"]).trim() !== "") return undefined;
@@ -52,7 +107,7 @@ export function resolveVerifyCacheContext(cwd: string, command: string): VerifyC
     if (!common) return undefined;
     const commonDir = isAbsolute(common) ? common : resolve(cwd, common);
     const repoRoot = dirname(commonDir);
-    const key = verifyCacheKey(command, treeSha);
+    const key = verifyCacheKey(command, treeSha, verifyLinkFingerprint(repoRoot, linkPaths));
     const file = join(verifyCacheDir(repoRoot), `${key}.json`);
     return { repoRoot, treeSha, command, key, file };
   } catch {

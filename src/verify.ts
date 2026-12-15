@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { HarnessConfig } from "./config.js";
+import { loadConfig, type HarnessConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
 
@@ -229,19 +229,29 @@ function replaceAllLiteral(text: string, needle: string, replacement: string): s
 
 /**
  * Run the configured `verify` command in `cwd` with the harness's usual environment and secret scrubbing.
- * Passing results are cached by command + git tree sha for clean worktrees; a hit does not spawn the sandbox
- * and returns the stored record with `cached: true`. `opts.run` overrides the sandboxed runner for tests.
+ * Passing results are cached by command + git tree sha + a fingerprint of the configured `worktree.link`
+ * paths for clean worktrees; a hit does not spawn the sandbox and returns the stored record with `cached: true`.
+ * `opts.run` overrides the sandboxed runner for tests; `opts.link` overrides the configured link list.
  */
 export async function runConfiguredVerification(
   verify: NonNullable<HarnessConfig["verify"]>,
   profiles: HarnessConfig["profiles"],
   cwd: string,
-  opts: { run?: typeof runVerification } = {},
+  opts: { run?: typeof runVerification; link?: string[] } = {},
 ): Promise<{ result: VerifyResult; record: VerificationRecord }> {
   let cacheCtx: ReturnType<typeof resolveVerifyCacheContext> = undefined;
   if (verify.cache !== false) {
     try {
-      cacheCtx = resolveVerifyCacheContext(cwd, verify.command);
+      const base = resolveVerifyCacheContext(cwd, verify.command);
+      let linkPaths = opts.link;
+      if (linkPaths === undefined && base) {
+        try {
+          linkPaths = loadConfig(base.repoRoot).worktree.link;
+        } catch { /* no usable config: no linked paths to fingerprint */ }
+      }
+      cacheCtx = linkPaths && linkPaths.length > 0
+        ? resolveVerifyCacheContext(cwd, verify.command, linkPaths)
+        : base;
     } catch { /* cache errors never affect verification */ }
   }
   if (cacheCtx) {
