@@ -121,6 +121,20 @@ export async function withLock<T>(file: string, fn: () => T | Promise<T>, giveUp
   }
 }
 
+/**
+ * Non-blocking synchronous variant: makes a single tryAcquireLock attempt, and either runs `fn` and
+ * releases the lock, or returns { ran: false } immediately without waiting.
+ */
+export function tryWithLockSync<T>(file: string, fn: () => T): { ran: true; value: T } | { ran: false } {
+  mkdirSync(dirname(file), { recursive: true });
+  if (!tryAcquireLock(file)) return { ran: false };
+  try {
+    return { ran: true, value: fn() };
+  } finally {
+    releaseLock(file);
+  }
+}
+
 /** Synchronous variant (busy-waits via Atomics.wait) for code paths that cannot be async. */
 export function withLockSync<T>(file: string, fn: () => T): T {
   mkdirSync(dirname(file), { recursive: true });
