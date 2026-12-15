@@ -286,7 +286,7 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" });
     expect(HELPER_PREAMBLE).toContain("helper, not the orchestrator");
     expect(HELPER_PREAMBLE).toContain("AGENTS.md or CLAUDE.md");
-    expect(HELPER_PREAMBLE).toMatch(/tests or checks/i);
+    expect(HELPER_PREAMBLE).toMatch(/types and tests/i);
     expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
     expect(disallowedOf(l).split(",")).not.toContain("Write");
   });
