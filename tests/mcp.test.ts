@@ -94,6 +94,11 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(desc("revert")).toMatch(/new commit/i);
     expect(desc("revert")).toMatch(/baseRef/);
     expect(desc("diff")).toMatch(/maxChars/);
+    expect(desc("diff")).toMatch(/inheritedFrom/);
+    expect(desc("result")).toMatch(/overlaps/);
+    expect(desc("result")).toMatch(/inheritedCommits/);
+    expect(desc("dispatch")).toMatch(/own work/);
+    expect(desc("merge")).toMatch(/its own job/);
     expect(desc("get_mode")).toMatch(/user/i);
     expect(desc("wait")).toMatch(/lastActivityAt/);
   });
@@ -233,6 +238,26 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(r.data.job.task).toBe(task);
     expect(r.data.job.summary).toBeTruthy();
     expect(r.data.commits.length).toBeGreaterThan(0);
+  });
+
+  it("result and diff show a dependent's own work; result names the model", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const a = (await call(client, "dispatch", { role: "coder", task: "a" })).data.jobId as string;
+    const b = (await call(client, "dispatch", { role: "coder", task: "b", dependsOn: [a] })).data.jobId as string;
+    await call(client, "wait", { jobIds: [b], timeoutSec: 25 });
+    const r = await call(client, "result", { jobId: b });
+    expect(r.data.job.model).toBeTruthy();
+    expect(r.data.commits).toHaveLength(1);
+    expect(r.data.inheritedCommits).toHaveLength(1);
+    const d = await call(client, "diff", { jobId: b });
+    expect(d.data.inheritedFrom).toEqual([a]);
+    expect(d.data.baseRef).toBe(r.data.job.ownBase);
+    expect(d.data.patch).toContain("out-2.txt");
+    expect(d.data.patch).not.toContain("out-1.txt");
+    const s = await call(client, "status", { jobId: b });
+    expect(s.data.jobs[0]).not.toHaveProperty("model");
+    expect(s.data.jobs[0]).not.toHaveProperty("ownBase");
   });
 
   it("followUp tool resumes a done job and returns the job's new state", async () => {

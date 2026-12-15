@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
 import { HarnessError } from "./errors.js";
 import {
-  addDetachedWorktree, branchCommits, branchDiff, branchExists, createWorktree, diffStat, dirtyFiles, hasNewCommits,
+  addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, diffStat, dirtyFiles, hasNewCommits,
   headSha, isInHead, linkWorktreePaths, mergeBranch, mergeCheck as predictMerge, pruneWorktrees, removeWorktree,
   revertCommit,
 } from "./git.js";
@@ -24,6 +24,13 @@ export interface Job {
   profileName: string;
   task: string;
   baseRef: string;
+  /** Model of the profile this job was dispatched with. */
+  model?: string;
+  /**
+   * HEAD right after the dependency branches were merged in, just before the helper's first run.
+   * Present only on jobs with `dependsOn`; `result` and `diff` measure the job's own work from here.
+   */
+  ownBase?: string;
   branch: string;
   worktree: string;
   state: JobState;
@@ -110,6 +117,8 @@ const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];
 const MAX_WAIT_SEC = 600;
 const MAX_DEPENDENCIES = 5;
 const NO_PID_GRACE_MS = 15_000;
+const MAX_OVERLAP_JOBS = 10;
+const MAX_OVERLAP_FILES = 20;
 
 export function jobsDir(repoRoot: string): string {
   return join(repoRoot, ".harness", "jobs");
@@ -278,7 +287,7 @@ export class JobManager {
     const dir = this.dir(id);
     mkdirSync(dir, { recursive: true });
     const job: Job = {
-      id, role: i.role, profileName, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
+      id, role: i.role, profileName, model: profile.model, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
     };
@@ -505,38 +514,77 @@ export class JobManager {
 
   result(id: string): {
     job: Job; diffStat: string; diffCommand: string; commits: string[];
+    inheritedCommits?: string[]; overlaps?: { jobId: string; state: JobState; files: string[] }[];
     mergeCheck?: { clean: boolean; conflicts: string[] }; noChanges?: true;
   } {
     this.tick();
     const job = this.get(id);
+    // A dependent's own work starts after its dependencies were merged in.
+    const base = job.ownBase ?? job.baseRef;
     let stat = "";
     try {
-      stat = diffStat(job.worktree, job.baseRef);
+      stat = diffStat(job.worktree, base);
     } catch { /* worktree removed (merged) */ }
-    const commits = branchCommits(this.repoRoot, job.baseRef, job.branch);
+    const commits = branchCommits(this.repoRoot, base, job.branch);
+    const inherited = job.ownBase ? branchCommits(this.repoRoot, job.baseRef, job.ownBase) : [];
     const noChanges = TERMINAL.includes(job.state) && commits.length === 0 ? true : undefined;
     const check = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
+    const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
     return {
-      job, diffStat: stat, diffCommand: `git diff ${job.baseRef}...${job.branch}`, commits,
+      job, diffStat: stat, diffCommand: `git diff ${base}...${job.branch}`, commits,
+      ...(inherited.length > 0 ? { inheritedCommits: inherited } : {}),
+      ...(overlaps.length > 0 ? { overlaps } : {}),
       ...(check ? { mergeCheck: check } : {}),
       ...(noChanges ? { noChanges: true as const } : {}),
     };
   }
 
-  /** The job's changes (`baseRef...branch`), read from the repo root so it works after the worktree is gone. */
+  /**
+   * Other done or running jobs with commits of their own that changed some of the same files as `job`
+   * (own changes only). Best effort: any git failure skips that job.
+   */
+  private overlapsFor(job: Job): { jobId: string; state: JobState; files: string[] }[] {
+    const out: { jobId: string; state: JobState; files: string[] }[] = [];
+    let mine: Set<string>;
+    try {
+      mine = new Set(changedFiles(this.repoRoot, job.ownBase ?? job.baseRef, job.branch));
+    } catch {
+      return out;
+    }
+    if (mine.size === 0) return out;
+    for (const other of this.listAll()) {
+      if (out.length >= MAX_OVERLAP_JOBS) break;
+      if (other.id === job.id || (other.state !== "done" && other.state !== "running")) continue;
+      try {
+        assertJobOwned(this.repoRoot, other);
+        const base = other.ownBase ?? other.baseRef;
+        if (!branchExists(this.repoRoot, other.branch)) continue;
+        const files = changedFiles(this.repoRoot, base, other.branch).filter((f) => mine.has(f));
+        if (files.length > 0) out.push({ jobId: other.id, state: other.state, files: files.slice(0, MAX_OVERLAP_FILES) });
+      } catch { /* skip this job */ }
+    }
+    return out;
+  }
+
+  /**
+   * The job's own changes (`<ownBase ?? baseRef>...branch`; `baseRef` in the result is the ref actually used),
+   * read from the repo root so it works after the worktree is gone.
+   */
   diff(id: string, opts: { maxChars?: number; path?: string } = {}): {
     jobId: string; baseRef: string; branch: string; files: string[]; patch: string;
-    truncated: boolean; totalChars: number; hint?: string;
+    truncated: boolean; totalChars: number; inheritedFrom?: string[]; hint?: string;
   } {
     const job = this.get(id);
     if (!branchExists(this.repoRoot, job.branch)) {
       throw new HarnessError("NO_BRANCH", `Branch '${job.branch}' of job '${id}' no longer exists, so its diff cannot be read.`);
     }
-    const { files, patch } = branchDiff(this.repoRoot, job.baseRef, job.branch, opts.path);
+    const base = job.ownBase ?? job.baseRef;
+    const { files, patch } = branchDiff(this.repoRoot, base, job.branch, opts.path);
     const max = Math.max(0, opts.maxChars ?? 60_000);
     const truncated = patch.length > max;
     return {
-      jobId: id, baseRef: job.baseRef, branch: job.branch, files,
+      jobId: id, baseRef: base, branch: job.branch, files,
+      ...(job.ownBase && job.dependsOn?.length ? { inheritedFrom: job.dependsOn } : {}),
       patch: truncated ? patch.slice(0, max) : patch, truncated, totalChars: patch.length,
       ...(truncated ? { hint: "Patch truncated: call diff again with `path` for single files or a larger maxChars." } : {}),
     };

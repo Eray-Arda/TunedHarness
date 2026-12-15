@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE:
-// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty.
+// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty | noop (commits nothing).
 // stall: emit init then hang silently. chatty: keep emitting events for ~3 s, then behave like ok.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
@@ -82,6 +82,9 @@ if (mode === "grandchild") {
   if (mode === "sleep-dirty") writeFileSync("partial-timeout.txt", `timed out work by ${id}\n`);
   emit({ type: "assistant", message: { content: [{ type: "text", text: "sleeping" }] } });
   setTimeout(() => process.exit(0), Number(process.env.FAKE_SLEEP_SEC ?? 30) * 1000);
+} else if (mode === "noop") {
+  emit({ type: "result", subtype: "success", result: "Nothing to do", usage });
+  process.exit(0);
 } else if (mode === "stall") {
   writeFileSync("partial-stall.txt", `stalled work by ${id}\n`);
   setInterval(() => {}, 1000);

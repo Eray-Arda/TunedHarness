@@ -291,6 +291,14 @@ describe("buildHelperLaunch", () => {
     expect(disallowedOf(l).split(",")).not.toContain("Write");
   });
 
+  it("both preambles say the sandbox has no network and not to report blocked access", () => {
+    for (const p of [HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE]) {
+      expect(p).toMatch(/no network by design/i);
+      expect(p).toMatch(/do not try to install packages or reach the network/i);
+      expect(p).toMatch(/do not mention blocked network access in the final summary unless it prevented the task/i);
+    }
+  });
+
   it("custom missing token names tokenEnv", () => {
     expect(() => build({ backend: "custom", model: "m", baseUrl: "https://x", tokenEnv: "MY_TOK" }, {})).toThrow(/MY_TOK/);
   });
