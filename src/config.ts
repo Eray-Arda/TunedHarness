@@ -42,6 +42,8 @@ export interface HarnessConfig {
     web: boolean;
     /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
     allowLocalBinding: boolean;
+    /** Extra MCP servers passed to every helper; env lists variable names whose values stay in the server's env. */
+    mcpServers: Record<string, { command: string; args?: string[]; env?: string[] }>;
   };
   /** Optional user command run when a helper job reaches done, failed or stalled. */
   notify?: NotifyConfig;
@@ -96,8 +98,25 @@ const configSchema = z.object({
       allowedDomains: z.array(z.string()).default([]),
       web: z.boolean().default(true),
       allowLocalBinding: z.boolean().default(false),
+      mcpServers: z
+        .record(
+          z.string(),
+          z.object({
+            command: z.string().trim().min(1),
+            args: z.array(z.string()).optional(),
+            env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).optional(),
+          }),
+        )
+        .default({}),
     })
-    .default({ timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false }),
+    .default({
+      timeoutMinutes: 30,
+      stallMinutes: 15,
+      allowedDomains: [],
+      web: true,
+      allowLocalBinding: false,
+      mcpServers: {},
+    }),
   profiles: z.record(z.string(), profileSchema).default({}),
   notify: z
     .object({
@@ -196,6 +215,11 @@ profiles:                   # how a helper is run
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch / WebSearch; false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
+#   mcpServers:             # extra MCP servers given to every helper; env lists variable NAMES (values stay out of the file)
+#     brave:                # tools appear to the helper as mcp__brave__*
+#       command: npx
+#       args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
+#       env: [BRAVE_API_KEY]
 # verify:                   # optional sandboxed check run after a helper commits changes
 #   command: npm test       # failure/timeout fails the job with the output tail
 #   timeoutMinutes: 10
