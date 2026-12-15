@@ -131,7 +131,7 @@ export function readTail(file: string, maxBytes = ACTIVITY_TAIL_BYTES): string |
  * (oldest first). Stops as soon as enough actions are found or `maxScanBytes` have been read.
  * Lines are carried across chunk boundaries as bytes and decoded only per complete line.
  */
-function scanRecentActions(fd: number, size: number, maxScanBytes: number): string[] {
+function scanRecentActions(fd: number, size: number, maxScanBytes: number, floor = 0): string[] {
   const newestFirst: string[] = [];
   let pos = size;
   let readTotal = 0;
@@ -146,8 +146,8 @@ function scanRecentActions(fd: number, size: number, maxScanBytes: number): stri
     }
   };
 
-  while (pos > 0 && readTotal < maxScanBytes && newestFirst.length < MAX_ACTIVITY_ITEMS) {
-    const len = Math.min(ACTIVITY_CHUNK_BYTES, pos, maxScanBytes - readTotal);
+  while (pos > floor && readTotal < maxScanBytes && newestFirst.length < MAX_ACTIVITY_ITEMS) {
+    const len = Math.min(ACTIVITY_CHUNK_BYTES, pos - floor, maxScanBytes - readTotal);
     const start = pos - len;
     const buf = Buffer.allocUnsafe(len);
     let off = 0;
@@ -192,23 +192,39 @@ function scanRecentActions(fd: number, size: number, maxScanBytes: number): stri
       end = nl;
     }
   }
-  // A pending line is complete only when the scan reached the start of the file.
-  if (pos === 0 && !skipping && pending.length > 0) acceptLine(pending);
+  // A pending line is complete only when the scan reached the start of the scanned range, and at a
+  // non-zero offset only when the offset itself sits on a line boundary (not mid-line).
+  if (pos === floor && !skipping && pending.length > 0 && startsLineAt(fd, floor)) acceptLine(pending);
   return newestFirst.reverse();
+}
+
+/** True when byte `offset` starts a line: it is the file start or follows a newline byte. */
+function startsLineAt(fd: number, offset: number): boolean {
+  if (offset <= 0) return true;
+  const b = Buffer.allocUnsafe(1);
+  try {
+    return readSync(fd, b, 0, 1, offset - 1) === 1 && b[0] === 0x0a;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Live progress for a running job: the last few helper actions from `.harness/jobs/<id>/stream.jsonl`.
+ * When `fromOffset` is given, only bytes at or after it are scanned (a run's appended stream).
  * Undefined when the stream file is missing or unreadable (so the caller omits the field).
  */
-export function readCurrentActivity(jobDir: string): string[] | undefined {
+export function readCurrentActivity(jobDir: string, fromOffset?: number): string[] | undefined {
   const file = join(jobDir, "stream.jsonl");
   let fd: number | undefined;
   try {
     fd = openSync(file, "r");
     const size = fstatSync(fd).size;
-    if (size <= 0) return [];
-    return scanRecentActions(fd, size, MAX_ACTIVITY_SCAN_BYTES);
+    const floor = typeof fromOffset === "number" && Number.isFinite(fromOffset) && fromOffset > 0
+      ? Math.floor(fromOffset)
+      : 0;
+    if (floor >= size) return [];
+    return scanRecentActions(fd, size, MAX_ACTIVITY_SCAN_BYTES, floor);
   } catch {
     return undefined;
   } finally {

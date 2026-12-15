@@ -69,6 +69,11 @@ export interface Job {
   findingsError?: string;
   lastActivity?: string;
   lastActivityAt?: string;
+  /**
+   * Byte size of `stream.jsonl` when the current helper run started (the appended stream keeps
+   * earlier runs' events); live activity only reads bytes at or after this offset.
+   */
+  streamStartOffset?: number;
   costUsd?: number;
   tokens?: { input: number; output: number; cacheRead: number };
   /** Agentic turns and wall duration reported by Claude Code's result event. */
@@ -596,6 +601,7 @@ export class JobManager {
           followUp: true,
           startedAt: undefined,
           lastActivityAt: undefined,
+          streamStartOffset: undefined,
           endedAt: undefined,
           pid: undefined,
           helperPid: undefined,
