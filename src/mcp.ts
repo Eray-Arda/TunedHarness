@@ -91,7 +91,7 @@ export function createServer(
         "Give the helper a self-contained task; it cannot see this conversation. " +
         "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD. " +
         "Use `dependsOn` when task B needs task A's output (e.g. B writes tests against the API A is building): " +
-        "B stays queued until A is done, then starts with A's commits merged into its branch. " +
+        "B stays queued until A is done, then starts with A's commits merged into its branch; `result` and `diff` for B show only B's own work, so review A through A's own job. " +
         "Dependent jobs run sequentially, so leave `dependsOn` out for independent work.",
       inputSchema: {
         role: z.string().describe("Role name from .harness/config.yaml, e.g. 'coder'."),
@@ -163,7 +163,9 @@ export function createServer(
     {
       description:
         "Get a finished job's summary, cost, verification result (when configured), a diff stat, the commits and a ready `diffCommand`. " +
-        "For a done job it also returns `mergeCheck` ({clean, conflicts}): a prediction of whether merging it into the current tree would conflict. " +
+        "For a done job it also returns `mergeCheck` ({clean, conflicts}): a prediction of whether merging it into the current tree would conflict, " +
+        "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
+        "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`. " +
         "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here.",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
@@ -175,6 +177,7 @@ export function createServer(
     {
       description:
         "Read a job's changes: the name-status file list and the unified patch of `<baseRef>...harness/<jobId>`. " +
+        "For a job with `dependsOn` this is only its own work (`baseRef` is the point after its dependencies were merged in, and `inheritedFrom` lists them): review each dependency through its own job. " +
         "Works for any job whose branch still exists, including merged jobs whose worktree is gone. " +
         "The patch is cut at maxChars (default 60000) with `truncated` and `totalChars` set; use `path` to read one file or directory at a time. " +
         "Read this before `merge`.",
@@ -193,7 +196,7 @@ export function createServer(
     {
       description:
         "Merge a reviewed, done job's branch into the main working tree (strategy 'merge' or 'squash'). " +
-        "Only call after reading the changes with `diff`. Merging a job that has `dependsOn` also integrates its dependencies' commits (their jobs are then marked merged), so review ALL of their diffs first, and prefer strategy 'merge' for it (a squash leaves the dependency jobs unmerged). " +
+        "Only call after reading the changes with `diff`. Merging a job that has `dependsOn` also integrates its dependencies' commits (their jobs are then marked merged), so review ALL of their diffs first (each through its own job: the dependent's diff shows only its own work), and prefer strategy 'merge' for it (a squash leaves the dependency jobs unmerged). " +
         "Pass dryRun=true to only predict the outcome: it applies the same NOT_DONE/DIRTY checks, " +
         "merges nothing and returns {ok:true, dryRun:true, clean, conflicts}. " +
         "The merge may be REFUSED; a refusal is a normal result with ok=false, not an error: " +

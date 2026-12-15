@@ -112,7 +112,12 @@ async function main(): Promise<void> {
         appendFileSync(file, (cur === "" || cur.endsWith("\n") ? "" : "\n") + missing.join("\n") + "\n");
       }
     }
-    if (!resumed && job.dependsOn?.length) mergeDependencyBranches(job.worktree, job.dependsOn);
+    if (!resumed && job.dependsOn?.length) {
+      mergeDependencyBranches(job.worktree, job.dependsOn);
+      // Everything before this commit is inherited from the dependencies; `result` and `diff` start from here.
+      const ownBase = git(job.worktree, ["rev-parse", "HEAD"]).trim();
+      patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
+    }
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,

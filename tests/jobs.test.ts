@@ -972,7 +972,8 @@ worktree:
       expect(existsSync(join(jb.worktree, "out-2.txt"))).toBe(true);
       expect(m.blockedBy(jb)).toEqual([]);
       const res = m.result(b);
-      expect(res.commits.length).toBeGreaterThanOrEqual(2);
+      expect(res.commits.length).toBe(1);
+      expect(res.inheritedCommits).toHaveLength(1);
       expect(Date.parse(m.status(b)[0].startedAt!)).toBeGreaterThanOrEqual(Date.parse(m.status(a)[0].endedAt!));
     });
 
@@ -1116,6 +1117,116 @@ worktree:
       const jb = (await m.wait([b], 25)).jobs[0];
       expect(jb.state).toBe("done");
       expect(m.blockedBy(jb)).toEqual([]);
+    });
+  });
+
+  describe("own diff of dependent jobs, overlaps and model", () => {
+    it("shows a dependent's own commits and files, not its dependencies'", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      await m.wait([a, b], 25);
+      const ja = m.status(a)[0];
+      const jb = m.status(b)[0];
+      expect(ja.ownBase).toBeUndefined();
+      expect("ownBase" in ja).toBe(false);
+      expect(jb.ownBase).toBe(git(repo, "rev-parse", `harness/${a}`).trim());
+      const r = m.result(b);
+      expect(r.commits).toHaveLength(1);
+      expect(r.commits[0]).toContain(`fake work ${b}`);
+      expect(r.inheritedCommits).toHaveLength(1);
+      expect(r.inheritedCommits![0]).toContain(`fake work ${a}`);
+      expect(r.diffStat).toContain("out-2.txt");
+      expect(r.diffStat).not.toContain("out-1.txt");
+      expect(r.diffCommand).toBe(`git diff ${jb.ownBase}...harness/${b}`);
+      expect(r.noChanges).toBeUndefined();
+      const d = m.diff(b);
+      expect(d.inheritedFrom).toEqual([a]);
+      expect(d.baseRef).toBe(jb.ownBase);
+      expect(d.files).toEqual(["A\tout-2.txt"]);
+      expect(d.patch).toContain("out-2.txt");
+      expect(d.patch).not.toContain("out-1.txt");
+      // The dependency itself and independent jobs are unchanged.
+      const ra = m.result(a);
+      expect(ra.inheritedCommits).toBeUndefined();
+      expect(ra.diffCommand).toBe(`git diff ${ja.baseRef}...harness/${a}`);
+      expect(m.diff(a).inheritedFrom).toBeUndefined();
+      expect(m.diff(a).baseRef).toBe(ja.baseRef);
+    });
+
+    it("a dependent with no commits of its own still merges its inherited work", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      await m.wait([a], 20);
+      process.env.FAKE_MODE = "noop";
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      const jb = (await m.wait([b], 25)).jobs[0];
+      expect(jb.state).toBe("done");
+      const r = m.result(b);
+      expect(r.commits).toEqual([]);
+      expect(r.inheritedCommits).toHaveLength(1);
+      expect(r.noChanges).toBe(true);
+      const merged = await m.merge(b, "merge");
+      expect(merged).toMatchObject({ ok: true, alsoMerged: [a] });
+      expect((merged as { noChanges?: boolean }).noChanges).toBeUndefined();
+      expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+    });
+
+    it("records the model on the job at dispatch", async () => {
+      process.env.FAKE_MODE = "sleep";
+      const m = mgr(makeRepo());
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      expect(m.status(a)[0].model).toBe("m1");
+      expect(m.result(a).job.model).toBe("m1");
+    });
+
+    it("lists done and running jobs that touched the same files, with the shared files", async () => {
+      process.env.FAKE_MODE = "conflict";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      await m.wait([a, b], 25);
+      process.env.FAKE_MODE = "unique";
+      const c = (await m.dispatch({ role: "coder", task: "c" })).jobId;
+      await m.wait([c], 25);
+      expect(m.result(a).overlaps).toEqual([{ jobId: b, state: "done", files: ["shared.txt"] }]);
+      expect(m.result(b).overlaps).toEqual([{ jobId: a, state: "done", files: ["shared.txt"] }]);
+      // Disjoint job: no overlaps, and it does not appear in the others'.
+      expect(m.result(c).overlaps).toBeUndefined();
+      expect("overlaps" in m.result(c)).toBe(false);
+      // A running job with commits is reported; a queued or merged one is not.
+      patchJob(join(repo, ".harness", "jobs", b), () => ({ state: "running", pid: process.pid }));
+      expect(m.result(a).overlaps).toEqual([{ jobId: b, state: "running", files: ["shared.txt"] }]);
+      patchJob(join(repo, ".harness", "jobs", b), () => ({ state: "merged" }));
+      expect(m.result(a).overlaps).toBeUndefined();
+    });
+
+    it("overlaps skip jobs whose branch is gone and non-done results", async () => {
+      process.env.FAKE_MODE = "conflict";
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+      await m.wait([a, b], 25);
+      patchJob(join(repo, ".harness", "jobs", a), () => ({ state: "failed" }));
+      expect(m.result(a).overlaps).toBeUndefined();
+      patchJob(join(repo, ".harness", "jobs", a), () => ({ state: "done" }));
+      git(repo, "worktree", "remove", "--force", m.status(b)[0].worktree);
+      git(repo, "branch", "-D", `harness/${b}`);
+      expect(m.result(a).overlaps).toBeUndefined();
+    });
+
+    it("overlaps ignore files a dependent merely inherited", async () => {
+      const repo = makeRepo();
+      const m = mgr(repo);
+      const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+      const b = (await m.dispatch({ role: "coder", task: "b", dependsOn: [a] })).jobId;
+      await m.wait([a, b], 25);
+      expect(m.result(a).overlaps).toBeUndefined();
+      expect(m.result(b).overlaps).toBeUndefined();
     });
   });
 

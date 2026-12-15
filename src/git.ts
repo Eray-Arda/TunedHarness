@@ -164,6 +164,12 @@ export function branchCommits(repoRoot: string, baseRef: string, branch: string)
   }
 }
 
+/** Paths changed by `branch` since it left `baseRef` (`baseRef...branch`); throws when git fails. */
+export function changedFiles(repoRoot: string, baseRef: string, branch: string): string[] {
+  return git(repoRoot, ["diff", "--name-only", `${baseRef}...${branch}`])
+    .split("\n").map((l) => l.trim()).filter(Boolean);
+}
+
 /** True when `branch` has no commits beyond what HEAD already contains. */
 export function hasNewCommits(repoRoot: string, branch: string): boolean {
   return Number(git(repoRoot, ["rev-list", "--count", `HEAD..${branch}`]).trim()) > 0;

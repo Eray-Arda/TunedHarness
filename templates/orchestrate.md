@@ -14,7 +14,8 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
 - If task B needs task A's output, dispatch B with `dependsOn: [<A's jobId>]` rather than
   waiting and re-dispatching with `baseRef`: B stays queued until A is done, then starts with A's
   commits merged in. Dependents run sequentially, so use it only where the output is needed.
-  Merging B also merges A, so read A's diff too.
+  `result` and `diff` for B show only B's own work (A's commits appear as `inheritedCommits`),
+  but merging B also merges A, so review A's diff through A's own job.
 - Do small things yourself. Dispatch only work that is large enough to be worth a helper.
 - Give each helper a self-contained task: goal, relevant files, constraints, how to verify.
   Helpers do not see this conversation.
@@ -45,7 +46,9 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    `totals` sums states, tokens and cost; `logs` via CLI if needed).
 3. Call `result` for each finished job: summary, diff stat, commits, verification result, run
    telemetry and, for a `done` job, `mergeCheck` (`{clean, conflicts}`: would it conflict with the
-   current tree). Read the actual changes with `diff` (`path` and `maxChars` narrow it; it also works
+   current tree) and `overlaps` (other done or running jobs that changed the same files, with the
+   shared files: use it to choose the merge order and expect conflicts, and combine it with
+   `merge` `dryRun`). Read the actual changes with `diff` (`path` and `maxChars` narrow it; it also works
    after the worktree is gone), not just the summary.
 4. Only then `merge`. Never merge a job whose diff you have not read. `merge` with `dryRun: true`
    predicts conflicts and changes nothing.
@@ -57,7 +60,8 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    A job failed by the configured `verify.command` includes the failing output in
    `result.error`; fix it with `followUp` on that job.
 6. If `result` or `merge` reports `noChanges: true`, the helper committed nothing new;
-   check the job's summary and do not expect a merge commit.
+   check the job's summary and do not expect a merge commit. (A dependent with `noChanges` but
+   `inheritedCommits` still merges its dependencies' work.)
 7. With `verify.command` configured, each branch was verified before it could be `done`, and `merge`
    runs the command again on the merged result (it can take up to `verify.timeoutMinutes`). If the
    merge result has `verification.ok: false`, the merge is still in place: fix forward with a new
