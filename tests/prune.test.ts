@@ -1,12 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JobManager, jobsDir, type Job } from "../src/jobs.js";
+import { JobManager, jobsDir, mergeLockGiveUpMs, TEARDOWN_TIMEOUT_MS, type Job } from "../src/jobs.js";
 import { cleanCmd } from "../src/cli.js";
+import { createServer } from "../src/mcp.js";
 
 const saved: Record<string, string | undefined> = {};
 const ENV_KEYS = ["MARKER_FILE", "HARNESS_HOME"];
@@ -50,7 +51,7 @@ function fakeJob(
   r: string,
   id: string,
   state: Job["state"],
-  opts: { endedAt?: string; dirty?: boolean; worktree?: boolean } = {},
+  opts: { endedAt?: string; dirty?: boolean; worktree?: boolean; dependsOn?: string[] } = {},
 ): { dir: string; wt: string; branch: string; job: Job } {
   const branch = `harness/${id}`;
   const wt = join(r, ".harness", "worktrees", id);
@@ -67,6 +68,7 @@ function fakeJob(
     id, role: "coder", profileName: "go", task: "t", baseRef: "HEAD", branch, worktree: wt, state,
     createdAt: new Date().toISOString(),
     ...(opts.endedAt ? { endedAt: opts.endedAt } : {}),
+    ...(opts.dependsOn ? { dependsOn: opts.dependsOn } : {}),
   };
   writeFileSync(join(dir, "job.json"), JSON.stringify(job, null, 2) + "\n");
   return { dir, wt, branch, job };
@@ -198,6 +200,103 @@ describe("worktree.retainDays", () => {
     expect(existsSync(f.dir)).toBe(true);
     expect(branches(r)).toContain("harness/j-old");
   });
+
+  it("keeps a cancelled job whose worktree has uncommitted changes", async () => {
+    const r = makeRepo();
+    writeConfig(r, "worktree:\n  retainDays: 1\n");
+    const old = new Date(Date.now() - 3 * 86400_000).toISOString();
+    const f = fakeJob(r, "j-cancel-dirty", "cancelled", { endedAt: old, dirty: true });
+    const summary = await new JobManager(r).pruneStale();
+    expect(summary.removedJobs).toEqual([]);
+    expect(existsSync(f.wt)).toBe(true);
+    expect(existsSync(f.dir)).toBe(true);
+    expect(branches(r)).toContain("harness/j-cancel-dirty");
+  });
+
+  it("skips the whole retainDays step while a live merge lock is held", async () => {
+    const r = makeRepo();
+    writeConfig(r, "worktree:\n  retainDays: 1\n");
+    const old = new Date(Date.now() - 3 * 86400_000).toISOString();
+    const f = fakeJob(r, "j-old", "merged", { endedAt: old });
+    const lock = join(jobsDir(r), ".merge.lock");
+    mkdirSync(jobsDir(r), { recursive: true });
+    writeFileSync(lock, String(process.pid));
+    const m = new JobManager(r);
+    const first = await m.pruneStale();
+    expect(first.removedJobs).toEqual([]);
+    expect(existsSync(f.wt)).toBe(true);
+    expect(existsSync(f.dir)).toBe(true);
+    expect(branches(r)).toContain("harness/j-old");
+    rmSync(lock);
+    const second = await m.pruneStale();
+    expect(second.removedJobs).toEqual(["j-old"]);
+    expect(existsSync(f.wt)).toBe(false);
+    expect(existsSync(f.dir)).toBe(false);
+    expect(branches(r)).not.toContain("harness/j-old");
+  });
+
+  it("runs retainDays teardown under the merge lock, not a per-job lock", async () => {
+    const r = makeRepo();
+    writeConfig(
+      r,
+      "worktree:\n  retainDays: 1\n  teardown: '" +
+        "if [ -f ../../../.harness/jobs/.merge.lock ]; then echo merge >> \"$MARKER_FILE\"; else echo no-merge >> \"$MARKER_FILE\"; fi; " +
+        "if [ -f ../../../.harness/jobs/j-old/.lock ]; then echo job-lock >> \"$MARKER_FILE\"; fi'\n",
+    );
+    const old = new Date(Date.now() - 3 * 86400_000).toISOString();
+    const f = fakeJob(r, "j-old", "merged", { endedAt: old });
+    const summary = await new JobManager(r).pruneStale();
+    expect(summary.removedJobs).toEqual(["j-old"]);
+    expect(existsSync(f.dir)).toBe(false);
+    expect(readFileSync(process.env.MARKER_FILE!, "utf8").trim().split("\n")).toEqual(["merge"]);
+  });
+
+  it("keeps old merged jobs still referenced by queued or running dependents", async () => {
+    const r = makeRepo();
+    writeConfig(r, "worktree:\n  retainDays: 1\n");
+    const old = new Date(Date.now() - 3 * 86400_000).toISOString();
+    const byQueued = fakeJob(r, "j-by-queued", "merged", { endedAt: old });
+    const byRunning = fakeJob(r, "j-by-running", "merged", { endedAt: old });
+    const unreferenced = fakeJob(r, "j-unreferenced", "merged", { endedAt: old });
+    fakeJob(r, "j-queued", "queued", { dependsOn: ["j-by-queued"] });
+    fakeJob(r, "j-running", "running", { dependsOn: ["j-by-running"] });
+    const summary = await new JobManager(r).pruneStale();
+    expect(summary.removedJobs).toEqual(["j-unreferenced"]);
+    for (const f of [byQueued, byRunning]) {
+      expect(existsSync(f.wt)).toBe(true);
+      expect(existsSync(f.dir)).toBe(true);
+      expect(branches(r)).toContain(`harness/${f.job.id}`);
+    }
+    expect(existsSync(unreferenced.wt)).toBe(false);
+    expect(existsSync(unreferenced.dir)).toBe(false);
+  });
+});
+
+describe("mergeLockGiveUpMs", () => {
+  it("adds a teardown allowance only when worktree.teardown is configured", () => {
+    expect(mergeLockGiveUpMs({})).toBe(90_000);
+    expect(mergeLockGiveUpMs({ worktree: {} })).toBe(90_000);
+    expect(mergeLockGiveUpMs({ worktree: { teardown: "true" } })).toBe(90_000 + TEARDOWN_TIMEOUT_MS * 3);
+    expect(mergeLockGiveUpMs({ verify: { timeoutMinutes: 10 } })).toBe(720_000);
+    expect(mergeLockGiveUpMs({ verify: { timeoutMinutes: 10 }, worktree: { teardown: "true" } }))
+      .toBe(720_000 + TEARDOWN_TIMEOUT_MS * 3);
+  });
+});
+
+describe("mcp startup prune", () => {
+  it("defers pruneStale until after createServer returns", async () => {
+    const r = makeRepo();
+    writeConfig(r);
+    const spy = vi.spyOn(JobManager.prototype, "pruneStale");
+    try {
+      createServer(r);
+      expect(spy).not.toHaveBeenCalled();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe("pruneStale", () => {
@@ -212,8 +311,11 @@ describe("pruneStale", () => {
     writeFileSync(liveLock, String(process.pid));
     const old = new Date(Date.now() - 2 * 3600_000);
     utimesSync(liveLock, old, old);
-    const stale = join(base, "j-live", ".lock.stale.123.abcd");
-    writeFileSync(stale, "x");
+    const oldStale = join(base, "j-live", ".lock.stale.123.abcd");
+    writeFileSync(oldStale, "x");
+    utimesSync(oldStale, old, old);
+    const freshStale = join(base, "j-live", ".lock.stale.456.ef01");
+    writeFileSync(freshStale, "x");
     const oldTmp = join(base, "j-live", "job.json.123.abc.tmp");
     writeFileSync(oldTmp, "x");
     utimesSync(oldTmp, old, old);
@@ -222,9 +324,11 @@ describe("pruneStale", () => {
     const summary = await new JobManager(r).pruneStale();
     expect(summary.removedLocks).toContain("j-live/.lock");
     expect(summary.removedLocks).toContain("j-live/.lock.stale.123.abcd");
+    expect(summary.removedLocks).not.toContain("j-live/.lock.stale.456.ef01");
     expect(summary.removedLocks).toContain("j-live/job.json.123.abc.tmp");
     expect(existsSync(deadLock)).toBe(false);
-    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(oldStale)).toBe(false);
+    expect(existsSync(freshStale)).toBe(true);
     expect(existsSync(oldTmp)).toBe(false);
     expect(existsSync(freshTmp)).toBe(true);
     expect(existsSync(liveLock)).toBe(true);

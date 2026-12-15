@@ -143,8 +143,23 @@ export type PruneSummary = {
 
 /** `worktree.teardown` is time-limited to two minutes. */
 export const TEARDOWN_TIMEOUT_MS = 2 * 60_000;
-/** Leftover `*.tmp` files are stale after one hour (lock files are stale only when their owner died). */
+/** Leftover `*.tmp` and `*.stale.*` files are stale after one hour (lock files are stale only when their owner died). */
 export const STALE_TMP_AGE_MS = 60 * 60_000;
+
+/**
+ * How long waiters on the merge lock may wait before giving up. A merge can run post-merge/pre-merge
+ * verification, and with `worktree.teardown` configured can additionally tear down several worktrees
+ * (the merged job plus jobs closed as contained), so reserve three teardown timeouts for that.
+ */
+export function mergeLockGiveUpMs(cfg: {
+  verify?: { timeoutMinutes: number };
+  worktree?: { teardown?: string };
+}): number {
+  let giveUpMs = 90_000;
+  if (cfg.verify) giveUpMs = Math.max(giveUpMs, (cfg.verify.timeoutMinutes + 2) * 60_000);
+  if (cfg.worktree?.teardown) giveUpMs += TEARDOWN_TIMEOUT_MS * 3;
+  return giveUpMs;
+}
 
 /**
  * Run the configured `worktree.teardown` command via `sh -c` inside the worktree before it is removed
@@ -173,6 +188,22 @@ export function runTeardown(repoRoot: string, jobDir: string, wtPath: string): v
       );
     } catch { /* logging is best effort */ }
   } catch { /* teardown must never block removal or fail a merge */ }
+}
+
+function mergeLockPath(repoRoot: string): string {
+  return join(jobsDir(repoRoot), ".merge.lock");
+}
+
+/**
+ * Non-blocking attempt to take the merge lock. A dead owner's lock is taken over by `tryAcquireLock`
+ * on the first call (which then returns false because the file is gone), so retry once in that case.
+ * Returns false when a live process holds the lock or the lock is unreadable.
+ */
+function tryAcquireMergeLock(repoRoot: string): boolean {
+  mkdirSync(jobsDir(repoRoot), { recursive: true });
+  const file = mergeLockPath(repoRoot);
+  if (tryAcquireLock(file)) return true;
+  return !existsSync(file) && tryAcquireLock(file);
 }
 
 function worktreeRegistrationCount(repoRoot: string): number {
@@ -310,11 +341,8 @@ export class JobManager {
    */
   private withMergeLock<T>(fn: () => Promise<T>): Promise<T> {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
-    let giveUpMs = 90_000;
-    try {
-      const v = loadConfig(this.repoRoot).verify;
-      if (v) giveUpMs = Math.max(giveUpMs, (v.timeoutMinutes + 2) * 60_000);
-    } catch { /* no usable config: keep the default */ }
+    let giveUpMs = mergeLockGiveUpMs({});
+    try { giveUpMs = mergeLockGiveUpMs(loadConfig(this.repoRoot)); } catch { /* no usable config: keep the default */ }
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), fn, giveUpMs);
   }
 
@@ -959,17 +987,14 @@ export class JobManager {
       return;
     }
     if (verifyNames.length === 0) return;
-    const mergeLock = join(jobsDir(this.repoRoot), ".merge.lock");
+    const mergeLock = mergeLockPath(this.repoRoot);
     let deadMergeLock = false;
     try {
       deadMergeLock = existsSync(mergeLock) && lockOwner(mergeLock) !== undefined && !lockHeldByLiveProcess(mergeLock);
     } catch { /* treat as not dead */ }
-    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     let acquired = false;
     try {
-      acquired = tryAcquireLock(mergeLock);
-      // tryAcquireLock only removes a dead owner's lock on the first call; retry once it is gone.
-      if (!acquired && !existsSync(mergeLock)) acquired = tryAcquireLock(mergeLock);
+      acquired = tryAcquireMergeLock(this.repoRoot);
     } catch {
       return;
     }
@@ -1001,12 +1026,7 @@ export class JobManager {
           if (removeStaleLock(file)) summary.removedLocks.push(rel);
           continue;
         }
-        if (name.includes(".stale.")) {
-          rmSync(file, { force: true });
-          if (!existsSync(file)) summary.removedLocks.push(rel);
-          continue;
-        }
-        if (name.endsWith(".tmp") && now - lstatSync(file).mtimeMs > STALE_TMP_AGE_MS) {
+        if ((name.includes(".stale.") || name.endsWith(".tmp")) && now - lstatSync(file).mtimeMs > STALE_TMP_AGE_MS) {
           rmSync(file, { force: true });
           if (!existsSync(file)) summary.removedLocks.push(rel);
         }
@@ -1015,31 +1035,40 @@ export class JobManager {
   }
 
   private pruneRetainedJobs(summary: PruneSummary): void {
-    let retainDays: number | undefined;
-    try { retainDays = loadConfig(this.repoRoot).worktree.retainDays; } catch { return; }
-    if (retainDays === undefined) return;
-    const cutoff = Date.now() - retainDays * 86400_000;
-    for (const listed of this.listAll()) {
-      if (listed.state !== "merged" && listed.state !== "cancelled" && listed.state !== "failed") continue;
-      const ended = listed.endedAt ? Date.parse(listed.endedAt) : NaN;
-      if (!Number.isFinite(ended) || ended >= cutoff) continue;
-      try {
-        assertJobOwned(this.repoRoot, listed);
-      } catch { continue; }
-      const dir = this.dir(listed.id);
-      const jobLock = join(dir, ".lock");
-      let locked = false;
-      try { locked = tryAcquireLock(jobLock); } catch { locked = false; }
-      if (!locked) continue;
-      try {
-        // Re-read under the job lock: a follow-up or tick may have changed the state meanwhile.
+    let locked = false;
+    try { locked = tryAcquireMergeLock(this.repoRoot); } catch { locked = false; }
+    if (!locked) return; // a live merge/followUp/revert holds the merge lock: skip this step
+    const mergeLock = mergeLockPath(this.repoRoot);
+    try {
+      let retainDays: number | undefined;
+      try { retainDays = loadConfig(this.repoRoot).worktree.retainDays; } catch { return; }
+      if (retainDays === undefined) return;
+      const cutoff = Date.now() - retainDays * 86400_000;
+      const all = this.listAll();
+      // Never remove a job that a queued or running dependent still expects to merge.
+      const protectedByDependents = new Set<string>();
+      for (const j of all) {
+        if (j.state !== "queued" && j.state !== "running") continue;
+        for (const dep of j.dependsOn ?? []) protectedByDependents.add(dep);
+      }
+      for (const listed of all) {
+        if (listed.state !== "merged" && listed.state !== "cancelled" && listed.state !== "failed") continue;
+        if (protectedByDependents.has(listed.id)) continue;
+        const ended = listed.endedAt ? Date.parse(listed.endedAt) : NaN;
+        if (!Number.isFinite(ended) || ended >= cutoff) continue;
+        try {
+          assertJobOwned(this.repoRoot, listed);
+        } catch { continue; }
+        const dir = this.dir(listed.id);
+        // Re-read under the merge lock: followUp/revert decide under the same lock, so this sees their result.
         let job: Job | undefined;
         try { job = readJob(dir); } catch { continue; }
         if (!job) continue;
         if (job.state !== "merged" && job.state !== "cancelled" && job.state !== "failed") continue;
+        if (protectedByDependents.has(job.id)) continue;
         const end = job.endedAt ? Date.parse(job.endedAt) : NaN;
         if (!Number.isFinite(end) || end >= cutoff) continue;
-        if (job.state !== "merged" && job.state !== "cancelled" && existsSync(job.worktree)) {
+        if (job.state !== "merged" && existsSync(job.worktree)) {
           try {
             if (dirtyFiles(job.worktree, { untracked: true }).length > 0) continue;
           } catch { continue; }
@@ -1053,11 +1082,11 @@ export class JobManager {
         }
         rmSync(dir, { recursive: true, force: true });
         summary.removedJobs.push(job.id);
-      } finally {
-        try { releaseLock(jobLock); } catch { /* ignore */ }
       }
+      try { pruneWorktrees(this.repoRoot); } catch { /* ignore */ }
+    } finally {
+      try { releaseLock(mergeLock); } catch { /* ignore */ }
     }
-    try { pruneWorktrees(this.repoRoot); } catch { /* ignore */ }
   }
 
   cancel(id: string): Job {
