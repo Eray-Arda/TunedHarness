@@ -135,8 +135,59 @@ export function jobTotals(jobs: Job[]): {
   return { byState, tokens, ...(costUsd !== undefined ? { costUsd } : {}) };
 }
 
+/**
+ * Milliseconds of silence after which a running helper looks stalled. Same threshold the runner's
+ * idle-stall watchdog uses (`helper.stallMinutes * 60_000`).
+ */
+export function stallTimeoutMs(cfg: { helper: { stallMinutes: number } }): number {
+  return cfg.helper.stallMinutes * 60_000;
+}
+
+export interface WaitJobLike {
+  id: string;
+  state: JobState;
+  lastActivityAt?: string;
+  startedAt?: string;
+  createdAt?: string;
+}
+
+export interface WaitDecision {
+  anyFailed: boolean;
+  stalled: string[];
+  /** Set only when `returnOnProblem` is true and a watched job failed or looks stalled. */
+  earlyReturn?: "failed" | "stalled";
+}
+
+/**
+ * Decide whether `wait` should return early. `stalled` always lists running jobs whose reference
+ * time (lastActivityAt, or start/creation time before the first output) is at least `stallMs` old.
+ * `earlyReturn` is set only when `returnOnProblem` is true; a failed job wins over a stalled one.
+ */
+export function decideEarlyReturn(
+  jobs: WaitJobLike[],
+  now: number,
+  stallMs: number,
+  returnOnProblem: boolean,
+): WaitDecision {
+  const anyFailed = jobs.some((j) => j.state === "failed");
+  const stalled: string[] = [];
+  for (const j of jobs) {
+    if (j.state !== "running") continue;
+    const ref = j.lastActivityAt ?? j.startedAt ?? j.createdAt;
+    if (ref === undefined) continue;
+    const at = Date.parse(ref);
+    if (!Number.isFinite(at)) continue;
+    if (now - at >= stallMs) stalled.push(j.id);
+  }
+  const earlyReturn: WaitDecision["earlyReturn"] = returnOnProblem
+    ? (anyFailed ? "failed" : stalled.length > 0 ? "stalled" : undefined)
+    : undefined;
+  return { anyFailed, stalled, ...(earlyReturn !== undefined ? { earlyReturn } : {}) };
+}
+
 const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];
 const MAX_WAIT_SEC = 600;
+export const DEFAULT_STALL_MINUTES = 15;
 const MAX_DEPENDENCIES = 5;
 const NO_PID_GRACE_MS = 15_000;
 const MAX_OVERLAP_JOBS = 10;
@@ -665,13 +716,40 @@ export class JobManager {
     return job;
   }
 
-  async wait(ids: string[], timeoutSec: number): Promise<{ jobs: Job[]; timedOut: boolean }> {
+  async wait(
+    ids: string[],
+    timeoutSec: number,
+    opts: { returnOnProblem?: boolean } = {},
+  ): Promise<{
+    jobs: Job[];
+    timedOut: boolean;
+    anyFailed: boolean;
+    stalled: string[];
+    earlyReturn?: "failed" | "stalled";
+  }> {
     const deadline = Date.now() + Math.min(Math.max(timeoutSec, 0), MAX_WAIT_SEC) * 1000;
+    let stallMs = DEFAULT_STALL_MINUTES * 60_000;
+    try {
+      stallMs = stallTimeoutMs(loadConfig(this.repoRoot));
+    } catch { /* keep the default */ }
+    const returnOnProblem = opts.returnOnProblem === true;
     for (;;) {
       this.tick();
       const jobs = ids.map((id) => this.get(id));
-      if (jobs.every((j) => TERMINAL.includes(j.state))) return { jobs, timedOut: false };
-      if (Date.now() >= deadline) return { jobs, timedOut: true };
+      const now = Date.now();
+      const decision = decideEarlyReturn(jobs, now, stallMs, returnOnProblem);
+      if (jobs.every((j) => TERMINAL.includes(j.state))) {
+        return { jobs, timedOut: false, anyFailed: decision.anyFailed, stalled: decision.stalled };
+      }
+      if (decision.earlyReturn !== undefined) {
+        return {
+          jobs, timedOut: false, anyFailed: decision.anyFailed, stalled: decision.stalled,
+          earlyReturn: decision.earlyReturn,
+        };
+      }
+      if (now >= deadline) {
+        return { jobs, timedOut: true, anyFailed: decision.anyFailed, stalled: decision.stalled };
+      }
       await new Promise((r) => setTimeout(r, Math.min(this.pollMs, Math.max(0, deadline - Date.now()))));
     }
   }
