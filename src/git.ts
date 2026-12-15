@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, symlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { HarnessError } from "./errors.js";
 import type { HarnessConfig } from "./config.js";
 
@@ -46,6 +46,44 @@ export function createWorktree(
     throw new HarnessError("WORKTREE_FAILED", `Could not create worktree for ${jobId}: ${gitFailMessage(e)}`);
   }
   return { path, branch };
+}
+
+/**
+ * True when `wtPath` is a worktree registered with this repository (`git worktree list --porcelain`),
+ * checked out on `branch`, and resolves to itself as a git worktree root (not a stray directory that
+ * git would resolve to the main repository).
+ */
+export function isRegisteredWorktree(repoRoot: string, wtPath: string, branch: string): boolean {
+  let out: string;
+  try {
+    out = git(repoRoot, ["worktree", "list", "--porcelain"]);
+  } catch {
+    return false;
+  }
+  const real = (p: string): string => {
+    try { return realpathSync(p); } catch { return resolve(p); }
+  };
+  const target = real(wtPath);
+  const expectedRef = `refs/heads/${branch}`;
+  let registered = false;
+  for (const block of out.split(/\n\s*\n/)) {
+    let path: string | undefined;
+    let ref: string | undefined;
+    for (const line of block.split("\n")) {
+      if (line.startsWith("worktree ")) path = line.slice("worktree ".length).trim();
+      else if (line.startsWith("branch ")) ref = line.slice("branch ".length).trim();
+    }
+    if (path !== undefined && ref === expectedRef && real(path) === target) {
+      registered = true;
+      break;
+    }
+  }
+  if (!registered || !existsSync(join(wtPath, ".git"))) return false;
+  try {
+    return real(git(wtPath, ["rev-parse", "--show-toplevel"]).trim()) === target;
+  } catch {
+    return false;
+  }
 }
 
 /** Symlink the configured `worktree.link` paths from the main tree into a worktree. */
