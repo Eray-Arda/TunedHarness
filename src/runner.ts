@@ -179,12 +179,39 @@ async function main(): Promise<void> {
     const timeoutMs = cfg.helper.timeoutMinutes * 60_000;
     let killTimer: NodeJS.Timeout | undefined;
     const timeoutTimer = setTimeout(() => {
+      if (stalled) return;
       timedOut = true;
       killHelper("SIGTERM");
       killTimer = setTimeout(() => killHelper("SIGKILL"), 5000);
       killTimer.unref();
     }, timeoutMs);
     timeoutTimer.unref();
+
+    // Idle-stall watchdog: a hung helper (process alive, no output) would otherwise burn the whole timeout.
+    const stallMs = cfg.helper.stallMinutes * 60_000;
+    let lastOutputAt = Date.now();
+    let lastBeat = 0;
+    let stalled = false;
+    let exited = false;
+    child.on("exit", () => { exited = true; });
+    const noteOutput = () => {
+      lastOutputAt = Date.now();
+      if (lastOutputAt - lastBeat > 5000) {
+        lastBeat = lastOutputAt;
+        const at = new Date(lastOutputAt).toISOString();
+        patchJob(jobDir, (j) => (j.state === "running" ? { lastActivityAt: at } : null));
+      }
+    };
+    const stallTimer = setInterval(() => {
+      if (exited || timedOut || stalled || wrongMode !== undefined) return;
+      if (Date.now() - lastOutputAt < stallMs) return;
+      stalled = true;
+      clearInterval(stallTimer);
+      killHelper("SIGTERM");
+      killTimer = setTimeout(() => killHelper("SIGKILL"), 5000);
+      killTimer.unref();
+    }, Math.min(10_000, stallMs / 4));
+    stallTimer.unref();
 
     const handleLine = (line: string) => {
       if (!line.trim()) return;
@@ -254,6 +281,7 @@ async function main(): Promise<void> {
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
+      noteOutput();
       appendFileSync(streamFile, chunk);
       buf += chunk.toString("utf8");
       let nl: number;
@@ -262,7 +290,7 @@ async function main(): Promise<void> {
         buf = buf.slice(nl + 1);
       }
     });
-    child.stderr.on("data", (chunk: Buffer) => appendFileSync(stderrFile, chunk));
+    child.stderr.on("data", (chunk: Buffer) => { noteOutput(); appendFileSync(stderrFile, chunk); });
 
     let code: number | null;
     let signal: NodeJS.Signals | null;
@@ -273,6 +301,7 @@ async function main(): Promise<void> {
       }));
     } finally {
       clearTimeout(timeoutTimer);
+      clearInterval(stallTimer);
       if (killTimer !== undefined) clearTimeout(killTimer);
     }
     handleLine(buf);
@@ -303,6 +332,14 @@ async function main(): Promise<void> {
         state: "failed",
         ...(code !== null ? { exitCode: code } : {}),
         error: failureError(`helper timed out after ${cfg.helper.timeoutMinutes} minutes`, detail, stderrFile),
+      });
+    } else if (stalled) {
+      commitLeftoversQuietly(job.worktree);
+      finish({
+        ...base,
+        state: "failed",
+        ...(code !== null ? { exitCode: code } : {}),
+        error: failureError(`helper stalled: no output for ${cfg.helper.stallMinutes} minutes`, detail, stderrFile),
       });
     } else if (code === 0 && !resultIsError) {
       try {

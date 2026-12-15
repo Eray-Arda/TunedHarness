@@ -79,7 +79,7 @@ export function buildHelperLaunch(input: {
   resumeSessionId?: string;
 }): HelperLaunch {
   const { profileName, profile, worktree, prompt } = input;
-  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, allowLocalBinding: false };
+  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, stallMinutes: 0, allowLocalBinding: false };
   const readOnly = input.readOnly ?? false;
   const home = harnessHome(input.env);
 

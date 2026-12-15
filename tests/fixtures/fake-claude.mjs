@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE:
-// ok | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term.
+// ok | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty.
+// stall: emit init then hang silently. chatty: keep emitting events for ~3 s, then behave like ok.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -26,6 +27,13 @@ if (mode === "default-mode") {
   await new Promise((r) => setTimeout(r, 30_000));
 }
 emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions", session_id: `fake-session-${id}` });
+
+if (mode === "chatty") {
+  for (let i = 0; i < 8; i++) {
+    emit({ type: "assistant", message: { content: [{ type: "text", text: `still working ${i}` }] } });
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
 
 if (mode === "denied") {
   emit({
@@ -74,6 +82,9 @@ if (mode === "grandchild") {
   if (mode === "sleep-dirty") writeFileSync("partial-timeout.txt", `timed out work by ${id}\n`);
   emit({ type: "assistant", message: { content: [{ type: "text", text: "sleeping" }] } });
   setTimeout(() => process.exit(0), Number(process.env.FAKE_SLEEP_SEC ?? 30) * 1000);
+} else if (mode === "stall") {
+  writeFileSync("partial-stall.txt", `stalled work by ${id}\n`);
+  setInterval(() => {}, 1000);
 } else if (mode === "ignore-term") {
   writeFileSync("partial-kill.txt", `killed work by ${id}\n`);
   process.on("SIGTERM", () => { /* deliberately ignore */ });

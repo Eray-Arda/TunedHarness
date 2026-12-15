@@ -20,6 +20,8 @@ export interface HarnessConfig {
   helper: {
     /** A helper still running after this many minutes is killed and marked failed. */
     timeoutMinutes: number;
+    /** A helper that writes no stdout/stderr for this many minutes is treated as hung, killed and failed. */
+    stallMinutes: number;
     /** Cap on agentic turns per job; no cap when unset. */
     maxTurns?: number;
     /** Pass --max-budget-usd to Claude Code (client-side estimate; may overshoot, pricing may be unknown). */
@@ -59,13 +61,14 @@ const configSchema = z.object({
   helper: z
     .object({
       timeoutMinutes: z.number().positive().default(30),
+      stallMinutes: z.number().positive().default(15),
       maxTurns: z.number().int().positive().optional(),
       maxBudgetUsd: z.number().positive().optional(),
       allowedDomains: z.array(z.string()).default([]),
       web: z.boolean().default(true),
       allowLocalBinding: z.boolean().default(false),
     })
-    .default({ timeoutMinutes: 30, allowedDomains: [], web: true, allowLocalBinding: false }),
+    .default({ timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false }),
   profiles: z.record(z.string(), profileSchema).default({}),
   verify: z
     .object({
@@ -139,6 +142,7 @@ profiles:                   # how a helper is run
     model: deepseek-v4.1-flash
 # helper:
 #   timeoutMinutes: 30      # kill a helper that runs longer
+#   stallMinutes: 15        # kill a helper that prints nothing for this long (hung process); long silent tool calls count
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
 #   maxBudgetUsd: 2         # --max-budget-usd cap (client-side estimate; optional)
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org

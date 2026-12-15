@@ -55,6 +55,10 @@ before the first dispatch. In autonomous mode you may proceed directly.
    sandbox after the helper committed and only `done` jobs can merge, but still
    check anything the diff touched.
 8. Use `cancel` for jobs that are no longer needed.
+9. A running job whose `lastActivityAt` (in `status`/`wait`) is far in the past is stalled, not
+   thinking. Helpers are also killed automatically after `helper.stallMinutes` of silence, but do
+   not wait for that: `cancel` it, then `followUp` the job (its leftovers are committed) or
+   re-dispatch the task.
 
 ## Rules
 
