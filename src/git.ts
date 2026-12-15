@@ -185,6 +185,33 @@ export function isInHead(repoRoot: string, ref: string): boolean {
   }
 }
 
+/** Best common ancestor of two refs, or undefined when git cannot say. */
+export function mergeBase(repoRoot: string, a: string, b: string): string | undefined {
+  try {
+    return git(repoRoot, ["merge-base", a, b]).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when `ancestor` is an ancestor of `ref` and not the same commit. */
+export function isStrictAncestor(repoRoot: string, ancestor: string, ref: string): boolean {
+  try {
+    const a = git(repoRoot, ["rev-parse", "--verify", `${ancestor}^{commit}`]).trim();
+    const r = git(repoRoot, ["rev-parse", "--verify", `${ref}^{commit}`]).trim();
+    if (a === r) return false;
+    git(repoRoot, ["merge-base", "--is-ancestor", a, r]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Tree id of `ref`; throws when git fails. */
+export function treeOf(repoRoot: string, ref: string): string {
+  return git(repoRoot, ["rev-parse", `${ref}^{tree}`]).trim();
+}
+
 /**
  * Merge the branches `harness/<dep>` into the checked-out branch of `wtPath`, in order (the start of a
  * dependent job). A conflicting merge is aborted, leaving the worktree clean.

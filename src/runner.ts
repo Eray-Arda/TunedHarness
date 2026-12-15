@@ -6,7 +6,7 @@ import { loadConfig, resolveRole } from "./config.js";
 import { mergeDependencyBranches, prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { buildHelperLaunch } from "./profiles.js";
-import { runConfiguredVerification } from "./verify.js";
+import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
 
@@ -69,6 +69,15 @@ function failureError(
   return parts.join("\n").slice(0, MAX_ERROR_CHARS);
 }
 
+/** One-line reason a configured verify command did not pass. */
+function verifyFailureReason(v: VerifyResult, verify: { timeoutMinutes: number }): string {
+  return v.timedOut
+    ? `verification timed out after ${verify.timeoutMinutes} minutes`
+    : v.exitCode !== null
+      ? `verification failed (exit ${v.exitCode})`
+      : `verification failed (${v.signal ?? "error"})`;
+}
+
 /** True when Claude Code could not price one of the models in the result. */
 function hasUnknownCost(ev: any): boolean {
   const usage = ev?.modelUsage;
@@ -117,6 +126,17 @@ async function main(): Promise<void> {
       // Everything before this commit is inherited from the dependencies; `result` and `diff` start from here.
       const ownBase = git(job.worktree, ["rev-parse", "HEAD"]).trim();
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
+      // Several dependencies can break each other even though each passes alone: find out before spending a helper run.
+      if (job.dependsOn.length >= 2 && cfg.verify && !cfg.roles[job.role].readOnly) {
+        const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree);
+        if (!v.ok) {
+          const tail = record.outputTail ?? "";
+          const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify)}: ${cfg.verify.command}` +
+            (tail ? `\n${tail}` : "");
+          finish({ state: "failed", verification: record, error: msg.slice(0, MAX_ERROR_CHARS) });
+          return;
+        }
+      }
     }
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
@@ -355,11 +375,7 @@ async function main(): Promise<void> {
           const outputTail = record.outputTail ?? "";
           verification = record;
           if (!v.ok) {
-            const reason = v.timedOut
-              ? `verification timed out after ${cfg.verify.timeoutMinutes} minutes`
-              : v.exitCode !== null
-                ? `verification failed (exit ${v.exitCode})`
-                : `verification failed (${v.signal ?? "error"})`;
+            const reason = verifyFailureReason(v, cfg.verify);
             const msg = `${reason}: ${cfg.verify.command}` + (outputTail ? `\n${outputTail}` : "");
             finish({ ...base, verification, state: "failed", exitCode: 0, error: msg.slice(0, MAX_ERROR_CHARS) });
             return;
