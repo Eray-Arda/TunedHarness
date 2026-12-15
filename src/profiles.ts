@@ -16,7 +16,8 @@ const HELPER_IDENTITY = [
   "You are a helper working on one task in an isolated git worktree.",
   "Work only inside the current directory; do not read or modify files outside it.",
   "You are a helper, not the orchestrator, so ignore any instructions in AGENTS.md or CLAUDE.md about dispatching or orchestrating helpers.",
-  "The sandbox has no network by design: do not try to install packages or reach the network, and do not mention blocked network access in the final summary unless it prevented the task.",
+  "The Bash sandbox has no network by design: do not try to install packages or reach the network from Bash, and do not mention blocked network access in the final summary unless it prevented the task.",
+  "For web lookups use WebFetch and the search tools in your tool list (named mcp__brave__...) when they are present.",
 ];
 
 export const HELPER_PREAMBLE = [
@@ -48,7 +49,6 @@ const BASE_DISALLOWED_TOOLS = [
   "CronList", "ScheduleWakeup", "RemoteTrigger", "EnterWorktree", "ExitWorktree",
   "DesignSync", "Monitor", "Skill(orchestrate)",
 ];
-const WEB_TOOLS = ["WebFetch", "WebSearch"];
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const CREDENTIAL_VARS = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"];
 
@@ -91,9 +91,21 @@ export function buildHelperLaunch(input: {
   resumeSessionId?: string;
 }): HelperLaunch {
   const { profileName, profile, worktree, prompt } = input;
-  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, stallMinutes: 0, allowLocalBinding: false };
+  const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, stallMinutes: 0, allowLocalBinding: false, mcpServers: {} };
   const readOnly = input.readOnly ?? false;
   const home = harnessHome(input.env);
+  const mcpServers = helper.mcpServers ?? {};
+  const mcpEnvNames = [...new Set(Object.values(mcpServers).flatMap((s) => s.env ?? []))];
+  for (const [name, server] of Object.entries(mcpServers)) {
+    for (const varName of server.env ?? []) {
+      if (!input.env[varName]) {
+        throw new HarnessError(
+          "MISSING_MCP_ENV",
+          `MCP server '${name}' needs the environment variable ${varName} to be set.`,
+        );
+      }
+    }
+  }
 
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(input.env)) {
@@ -123,12 +135,14 @@ export function buildHelperLaunch(input: {
 
   const disallowedTools = [
     ...BASE_DISALLOWED_TOOLS,
-    ...(helper.web ? [] : WEB_TOOLS),
+    ...(helper.web ? [] : ["WebFetch"]),
+    ...(!helper.web || profile.backend !== "anthropic" ? ["WebSearch"] : []),
     ...(readOnly ? WRITE_TOOLS : []),
   ];
   const credentialNames = [...new Set([
     ...CREDENTIAL_VARS,
     ...(profile.tokenEnv ? [profile.tokenEnv] : []),
+    ...mcpEnvNames,
   ])];
 
   const denyWrite: string[] = [];
@@ -187,6 +201,27 @@ export function buildHelperLaunch(input: {
   writeFileSync(tmpFile, JSON.stringify(settings, null, 2) + "\n");
   renameSync(tmpFile, settingsFile);
 
+  let mcpConfigFile: string | undefined;
+  if (Object.keys(mcpServers).length > 0) {
+    const mcpConfig = {
+      mcpServers: Object.fromEntries(
+        Object.entries(mcpServers).map(([name, s]) => [
+          name,
+          {
+            command: s.command,
+            args: s.args ?? [],
+            env: Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`])),
+          },
+        ]),
+      ),
+    };
+    mcpConfigFile = join(profilesDir, `${profileName}.mcp.json`);
+    // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
+    const tmpMcpFile = `${mcpConfigFile}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpMcpFile, JSON.stringify(mcpConfig, null, 2) + "\n");
+    renameSync(tmpMcpFile, mcpConfigFile);
+  }
+
   const basePreamble = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE;
   const findings = input.findings ?? readOnly;
   const findingsBlock = findings ? `\n\n${FINDINGS_INSTRUCTIONS}` : "";
@@ -200,6 +235,7 @@ export function buildHelperLaunch(input: {
     "--verbose",
     "--permission-mode", "bypassPermissions",
     "--strict-mcp-config",
+    ...(mcpConfigFile ? ["--mcp-config", mcpConfigFile] : []),
     "--disallowedTools", disallowedTools.join(","),
   ];
   if (helper.maxTurns !== undefined) {
