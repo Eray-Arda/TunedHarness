@@ -8,7 +8,7 @@ import { parse, stringify } from "smol-toml";
 import { DEFAULT_CONFIG_YAML, loadConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
-import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob } from "./jobs.js";
+import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob, runTeardown } from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, setMode, type Mode } from "./state.js";
 import { doctorCmd } from "./doctor.js";
@@ -338,8 +338,18 @@ function branchExists(root: string, branch: string): boolean {
   }
 }
 
-export async function cleanCmd(cwd: string, opts: { done?: boolean }, out: Out = console.log): Promise<void> {
+export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: boolean }, out: Out = console.log): Promise<void> {
   const root = repoRootOf(cwd);
+  if (opts.stale) {
+    const summary = new JobManager(root).pruneStale();
+    const parts: string[] = [];
+    if (summary.prunedWorktrees > 0) parts.push(`${summary.prunedWorktrees} stale worktree record(s)`);
+    if (summary.removedVerifyWorktrees.length > 0) parts.push(`verify worktrees: ${summary.removedVerifyWorktrees.join(", ")}`);
+    if (summary.removedLocks.length > 0) parts.push(`lock/temp files: ${summary.removedLocks.join(", ")}`);
+    if (summary.removedJobs.length > 0) parts.push(`jobs: ${summary.removedJobs.join(", ")}`);
+    out(parts.length === 0 ? "Nothing stale to clean." : `Pruned stale state: ${parts.join("; ")}.`);
+    return;
+  }
   const states = opts.done ? ["merged", "cancelled", "failed"] : ["merged", "cancelled", "failed", "done"];
   const base = jobsDir(root);
   if (!existsSync(base)) {
@@ -362,6 +372,7 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean }, out: Out =
     const what: string[] = [];
     if (existsSync(job.worktree)) {
       try {
+        runTeardown(root, dir, job.worktree);
         removeWorktree(root, job.worktree);
         what.push("worktree");
       } catch (e) {
@@ -401,8 +412,9 @@ export function buildProgram(): Command {
   p.command("logs").argument("<jobId>").description("show a job's activity log")
     .action((id: string) => run(() => logsCmd(process.cwd(), id)));
   p.command("clean").option("--done", "only merged, cancelled and failed jobs")
+    .option("--stale", "prune stale worktrees, locks and old jobs (worktree.retainDays) instead")
     .description("remove worktrees and branches of finished jobs")
-    .action((o: { done?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
+    .action((o: { done?: boolean; stale?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
   p.command("doctor").description("check config, tokens, tools, sandbox and host setup")
     .action(() => run(async () => {
       const r = doctorCmd(process.cwd(), console.log);

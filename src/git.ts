@@ -59,6 +59,40 @@ export function linkWorktreePaths(repoRoot: string, wtPath: string, link: string
   }
 }
 
+export interface WorktreeCommandResult {
+  ok: boolean;
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  /** Combined stdout, stderr and spawn error text, trimmed. */
+  output: string;
+}
+
+/**
+ * Shared `sh -c` path for `worktree.setup` and `worktree.teardown`: inherits the harness environment
+ * and runs inside `cwd` (the worktree), optionally killed after `timeoutMs`.
+ */
+export function runWorktreeCommand(
+  cwd: string,
+  command: string,
+  timeoutMs?: number,
+): WorktreeCommandResult {
+  const r = spawnSync("sh", ["-c", command], {
+    cwd,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+  });
+  const err = r.error as NodeJS.ErrnoException | undefined;
+  return {
+    ok: !r.error && r.status === 0,
+    status: r.status,
+    signal: r.signal,
+    timedOut: err?.code === "ETIMEDOUT",
+    output: `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim(),
+  };
+}
+
 export function prepareWorktree(
   repoRoot: string,
   wtPath: string,
@@ -66,10 +100,9 @@ export function prepareWorktree(
 ): void {
   linkWorktreePaths(repoRoot, wtPath, wt.link);
   if (wt.setup) {
-    const r = spawnSync("sh", ["-c", wt.setup], { cwd: wtPath, encoding: "utf8" });
-    if (r.error || r.status !== 0) {
-      const out = `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? String(r.error) : ""}`.trim();
-      const tail = out.split("\n").slice(-20).join("\n");
+    const r = runWorktreeCommand(wtPath, wt.setup);
+    if (!r.ok) {
+      const tail = r.output.split("\n").slice(-20).join("\n");
       throw new HarnessError("SETUP_FAILED", `worktree.setup failed (exit ${r.status}):\n${tail}`);
     }
   }

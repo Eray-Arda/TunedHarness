@@ -58,6 +58,13 @@ export function createServer(
   opts: JobManagerOptions & { /** Where the compiled modules live. */ codeDir?: string } = {},
 ): McpServer {
   const jobs = new JobManager(repoRoot, opts);
+  // Best-effort stale cleanup once per server startup, deferred so creating/connecting the server is not
+  // blocked; errors are swallowed (the deferred callback is fire-and-forget).
+  try {
+    setImmediate(() => {
+      try { jobs.pruneStale(); } catch { /* best effort */ }
+    });
+  } catch { /* scheduling failed: ignore */ }
   const codeDir = opts.codeDir ?? dirname(fileURLToPath(import.meta.url));
   const startedWith = codeFingerprint(codeDir);
   const staleNote = () => codeFingerprint(codeDir) === startedWith ? {} : {

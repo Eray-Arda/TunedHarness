@@ -33,7 +33,14 @@ export interface HarnessConfig {
     /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
     allowLocalBinding: boolean;
   };
-  worktree: { setup?: string; link: string[] };
+  worktree: {
+    setup?: string;
+    /** Optional command run via `sh -c` inside the worktree just before it is removed. */
+    teardown?: string;
+    link: string[];
+    /** Auto-prune merged/cancelled/failed jobs whose endedAt is older than this many days; unset disables. */
+    retainDays?: number;
+  };
   /** Optional sandboxed command run in the worktree after a helper changes files. */
   verify?: {
     command: string;
@@ -91,7 +98,9 @@ const configSchema = z.object({
   worktree: z
     .object({
       setup: z.string().optional(),
+      teardown: z.string().optional(),
       link: z.array(z.string()).default([]),
+      retainDays: z.number().positive().optional(),
     })
     .default({ link: [] }),
 });
@@ -168,5 +177,7 @@ profiles:                   # how a helper is run
 #   cache: true             # cache passing results by command + git tree sha for clean worktrees (default true; false disables)
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
+#   teardown: npm run clean # optional; run via sh -c inside the worktree before it is removed (2 min timeout; failures logged to teardown.log, never block removal)
 #   link: [node_modules]    # paths symlinked from the main tree
+#   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;
