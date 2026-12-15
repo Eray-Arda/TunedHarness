@@ -14,7 +14,7 @@ import {
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
 } from "./git.js";
 import {
-  lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, withLock, withLockSync,
+  lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
 } from "./lock.js";
 import { notifyJob } from "./notify.js";
 import { buildHelperLaunch } from "./profiles.js";
@@ -249,15 +249,16 @@ export const STALE_TMP_AGE_MS = 60 * 60_000;
 /**
  * How long waiters on the merge lock may wait before giving up. A merge can run post-merge/pre-merge
  * verification, and with `worktree.teardown` configured can additionally tear down several worktrees
- * (the merged job plus jobs closed as contained), so reserve three teardown slots for that.
+ * (the merged job plus jobs closed as contained), so reserve `teardownSlots` teardown slots for that
+ * (default 3: the merged job plus two contained jobs; callers scale it with the number of done jobs).
  */
 export function mergeLockGiveUpMs(cfg: {
   verify?: { timeoutMinutes: number };
   worktree?: { teardown?: string };
-}): number {
+}, teardownSlots = 3): number {
   let giveUpMs = 90_000;
   if (cfg.verify) giveUpMs = Math.max(giveUpMs, (cfg.verify.timeoutMinutes + 2) * 60_000);
-  if (cfg.worktree?.teardown) giveUpMs += TEARDOWN_SLOT_MS * 3;
+  if (cfg.worktree?.teardown) giveUpMs += TEARDOWN_SLOT_MS * teardownSlots;
   return giveUpMs;
 }
 
@@ -446,8 +447,10 @@ export class JobManager {
    */
   private withMergeLock<T>(fn: () => Promise<T>): Promise<T> {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
-    let giveUpMs = mergeLockGiveUpMs({});
-    try { giveUpMs = mergeLockGiveUpMs(loadConfig(this.repoRoot)); } catch { /* no usable config: keep the default */ }
+    let slots = 3;
+    try { slots = Math.max(3, 1 + this.listAll().filter((j) => j.state === "done").length); } catch { /* keep default */ }
+    let giveUpMs = mergeLockGiveUpMs({}, slots);
+    try { giveUpMs = mergeLockGiveUpMs(loadConfig(this.repoRoot), slots); } catch { /* no usable config: keep the default */ }
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), fn, giveUpMs);
   }
 
@@ -623,6 +626,15 @@ export class JobManager {
   tick(): void {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => this.tickLocked());
+  }
+
+  /**
+   * Non-blocking tick for callers that must not freeze when another process holds the jobs lock
+   * (e.g. the `wait` poll loop): skips silently when the lock is busy; a later poll ticks again.
+   */
+  tickIfFree(): void {
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    tryWithLockSync(join(jobsDir(this.repoRoot), ".lock"), () => this.tickLocked());
   }
 
   private tickLocked(): void {
@@ -826,7 +838,7 @@ export class JobManager {
     } catch { /* keep the default */ }
     const returnOnProblem = opts.returnOnProblem === true;
     for (;;) {
-      this.tick();
+      this.tickIfFree();
       const jobs = ids.map((id) => this.get(id));
       const now = Date.now();
       const decision = decideEarlyReturn(jobs, now, stallMs, returnOnProblem);
@@ -1187,8 +1199,8 @@ export class JobManager {
 
   /**
    * Mark done jobs whose work reached HEAD through another job (a follow-up built on their branch).
-   * Teardown time under the merge lock grows with the number of contained jobs and is not part of
-   * the `mergeLockGiveUpMs` budget (which reserves three teardown slots: merged job + two contained).
+   * Teardown time under the merge lock grows with the number of contained jobs; `withMergeLock` therefore
+   * scales the `mergeLockGiveUpMs` teardown-slot budget with the number of done jobs when the wait starts.
    */
   private async closeContained(): Promise<string[]> {
     const closed: string[] = [];
