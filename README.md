@@ -4,7 +4,7 @@ A personal harness for coding jobs where one strong **orchestrator** plans and r
 
 - The orchestrator is a Claude Code or Codex CLI session on your premium subscription.
 - Helpers are headless Claude Code processes (`claude -p`) pointed at a cheaper backend, by default [OpenCode Go](https://opencode.ai). Each helper runs in its own git worktree and branch (`harness/<jobId>`), so it never touches your working tree.
-- A small stdio MCP server (`harness-mcp`) gives the orchestrator eight tools: `dispatch`, `followUp`, `status`, `wait`, `result`, `merge`, `cancel`, `get_mode`. A user-only CLI (`harness`) sets up projects and switches mode.
+- A small stdio MCP server (`harness-mcp`) gives the orchestrator ten tools: `dispatch`, `followUp`, `status`, `wait`, `result`, `diff`, `merge`, `revert`, `cancel`, `get_mode`. A user-only CLI (`harness`) sets up projects and switches mode.
 
 Full design: `docs/superpowers/specs/2026-12-15-tuned-harness-design.md`. Spike results: `spike/FINDINGS.md`.
 
@@ -52,7 +52,8 @@ Then ask for work in plain language; the orchestration instructions tell the orc
 ```
 harness init                       set up this repo
 harness mode [supervised|autonomous]   show or set the mode
-harness status                     list jobs
+harness status                     list jobs, with a totals footer (states, tokens, cost)
+harness revert <jobId>             undo a merged job with git revert (a new commit)
 harness logs <jobId>               readable activity log of a job
 harness clean [--done]             remove worktrees/branches of finished jobs
 harness doctor                     check config, tokens, tool binaries, sandbox and host setup
@@ -66,7 +67,7 @@ harness doctor                     check config, tokens, tool binaries, sandbox 
 
 The mode is stored outside the repo (`$HARNESS_HOME/state/<repo>.json`, default `~/.harness`) and only the `harness mode` command can change it. No MCP tool can; the orchestrator can only read it (`get_mode`, and every response includes it).
 
-- **supervised** (default): `dispatch`, `followUp`, `merge` and `cancel` need your approval each time. `status`, `wait`, `result` and `get_mode` are always allowed.
+- **supervised** (default): `dispatch`, `followUp`, `merge`, `revert` and `cancel` need your approval each time. `status`, `wait`, `result`, `diff` and `get_mode` are always allowed.
 - **autonomous**: all harness tools are pre-approved; the orchestrator plans, dispatches, reviews and merges on its own.
 
 Enforcement is done by each host's own permission system:
@@ -112,6 +113,7 @@ helper:                     # limits and confinement for every helper
 verify:                     # optional sandboxed check after a helper commits changes
   command: npm test         # a failing/timed-out check fails the job
   timeoutMinutes: 10
+  postMerge: true           # default; also run it on the merged result after each merge (false skips)
 worktree:
   setup: npm ci             # optional; run via `sh -c` inside each new worktree
   link: [node_modules, .env]  # optional; gitignored paths symlinked from the main tree
@@ -119,7 +121,7 @@ worktree:
 
 - **roles** map a name the orchestrator uses (`dispatch role=coder`) to a profile. An unknown role returns an error listing the configured roles. `readOnly: true` (default `false`) disallows Edit/Write/MultiEdit/NotebookEdit, blocks sandboxed Bash writes to the worktree too, and tells the helper only to report findings. `instructions` (optional) is appended to the helper's preamble as `Role instructions: ...` (use it for reviewer checklists, explorer conventions, etc.).
 - **helper** defaults: `timeoutMinutes` 30; `maxTurns` unset (no cap); `maxBudgetUsd` unset (no `--max-budget-usd` flag; Claude Code's estimate can overshoot and Go models report unknown pricing); `allowedDomains` `[]` (no network; matching is a strict allowlist); `web` `true` (set `false` to disallow WebFetch and WebSearch); `allowLocalBinding` `false` (set `true` if helpers need to bind or connect to localhost, e.g. running web tests or a dev server).
-- **verify** is optional: when set, after a helper succeeds and commits changes (and the role is not `readOnly`), the runner runs `command` via `sh -c` in the worktree inside an OS sandbox (no external network, localhost allowed so web tests can bind; writes only the worktree and a private temp dir, sensitive paths under `$HOME` unreadable, credential variables removed from its environment). On success the result is recorded as `job.verification`; on failure/timeout the job becomes `failed` with `verification failed`/`verification timed out`, the exit code and the output tail in `error`, so only verified `done` jobs can merge. Requires `/usr/bin/sandbox-exec` on macOS or `bwrap` on Linux; `verifySandboxAvailable()` reports support.
+- **verify** is optional: when set, after a helper succeeds and commits changes (and the role is not `readOnly`), the runner runs `command` via `sh -c` in the worktree inside an OS sandbox (no external network, localhost allowed so web tests can bind; writes only the worktree and a private temp dir, sensitive paths under `$HOME` unreadable, credential variables removed from its environment). On success the result is recorded as `job.verification`; on failure/timeout the job becomes `failed` with `verification failed`/`verification timed out`, the exit code and the output tail in `error`, so only verified `done` jobs can merge. Requires `/usr/bin/sandbox-exec` on macOS or `bwrap` on Linux; `verifySandboxAvailable()` reports support. With `postMerge` (default `true` whenever `verify` is set) the same command also runs after every successful `merge`, on the merge commit, in a throwaway detached worktree `.harness/worktrees/verify-<jobId>` (`worktree.link` paths are linked, `worktree.setup` is not run; the worktree is always removed), because two individually green branches can still break each other. The outcome is returned as `verification` and stored on the job as `mergeVerification`. A failure does not undo the merge: the merge result stays `ok: true` with `verification.ok: false` and a `hint` to fix forward or `revert`. The `merge` call can take up to `verify.timeoutMinutes`; other merges, reverts and follow-ups wait for it. `dryRun` skips it.
 - **worktree.link** symlinks existing paths from the main tree and adds them to the shared `info/exclude` (e.g. `node_modules`), so helpers' leftover auto-commits do not include them.
 - **backends**:
   - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
@@ -134,11 +136,13 @@ worktree:
 
 Each job: create worktree `.harness/worktrees/<id>` on branch `harness/<id>` from `baseRef` (default `HEAD`), run `worktree.setup`, then run a detached `claude -p ... --permission-mode bypassPermissions` with cwd set to the worktree. The helper is a detached process group; timeouts and cancellation signal the whole group so grandchildren cannot hold the output pipe open. Job state lives in `.harness/jobs/<id>/job.json` (plus `stream.jsonl` and `stderr.log`), so jobs survive host restarts and both hosts see the same jobs. Helpers auto-commit leftovers (best-effort on failure and timeout too). The runner fails a job whose helper starts in a permission mode other than `bypassPermissions`, runs longer than `helper.timeoutMinutes` (SIGTERM, then SIGKILL after 5 s), or fails the configured `verify.command`.
 
-`result` returns the job's summary, diff stat, branch commits and `verification` when configured. Jobs record token counts (`input`/`output`/`cacheRead`; whole-session totals from `modelUsage` when present, so follow-ups report the full session), a cost only when Claude Code knows the model's price (`costUsd` is omitted when `modelUsage` reports `costBasis: "unknown"`), `numTurns`/`durationMs` from the result event, the helper's `sessionId`, `permissionDenials` (tool calls the helper was refused) when above zero, and `runCount`/`taskHistory` across follow-ups; `result` also reports `noChanges: true` for a finished job whose branch has no commits. `harness status` shows tokens, cost and the age of the last activity per job; `harness logs` renders init, assistant/tool activity, retries and result telemetry.
+`result` returns the job's summary, diff stat, branch commits, a ready `diffCommand` (`git diff <baseRef>...harness/<jobId>`) and `verification` when configured; for a `done` job it also returns `mergeCheck` (`{clean, conflicts}`), a prediction from `git merge-tree` of whether merging into the current `HEAD` would conflict (omitted when git cannot tell). The `diff` tool returns the actual changes (`files` as name-status lines plus the unified `patch`, cut at `maxChars` (default 60000) with `truncated`/`totalChars`; `path` limits it to one file or directory) from the repo root, so it works after the worktree is removed and as long as the branch exists. Read it before merging. Jobs record token counts (`input`/`output`/`cacheRead`; whole-session totals from `modelUsage` when present, so follow-ups report the full session), a cost only when Claude Code knows the model's price (`costUsd` is omitted when `modelUsage` reports `costBasis: "unknown"`), `numTurns`/`durationMs` from the result event, the helper's `sessionId`, `permissionDenials` (tool calls the helper was refused) when above zero, and `runCount`/`taskHistory` across follow-ups; `result` also reports `noChanges: true` for a finished job whose branch has no commits. `harness status` shows tokens, cost and the age of the last activity per job; `harness logs` renders init, assistant/tool activity, retries and result telemetry.
 
 **Follow-ups keep the helper's context.** The runner records the Claude Code `session_id` as soon as the helper starts. `followUp(jobId, task)` resumes that session with `--resume` in the same worktree and branch (all confinement/settings flags are passed again, and the stream log is appended rather than truncated), so review feedback or a failed verification gate is fixed without re-reading the repo or paying for a fresh context. It is allowed only for `done`/`failed` jobs whose worktree still exists, is clean and has a session id (`NOT_FOLLOWABLE`, `NO_SESSION`, `NO_WORKTREE`, `WORKTREE_DIRTY`, `BAD_WORKTREE` otherwise). The new task becomes `job.task`, the old one moves into `taskHistory`, `runCount` increments, and verification runs again before the job can become `done`. A job is only mergeable after its final `done` run.
 
-`merge` accepts only a `done` job. In the helper's worktree, uncommitted or untracked files refuse with `WORKTREE_DIRTY`. In the main tree, tracked uncommitted changes refuse with `DIRTY` and list the files; untracked files do not block a merge. If the branch has no new commits, the worktree is removed, the job becomes `merged`, and the response is `ok: true` with `noChanges: true`. On conflict the merge is aborted, the main tree is reset to its previous state, the conflicting files are listed, and a `hint` suggests dispatching a coder job with `baseRef` set to the job's branch to merge current `HEAD`, resolve the conflicts so both changes work, run the project's tests and commit, then merge that new job. After a successful merge the worktree is removed; the branch stays until `harness clean`.
+`merge` accepts only a `done` job. In the helper's worktree, uncommitted or untracked files refuse with `WORKTREE_DIRTY`. In the main tree, tracked uncommitted changes refuse with `DIRTY` and list the files; untracked files do not block a merge. If the branch has no new commits, the worktree is removed, the job becomes `merged`, and the response is `ok: true` with `noChanges: true`. On conflict the merge is aborted, the main tree is reset to its previous state, the conflicting files are listed, and a `hint` suggests dispatching a coder job with `baseRef` set to the job's branch to merge current `HEAD`, resolve the conflicts so both changes work, run the project's tests and commit, then merge that new job. After a successful merge the worktree is removed; the branch stays until `harness clean`. `merge` with `dryRun: true` applies the same `NOT_DONE`/`WORKTREE_DIRTY`/`DIRTY` checks, then only predicts the outcome (`{ok: true, dryRun: true, clean, conflicts}`) using `git merge-tree`, which writes unreachable objects and nothing else: no merge, no state change, no post-merge verification. A successful merge records `mergeCommit` and `mergedAt` on the job.
+
+`revert` (and `harness revert <jobId>`) undoes a `merged` job by running `git revert` on the current branch (`-m 1` for a merge commit, plain for a squash commit): a normal new commit, nothing rewritten. It refuses with `ok: false` and a `reason`: `NOT_MERGED`, `ALREADY_REVERTED`, `NO_MERGE_COMMIT` (jobs closed because a follow-up carried their work have no commit of their own: revert by hand), `NOT_IN_HEAD`, `DIRTY` (tracked changes in the main tree) or `CONFLICT` (later changes overlap; the revert is aborted and the tree left unchanged). On success the job keeps state `merged` and gains `revertedAt` and `revertCommit`. Merging the original branch again does nothing, since its commits are already in history. To land the work again, cherry-pick it by hand, or revert the revert (`git revert <revertCommit>`) and build on it with a new job dispatched with `baseRef: harness/<jobId>`.
 
 Helpers run with `bypassPermissions`, which is only acceptable because of these confinement layers:
 
@@ -178,7 +182,8 @@ Other:
 - **A helper job fails with `verification failed` / `verification timed out`**: the error contains the command output tail (also in `job.verification.outputTail`). Fix the branch with a follow-up job (`baseRef: "harness/<jobId>"`), then merge it. `verify` needs `/usr/bin/sandbox-exec` (macOS) or `bwrap` (Linux).
 - **Tools that write caches into the parent `node_modules` (e.g. vite/vitest) are denied in a worktree**: use `worktree.setup` or `worktree.link` (for example `node_modules`), or run vitest with `--configLoader runner`.
 - **Merge refused DIRTY**: commit or stash tracked changes in the main tree, then retry. Untracked files do not block a merge.
-- **Merge refused CONFLICT**: follow the returned `hint` (dispatch a coder job on the job's branch, resolve, test and commit, then merge that job).
+- **Merge refused CONFLICT**: follow the returned `hint` (dispatch a coder job on the job's branch, resolve, test and commit, then merge that job). Call `merge` with `dryRun: true` (or read `result.mergeCheck`) beforehand to see conflicts coming.
+- **Merge returned `verification.ok: false`**: the merge happened, but `verify.command` fails on the merged result (see `verification.outputTail`). Fix forward with a new job or `followUp`, or `revert` the job. Set `verify.postMerge: false` to turn the check off.
 - **Codex does not see the harness tools**: the project is not trusted (see Modes).
 - **A job seems stuck**: `harness status`, `harness logs <id>`, or ask the orchestrator to `cancel` it.
 
@@ -191,7 +196,7 @@ Run 2026-12-15 on macOS with `claude` 2.1.310 and `codex-cli` 0.175.0, in a thro
 | Step | Result |
 |---|---|
 | A. `harness init` (model probe on), `harness mode autonomous` | PASS. Live Go model list printed; `.mcp.json`, `.codex/config.toml`, permissions written. |
-| A. MCP client (SDK stdio) lists tools, `get_mode` | PASS. 7 tools at the time (now 8 with `followUp`); mode `autonomous`. |
+| A. MCP client (SDK stdio) lists tools, `get_mode` | PASS. 7 tools at the time (now 10); mode `autonomous`. |
 | A. Two parallel `coder` jobs (profile `go-glm`, model `glm-5.3`) plus a third confinement job | PASS. All three `done` (exit 0) in about 14 s total; per-job cost reported about $0.06-0.07. |
 | A. `result` + diff of job branch vs base | PASS. One-file diffs as requested. |
 | A. `merge` one job | PASS. `ok: true`, merge commit created; job state `merged`. |
