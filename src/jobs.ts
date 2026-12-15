@@ -809,6 +809,11 @@ export class JobManager {
     return [this.get(id)];
   }
 
+  /** Read-only snapshot of all jobs: no tick, no lock, no writes. For viewers. */
+  listJobs(): Job[] {
+    return this.listAll();
+  }
+
   private get(id: string): Job {
     if (!isValidJobId(id)) throw new HarnessError("NO_SUCH_JOB", `No job '${id}'.`);
     const dir = this.dir(id);

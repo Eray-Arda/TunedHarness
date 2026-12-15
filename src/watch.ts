@@ -10,6 +10,7 @@ const RECENT_FINISHED_MS = 10 * 60_000;
 const ROLE_WIDTH = 8;
 const TASK_WIDTH = 32;
 const MAX_ACTIONS = 3;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g;
 
 const RESET = "\x1b[0m";
 const DIM = "\x1b[2m";
@@ -76,16 +77,58 @@ function parseMs(iso: string | undefined): number | undefined {
   return Number.isFinite(t) ? t : undefined;
 }
 
+/** Terminal column width of one code point: 0 for combining marks, 2 for common wide/emoji ranges. */
+function codePointWidth(cp: number): number {
+  if (cp >= 0x0300 && cp <= 0x036f) return 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1f64f) ||
+    (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) w += codePointWidth(cp);
+  }
+  return w;
+}
+
 function truncate(s: string, max: number): string {
   if (max <= 0) return "";
-  const chars = Array.from(s);
-  if (chars.length <= max) return s;
-  return chars.slice(0, max - 1).join("") + "…";
+  if (displayWidth(s) <= max) return s;
+  if (max === 1) return "…";
+  let out = "";
+  let w = 0;
+  for (const ch of s) {
+    const cw = codePointWidth(ch.codePointAt(0) ?? 0);
+    if (w + cw > max - 1) break;
+    out += ch;
+    w += cw;
+  }
+  return out + "…";
 }
 
 function padRight(s: string, width: number): string {
-  const len = Array.from(s).length;
-  return len >= width ? s : s + " ".repeat(width - len);
+  const w = displayWidth(s);
+  return w >= width ? s : s + " ".repeat(width - w);
+}
+
+/** Strip control/bidi characters and collapse whitespace, as activity.ts does for action lines. */
+function cleanText(s: string): string {
+  return s.replace(CONTROL_RE, " ").replace(/\s+/g, " ").trim();
 }
 
 function paint(s: string, code: string, color: boolean): string {
@@ -173,7 +216,7 @@ function renderJob(job: Job, input: WatchInput): { header: string; actions: stri
     if (warn) glyph = "⚠";
   }
 
-  const task = truncate(job.task.replace(/\s+/g, " ").trim(), TASK_WIDTH);
+  const task = truncate(cleanText(job.task), TASK_WIDTH);
   let stateAndTail: string;
   if (job.state === "queued") {
     const blocked = unmetDependencies(job, input.jobs);
@@ -187,12 +230,12 @@ function renderJob(job: Job, input: WatchInput): { header: string; actions: stri
         if (warn) extra += ` (stall at ${stallLabel(input.stallMs)})`;
       }
     } else if (job.state === "failed" && job.error) {
-      extra = job.error.split(/\r?\n/)[0].trim();
+      extra = cleanText(job.error.split(/\r?\n/)[0]);
     }
     stateAndTail = `${padRight(job.state, 8)}${elapsed}${extra ? `   ${extra}` : ""}`.trimEnd();
   }
 
-  const header = `${glyph} ${shortId(job.id)}  ${padRight(job.role, ROLE_WIDTH)}  ${padRight(task, TASK_WIDTH)}  ${stateAndTail}`.trimEnd();
+  const header = `${glyph} ${shortId(job.id)}  ${padRight(cleanText(job.role), ROLE_WIDTH)}  ${padRight(task, TASK_WIDTH)}  ${stateAndTail}`.trimEnd();
   const actions = job.state === "running"
     ? activityFor(input.activity, job.id).slice(-MAX_ACTIONS).map((a) => a.replace(/\r?\n/g, " "))
     : [];
@@ -255,7 +298,7 @@ function frameLines(
   opts: { all: boolean; color: boolean; width: number },
 ): string[] | undefined {
   try {
-    const jobs = mgr.status();
+    const jobs = mgr.listJobs();
     const activity = new Map<string, string[]>();
     for (const job of jobs) {
       if (job.state !== "running") continue;
@@ -307,12 +350,20 @@ export async function watchCmd(
 
   let stopped = false;
   let interrupted = false;
-  let markStopped!: () => void;
-  const stopP = new Promise<void>((resolve) => { markStopped = resolve; });
+  let sleepTimer: NodeJS.Timeout | undefined;
+  let wakeSleep: (() => void) | undefined;
   const stop = (): void => {
     if (stopped) return;
     stopped = true;
-    markStopped();
+    if (sleepTimer !== undefined) {
+      clearTimeout(sleepTimer);
+      sleepTimer = undefined;
+    }
+    if (wakeSleep !== undefined) {
+      const wake = wakeSleep;
+      wakeSleep = undefined;
+      wake();
+    }
   };
   const onSigint = (): void => { interrupted = true; stop(); };
   const onAbort = (): void => { stop(); };
@@ -322,8 +373,8 @@ export async function watchCmd(
     if (out.signal.aborted) stop();
     else out.signal.addEventListener("abort", onAbort, { once: true });
   }
-  out.write(HIDE_CURSOR);
   try {
+    out.write(HIDE_CURSOR);
     while (!stopped) {
       const lines = frameLines(root, mgr, { all, color, width });
       if (lines !== undefined) {
@@ -331,8 +382,12 @@ export async function watchCmd(
       }
       if (stopped) break;
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, intervalMs);
-        void stopP.then(() => { clearTimeout(timer); resolve(); });
+        wakeSleep = resolve;
+        sleepTimer = setTimeout(() => {
+          sleepTimer = undefined;
+          wakeSleep = undefined;
+          resolve();
+        }, intervalMs);
       });
     }
   } finally {
