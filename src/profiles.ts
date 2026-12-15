@@ -21,14 +21,17 @@ const HELPER_IDENTITY = [
 
 export const HELPER_PREAMBLE = [
   ...HELPER_IDENTITY,
+  "npx, tsc and vitest (and package installs) cannot run in this sandbox, so do not spend turns trying them.",
   "Stay within the task's requested files or scope unless adjacent changes are needed to make it work.",
   "Run the relevant tests or checks before finishing, and fix failures you caused.",
+  "The project's verify gate runs automatically for you after you finish and commit, so write the code and tests carefully and do not report tests as 'not run' as a problem; state plainly what you did instead (for example 'tests written, not executable here; the verify gate runs them').",
   "Commit all of your work on the current branch before you finish.",
   "Finish with a short summary: what changed, how you verified it, and anything left undone or blocked.",
 ].join("\n");
 
 export const HELPER_READONLY_PREAMBLE = [
   ...HELPER_IDENTITY,
+  "npx, tsc and vitest (and package installs) cannot run in this sandbox, so do not spend turns trying them; do not try to run the test suite.",
   "Do not modify or commit anything; only report findings.",
   "Cite file paths and line numbers; separate facts from uncertain hypotheses and order findings by severity.",
   "Finish with a short summary of what you checked, what you found, and anything left undone.",
