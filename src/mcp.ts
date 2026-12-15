@@ -28,7 +28,7 @@ function codeFingerprint(dir: string): string {
 }
 
 /** Compact job view for status/wait/cancel; full details live in `result`. */
-function compactJob(job: Job, blockedBy: string[] = [], queuePosition?: number) {
+export function compactJob(job: Job, blockedBy: string[] = [], queuePosition?: number) {
   return {
     id: job.id,
     role: job.role,
@@ -41,6 +41,7 @@ function compactJob(job: Job, blockedBy: string[] = [], queuePosition?: number) 
     error: job.error,
     permissionDenials: job.permissionDenials,
     dependsOn: job.dependsOn,
+    dependsOnMode: job.dependsOnMode,
     blockedBy: blockedBy.length > 0 ? blockedBy : undefined,
     queuePosition,
     reverted: job.revertedAt ? true : undefined,
@@ -100,6 +101,7 @@ export function createServer(
         "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD. " +
         "Use `dependsOn` when task B needs task A's output (e.g. B writes tests against the API A is building): " +
         "B stays queued until A is done, then starts with A's commits merged into its branch; `result` and `diff` for B show only B's own work, so review A through A's own job. " +
+        "Set `dependsOnMode: 'merged'` when the dependent must build on what is really on the main branch: you must `merge` the dependencies yourself, the dependent stays queued (and listed in `blockedBy`) meanwhile, and it then starts from the current main HEAD. " +
         "Dependent jobs run sequentially, so leave `dependsOn` out for independent work. " +
         "The reply carries `queuePosition` (1 = starts next) when the job is queued, or `blockedBy` (the dependencies it waits on).",
       inputSchema: {
@@ -110,9 +112,17 @@ export function createServer(
           "Up to 5 job ids (not failed or cancelled) whose work this job needs. It waits for them to be done, " +
           "then their branches are merged into its own before it starts; if one fails or is cancelled, this job fails.",
         ),
+        dependsOnMode: z.enum(["done", "merged"]).optional().describe(
+          "When the job may start relative to `dependsOn` (default 'done'; requires dependsOn): " +
+          "'done' waits until each dependency is done or merged and merges their branches into its own; " +
+          "'merged' waits until each dependency is merged into the main branch, then brings the job's branch up to the current main HEAD. " +
+          "Use 'merged' when the dependent must build on what is really on the main branch; you must merge the dependencies yourself, the dependent stays queued meanwhile.",
+        ),
       },
     },
-    runWith(async (a: { role: string; task: string; baseRef?: string; dependsOn?: string[] }) => jobs.dispatch(a)),
+    runWith(async (a: {
+      role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
+    }) => jobs.dispatch(a)),
   );
 
   server.registerTool(

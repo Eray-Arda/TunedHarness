@@ -31,7 +31,8 @@ export interface Job {
   /** Model of the profile this job was dispatched with. */
   model?: string;
   /**
-   * HEAD right after the dependency branches were merged in, just before the helper's first run.
+   * HEAD right after the dependency branches were merged in (or the branch was brought up to the
+   * current main HEAD in `merged` mode), just before the helper's first run.
    * Present only on jobs with `dependsOn`; `result` and `diff` measure the job's own work from here.
    */
   ownBase?: string;
@@ -47,6 +48,11 @@ export interface Job {
   followUp?: boolean;
   /** Jobs whose branches are merged into this one before its first run; it stays queued until they are done. */
   dependsOn?: string[];
+  /**
+   * When a dependent job may start: `done` (the default, omitted on disk) waits until every dependency is
+   * `done`/`merged` and merges their branches in; `merged` waits until every dependency is `merged`.
+   */
+  dependsOnMode?: "done" | "merged";
   /** Number of helper runs for this job (initial run = 1). */
   runCount?: number;
   /** Earlier prompts when the job has been followed up. */
@@ -369,7 +375,9 @@ export class JobManager {
     return jobs.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async dispatch(i: { role: string; task: string; baseRef?: string; dependsOn?: string[] }): Promise<{
+  async dispatch(i: {
+    role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
+  }): Promise<{
     jobId: string; state: JobState; queuePosition?: number; blockedBy?: string[];
   }> {
     const cfg = loadConfig(this.repoRoot);
@@ -383,6 +391,7 @@ export class JobManager {
       roleInstructions: cfg.roles[i.role].instructions,
     });
 
+    const dependsOnMode = this.validateDependsOnMode(i.dependsOnMode, i.dependsOn);
     const dependsOn = this.validateDependencies(i.dependsOn);
 
     const requested = i.baseRef ?? "HEAD";
@@ -403,6 +412,7 @@ export class JobManager {
       id, role: i.role, profileName, model: profile.model, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
+      ...(dependsOn.length > 0 && dependsOnMode === "merged" ? { dependsOnMode } : {}),
     };
     writeJobFile(dir, job);
     this.tick();
@@ -536,6 +546,24 @@ export class JobManager {
     }
   }
 
+  /** Check `dependsOnMode`: only valid with `dependsOn`, and only the two known values. Defaults to `done`. */
+  private validateDependsOnMode(
+    mode: "done" | "merged" | undefined,
+    dependsOn: string[] | undefined,
+  ): "done" | "merged" {
+    if (mode === undefined) return "done";
+    if (mode !== "done" && mode !== "merged") {
+      throw new HarnessError("BAD_ARGS", `dependsOnMode must be 'done' or 'merged'; got '${String(mode)}'.`);
+    }
+    if ((dependsOn?.length ?? 0) === 0) {
+      throw new HarnessError(
+        "BAD_ARGS",
+        "dependsOnMode is only valid together with dependsOn; pass the dependency job ids as well.",
+      );
+    }
+    return mode;
+  }
+
   /** Deduplicate and check dependency ids at dispatch: each must be an existing job that has not failed or been cancelled. */
   private validateDependencies(ids: string[] | undefined): string[] {
     const deps = [...new Set(ids ?? [])];
@@ -564,11 +592,17 @@ export class JobManager {
     return job.state === "queued" && job.followUp !== true && (job.dependsOn?.length ?? 0) > 0;
   }
 
-  /** Dependencies of a queued first-run job that are not yet done or merged (empty once it may start). */
+  /**
+   * Dependencies of a queued first-run job that do not yet satisfy its `dependsOnMode` (empty once it
+   * may start): for `done` (default) any state other than `done`/`merged`; for `merged` any state other
+   * than `merged` (a done-but-unmerged dependency keeps blocking).
+   */
   blockedBy(job: Job): string[] {
     if (!this.waitsOnDependencies(job)) return [];
+    const mode = job.dependsOnMode ?? "done";
     return job.dependsOn!.filter((id) => {
       const s = this.dependencyState(id);
+      if (mode === "merged") return s !== "merged";
       return s !== "done" && s !== "merged";
     });
   }

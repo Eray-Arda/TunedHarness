@@ -246,15 +246,38 @@ export function treeOf(repoRoot: string, ref: string): string {
 }
 
 /**
- * Merge the branches `harness/<dep>` into the checked-out branch of `wtPath`, in order (the start of a
- * dependent job). A conflicting merge is aborted, leaving the worktree clean.
+ * Merge `ref` into the checked-out branch of `wtPath` (with the harness fallback identity when unset,
+ * no commit signing). A conflicting merge is aborted, leaving the worktree clean; `message` builds
+ * the thrown error from the conflicting files (or the git failure detail).
  */
-export function mergeDependencyBranches(wtPath: string, deps: string[]): void {
+function mergeRefIntoWorktree(
+  wtPath: string,
+  ref: string,
+  message: (conflicts: string[], detail: string) => string,
+): void {
   const has = (k: string) => {
     try { return git(wtPath, ["config", k]).trim().length > 0; } catch { return false; }
   };
   const ident = has("user.name") && has("user.email")
     ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
+  try {
+    git(wtPath, [...ident, "-c", "commit.gpgsign=false", "merge", "--no-edit", ref]);
+  } catch (e) {
+    let conflicts: string[] = [];
+    try {
+      conflicts = git(wtPath, ["diff", "--name-only", "--diff-filter=U"])
+        .split("\n").map((l) => l.trim()).filter(Boolean);
+    } catch { /* ignore */ }
+    try { git(wtPath, ["merge", "--abort"]); } catch { /* no merge in progress */ }
+    throw new Error(message(conflicts, gitFailMessage(e)));
+  }
+}
+
+/**
+ * Merge the branches `harness/<dep>` into the checked-out branch of `wtPath`, in order (the start of a
+ * dependent job). A conflicting merge is aborted, leaving the worktree clean.
+ */
+export function mergeDependencyBranches(wtPath: string, deps: string[]): void {
   for (const dep of deps) {
     const branch = `harness/${dep}`;
     try {
@@ -262,22 +285,24 @@ export function mergeDependencyBranches(wtPath: string, deps: string[]): void {
     } catch {
       throw new Error(`dependency ${dep}: branch ${branch} no longer exists (was it cleaned?)`);
     }
-    try {
-      git(wtPath, [...ident, "-c", "commit.gpgsign=false", "merge", "--no-edit", branch]);
-    } catch (e) {
-      let conflicts: string[] = [];
-      try {
-        conflicts = git(wtPath, ["diff", "--name-only", "--diff-filter=U"])
-          .split("\n").map((l) => l.trim()).filter(Boolean);
-      } catch { /* ignore */ }
-      try { git(wtPath, ["merge", "--abort"]); } catch { /* no merge in progress */ }
-      throw new Error(
-        conflicts.length > 0
-          ? `dependency ${dep}: merging ${branch} conflicts in ${conflicts.join(", ")}`
-          : `dependency ${dep}: merging ${branch} failed: ${gitFailMessage(e)}`,
-      );
-    }
+    mergeRefIntoWorktree(wtPath, branch, (conflicts, detail) =>
+      conflicts.length > 0
+        ? `dependency ${dep}: merging ${branch} conflicts in ${conflicts.join(", ")}`
+        : `dependency ${dep}: merging ${branch} failed: ${detail}`);
   }
+}
+
+/**
+ * Bring the checked-out branch of `wtPath` up to the main repository's current HEAD `sha` (the start
+ * of a `dependsOnMode: "merged"` dependent): fast-forwards when the worktree has no commits of its
+ * own, otherwise merges `sha`. A conflicting merge is aborted, leaving the worktree clean.
+ */
+export function mergeMainHead(wtPath: string, sha: string): void {
+  const label = `main HEAD ${sha.slice(0, 12)}`;
+  mergeRefIntoWorktree(wtPath, sha, (conflicts, detail) =>
+    conflicts.length > 0
+      ? `bringing the branch up to ${label} conflicts in ${conflicts.join(", ")}`
+      : `bringing the branch up to ${label} failed: ${detail}`);
 }
 
 /** True when local branch `branch` exists. */
