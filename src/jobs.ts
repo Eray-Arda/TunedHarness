@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync,
 } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
@@ -144,12 +144,11 @@ function isRunnerPid(pid: number): boolean {
   }
 }
 
-/** True when `pid` looks like a helper (`claude` or HARNESS_CLAUDE_BIN); guards against pid reuse. */
+/** True when `pid` looks like one of our helpers (launched with stream-json and a --settings file); guards against pid reuse. */
 function isHelperPid(pid: number): boolean {
   try {
     const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    const bin = process.env.HARNESS_CLAUDE_BIN;
-    return cmd.includes("claude") || (!!bin && cmd.includes(basename(bin)));
+    return cmd.includes("stream-json") && cmd.includes("--settings");
   } catch (e) {
     // As in isRunnerPid: with no exit status `ps` could not run, so trust the recorded pid.
     return typeof (e as { status?: unknown }).status !== "number" && pidAlive(pid);
