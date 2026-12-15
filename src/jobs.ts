@@ -493,7 +493,10 @@ export class JobManager {
     }
 
     const id = newJobId();
-    const wt = createWorktree(this.repoRoot, id, baseRef);
+    // A job with dependencies gets its worktree and branch only when it actually starts
+    // (see `start`), so a dependent that never runs leaves nothing behind for `harness clean`.
+    const planned = { path: join(this.repoRoot, ".harness", "worktrees", id), branch: `harness/${id}` };
+    const wt = dependsOn.length > 0 ? planned : createWorktree(this.repoRoot, id, baseRef);
     const dir = this.dir(id);
     mkdirSync(dir, { recursive: true });
     const job: Job = {
@@ -721,6 +724,20 @@ export class JobManager {
 
   private start(job: Job): void {
     const dir = this.dir(job.id);
+    // Dependent jobs are dispatched without a worktree; create it now from the recorded baseRef,
+    // right before the runner merges dependency branches into it.
+    if (job.followUp !== true && (job.dependsOn?.length ?? 0) > 0 && !existsSync(job.worktree)) {
+      try {
+        createWorktree(this.repoRoot, job.id, job.baseRef);
+      } catch (e) {
+        patchJob(dir, () => ({
+          state: "failed",
+          error: (e as Error).message,
+          endedAt: new Date().toISOString(),
+        }));
+        return;
+      }
+    }
     patchJob(dir, () => ({ state: "running", startedAt: new Date().toISOString() }));
     try {
       const child = spawn(process.execPath, [this.runnerPath, dir], {
@@ -830,6 +847,14 @@ export class JobManager {
     };
   }
 
+  /** True for a dependent job that has not started yet, so its worktree and branch do not exist. */
+  private worktreePending(job: Job): boolean {
+    return job.followUp !== true
+      && job.startedAt === undefined
+      && (job.dependsOn?.length ?? 0) > 0
+      && !existsSync(job.worktree);
+  }
+
   /**
    * Where the job's own work starts: `ownBase ?? baseRef`, or the merge-base of HEAD and the branch when
    * that is later (the branch merged newer main history, e.g. in a follow-up). Merged jobs keep
@@ -880,6 +905,13 @@ export class JobManager {
   } {
     const job = this.get(id);
     if (!branchExists(this.repoRoot, job.branch)) {
+      if (this.worktreePending(job)) {
+        const base = this.effectiveBase(job);
+        return {
+          jobId: id, baseRef: base, branch: job.branch, files: [], patch: "", truncated: false, totalChars: 0,
+          hint: "Job has not started yet; its worktree and branch are created when it starts.",
+        };
+      }
       throw new HarnessError("NO_BRANCH", `Branch '${job.branch}' of job '${id}' no longer exists, so its diff cannot be read.`);
     }
     const base = this.effectiveBase(job);
