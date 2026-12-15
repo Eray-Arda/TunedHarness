@@ -7,8 +7,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
+import { readCurrentActivity } from "./activity.js";
 import { repoRootOf } from "./git.js";
-import { JobManager, jobTotals, type Job, type JobManagerOptions } from "./jobs.js";
+import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions } from "./jobs.js";
 import { getMode } from "./state.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -16,7 +17,7 @@ type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean
 const TASK_PREVIEW_CHARS = 80;
 
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
-const LOADED_MODULES = ["mcp.js", "jobs.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js"];
+const LOADED_MODULES = ["mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js"];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
 function codeFingerprint(dir: string): string {
@@ -28,7 +29,12 @@ function codeFingerprint(dir: string): string {
 }
 
 /** Compact job view for status/wait/cancel; full details live in `result`. */
-export function compactJob(job: Job, blockedBy: string[] = [], queuePosition?: number) {
+export function compactJob(
+  job: Job,
+  blockedBy: string[] = [],
+  queuePosition?: number,
+  currentActivity?: string[],
+) {
   return {
     id: job.id,
     role: job.role,
@@ -38,6 +44,7 @@ export function compactJob(job: Job, blockedBy: string[] = [], queuePosition?: n
     endedAt: job.endedAt,
     lastActivity: job.lastActivity,
     lastActivityAt: job.lastActivityAt,
+    ...(job.state === "running" && currentActivity !== undefined ? { currentActivity } : {}),
     error: job.error,
     permissionDenials: job.permissionDenials,
     dependsOn: job.dependsOn,
@@ -86,7 +93,12 @@ export function createServer(
       return reply({ message: e instanceof Error ? e.message : String(e) }, true);
     }
   };
-  const view = (job: Job, queue?: Map<string, number>) => compactJob(job, jobs.blockedBy(job), queue?.get(job.id));
+  const view = (job: Job, queue?: Map<string, number>, withActivity = false) => {
+    const currentActivity = withActivity && job.state === "running"
+      ? readCurrentActivity(join(jobsDir(repoRoot), job.id))
+      : undefined;
+    return compactJob(job, jobs.blockedBy(job), queue?.get(job.id), currentActivity);
+  };
   const runWith = <A>(fn: (a: A) => object | Promise<object>) => (a: A) => run(() => fn(a))();
 
   server.registerTool(
@@ -147,13 +159,15 @@ export function createServer(
       description:
         "Show the state (queued, running, done, failed, cancelled, merged) of one job, or of all jobs when jobId is omitted. " +
         "Queued jobs carry a `queuePosition` (1 = starts next). `totals` sums job states, tokens and known cost over the listed jobs. " +
+        "Each running job carries `currentActivity`: the last up to 5 helper tool actions, oldest first (e.g. 'Edit src/foo.ts', " +
+        "'Bash npm test'), omitted when its stream log is unavailable. " +
         "Returns immediately; use `wait` to block until jobs finish.",
       inputSchema: { jobId: z.string().optional().describe("A single job id; omit for all jobs.") },
     },
     runWith(async (a: { jobId?: string }) => {
       const list = jobs.status(a.jobId);
       const queue = jobs.queuePositions();
-      return { jobs: list.map((j) => view(j, queue)), totals: jobTotals(list) };
+      return { jobs: list.map((j) => view(j, queue, true)), totals: jobTotals(list) };
     }),
   );
 
@@ -162,18 +176,31 @@ export function createServer(
     {
       description:
         "Block until all the given jobs reach a final state or timeoutSec elapses (default 300, max 600). " +
-        "Returns the jobs and `timedOut`; if timedOut is true the jobs are still running, so call `wait` again. " +
+        "Returns the jobs, `timedOut`, `anyFailed` (whether any watched job is in state failed) and `stalled` " +
+        "(ids of running jobs with lastActivityAt older than helper.stallMinutes); if timedOut is true the jobs are still running, so call `wait` again. " +
+        "Set `returnOnProblem: true` to return as soon as any watched job has failed or looks stalled instead of waiting for all jobs: " +
+        "the response then carries `earlyReturn` ('failed' or 'stalled') and timedOut is false; with the default false the wait blocks until all jobs are final or timeout. " +
+        "Each running job also carries `currentActivity` (last up to 5 helper tool actions, oldest first; omitted when unavailable). " +
         "Each job carries `lastActivityAt`; on a running job that is far in the past, the helper is probably stalled: `cancel` it and `followUp` or re-dispatch. " +
         "After they finish, call `result` for each job.",
       inputSchema: {
         jobIds: z.array(z.string()).min(1).describe("Job ids returned by dispatch."),
         timeoutSec: z.number().int().min(1).max(600).default(300).describe("Seconds to wait, 1-600."),
+        returnOnProblem: z.boolean().default(false).describe(
+          "Return as soon as any watched job has failed or looks stalled (running with lastActivityAt older than helper.stallMinutes). Default false.",
+        ),
       },
     },
-    runWith(async (a: { jobIds: string[]; timeoutSec: number }) => {
-      const r = await jobs.wait(a.jobIds, a.timeoutSec);
+    runWith(async (a: { jobIds: string[]; timeoutSec: number; returnOnProblem?: boolean }) => {
+      const r = await jobs.wait(a.jobIds, a.timeoutSec, { returnOnProblem: a.returnOnProblem === true });
       const queue = jobs.queuePositions();
-      return { jobs: r.jobs.map((j) => view(j, queue)), timedOut: r.timedOut };
+      return {
+        jobs: r.jobs.map((j) => view(j, queue, true)),
+        timedOut: r.timedOut,
+        anyFailed: r.anyFailed,
+        stalled: r.stalled,
+        ...(r.earlyReturn !== undefined ? { earlyReturn: r.earlyReturn } : {}),
+      };
     }),
   );
 

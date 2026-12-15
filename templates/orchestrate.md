@@ -56,11 +56,15 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
 
 1. `dispatch` every independent task first (they run in parallel, up to the configured limit).
 2. Call `wait` on the job ids; use `status` to check progress (queued jobs show `queuePosition`;
-   `totals` sums states, tokens and cost; `logs` via CLI if needed). Prefer short `wait` calls
-   (60-110 seconds, repeating while `timedOut` is true) over one long call, because a host may
-   move a long tool call to the background after about 120 seconds without output; between waits
-   report to the user which job is running and for how long. A `lastActivityAt` far in the past
-   means a stall.
+   `totals` sums states, tokens and cost; `logs` via CLI if needed). Running jobs carry
+   `currentActivity` (last up to 5 helper tool actions, oldest first, e.g. `Edit src/foo.ts`) in
+   `status` and `wait`, so you can see what each helper is doing now. `wait` always returns
+   `anyFailed` and `stalled`; pass `returnOnProblem: true` to return as soon as any watched job
+   failed or looks stalled (`earlyReturn: "failed" | "stalled"`, `timedOut: false`) instead of
+   waiting for all jobs. Prefer short `wait` calls (60-110 seconds, repeating while `timedOut`
+   is true) over one long call, because a host may move a long tool call to the background after
+   about 120 seconds without output; between waits report to the user which job is running and
+   for how long. A `lastActivityAt` far in the past (or an id in `stalled`) means a stall.
 3. Call `result` for each finished job: summary, diff stat, commits, verification result, run
    telemetry, structured `findings`/`findingsError` for read-only or findings-enabled roles and,
    for a `done` job, `mergeCheck` (`{clean, conflicts}`: would it conflict with the
