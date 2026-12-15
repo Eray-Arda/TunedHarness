@@ -1042,7 +1042,7 @@ worktree:
       expect(jb.error).toBe(`dependency ${a} cancelled`);
       expect(jb.endedAt).toBeTruthy();
       expect(jb.pid).toBeUndefined();
-      expect(existsSync(jb.worktree)).toBe(true);
+      expect(existsSync(jb.worktree)).toBe(false); // worktree is created lazily, so a dependent that never starts leaves none
     });
 
     it("fails the dependent cleanly when the dependency fails", async () => {
@@ -1055,7 +1055,7 @@ worktree:
       const jb = (await m.wait([b], 10)).jobs[0];
       expect(jb.state).toBe("failed");
       expect(jb.error).toBe(`dependency ${a} failed`);
-      expect(existsSync(jb.worktree)).toBe(true);
+      expect(existsSync(jb.worktree)).toBe(false);
     });
 
     it("fails the dependent when a running dependency's process vanishes", async () => {
