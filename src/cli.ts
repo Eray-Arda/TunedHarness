@@ -71,10 +71,15 @@ function writeCodexServer(root: string): void {
   server.command = "harness-mcp";
   // Codex gives MCP servers a restricted env; forward these by NAME (never values).
   let tokenEnvs: string[] = [];
+  // The default 60 s tool timeout is shorter than `wait` (default 300 s, max 600 s). A `merge` also runs the
+  // verify command on the merged result (up to verify.timeoutMinutes), so leave room for it.
+  let timeoutSec = 660;
   try {
-    tokenEnvs = Object.values(loadConfig(root).profiles)
+    const cfg = loadConfig(root);
+    tokenEnvs = Object.values(cfg.profiles)
       .map((p) => p.tokenEnv)
       .filter((x): x is string => typeof x === "string");
+    if (cfg.verify) timeoutSec = Math.max(timeoutSec, Math.ceil(cfg.verify.timeoutMinutes * 60) + 120);
   } catch { /* config missing or invalid: forward the defaults only */ }
   const existing: unknown[] = Array.isArray(server.env_vars) ? server.env_vars : [];
   const nameOf = (e: any): string | undefined => (typeof e === "string" ? e : typeof e?.name === "string" ? e.name : undefined);
@@ -84,8 +89,7 @@ function writeCodexServer(root: string): void {
     if (!seen.has(n)) { seen.add(n); merged.push(n); }
   }
   server.env_vars = merged;
-  // The default 60 s tool timeout is shorter than `wait` (default 300 s, max 600 s).
-  server.tool_timeout_sec = 660;
+  server.tool_timeout_sec = timeoutSec;
   server.required = true;
   server.supports_parallel_tool_calls = true;
   writeIfChanged(file, stringify(cfg) + "\n");

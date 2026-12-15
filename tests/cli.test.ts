@@ -146,6 +146,21 @@ describe("init", () => {
 
 describe("init: codex server entry", () => {
   const codexCfg = (r: string): any => parse(readFileSync(join(r, ".codex/config.toml"), "utf8"));
+  it("raises tool_timeout_sec above the longest merge when post-merge verification is configured", async () => {
+    const r = makeRepo();
+    mkdirSync(join(r, ".harness"), { recursive: true });
+    writeFileSync(
+      join(r, ".harness/config.yaml"),
+      `roles:
+  coder: { profile: c }
+profiles:
+  c: { backend: opencode-go, model: m }
+verify: { command: "npm test", timeoutMinutes: 20 }
+`,
+    );
+    await initCmd(r, out);
+    expect(codexCfg(r).mcp_servers.harness.tool_timeout_sec).toBeGreaterThanOrEqual(20 * 60 + 60);
+  });
   it("forwards env var names (no secrets), sets tool_timeout_sec, merges and dedupes across re-runs", async () => {
     process.env.OPENCODE_API_KEY = "sk-secret-VALUE";
     const r = makeRepo();
