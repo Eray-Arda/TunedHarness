@@ -13,6 +13,8 @@ export interface VerifyResult {
   timedOut: boolean;
   output: string;
   durationMs: number;
+  /** On a cache hit: the duration of the run that originally produced the cached result. */
+  originalDurationMs?: number;
 }
 
 const MAX_OUTPUT_CHARS = 20_000;
@@ -195,6 +197,10 @@ export interface VerificationRecord {
   outputTail?: string;
   /** True when this passing result came from the verify cache instead of running the command. */
   cached?: boolean;
+  /** On a cache hit: the duration of the run that originally produced the cached result. */
+  originalDurationMs?: number;
+  /** The worktree/checkout path where the cached verification actually ran (stored in the cache entry). */
+  originalWorktreePath?: string;
 }
 
 export function tailLines(text: string, maxLines: number): string {
@@ -211,8 +217,14 @@ function resultFromCachedRecord(record: VerificationRecord): VerifyResult {
     signal: null,
     timedOut: false,
     output: record.outputTail ?? "",
-    durationMs: 0,
+    durationMs: record.durationMs ?? 0,
+    ...(record.originalDurationMs !== undefined ? { originalDurationMs: record.originalDurationMs } : {}),
   };
+}
+
+function replaceAllLiteral(text: string, needle: string, replacement: string): string {
+  if (!needle) return text;
+  return text.split(needle).join(replacement);
 }
 
 /**
@@ -233,12 +245,26 @@ export async function runConfiguredVerification(
     } catch { /* cache errors never affect verification */ }
   }
   if (cacheCtx) {
+    const lookupStarted = Date.now();
     let hit: VerificationRecord | undefined;
     try {
       hit = readVerifyCache(cacheCtx);
     } catch { /* treat as a miss */ }
     if (hit) {
-      const record: VerificationRecord = { ...hit, cached: true };
+      let currentPath = cwd;
+      try { currentPath = realpathSync(cwd); } catch { /* keep cwd as given */ }
+      // Old cache entries predate originalWorktreePath: leave their outputTail untouched.
+      const outputTail = hit.outputTail !== undefined && hit.originalWorktreePath
+        ? replaceAllLiteral(hit.outputTail, hit.originalWorktreePath, currentPath)
+        : hit.outputTail;
+      const originalDurationMs = hit.durationMs;
+      const record: VerificationRecord = {
+        ...hit,
+        ...(outputTail !== undefined ? { outputTail } : {}),
+        cached: true,
+        durationMs: Date.now() - lookupStarted,
+        ...(originalDurationMs !== undefined ? { originalDurationMs } : {}),
+      };
       return { result: resultFromCachedRecord(record), record };
     }
   }
@@ -251,6 +277,10 @@ export async function runConfiguredVerification(
     secretEnvNames: Object.values(profiles).map((p) => p.tokenEnv).filter((n): n is string => !!n),
   });
   const outputTail = tailLines(result.output, 20);
+  let verifiedWorktreePath: string | undefined;
+  if (cacheCtx && result.ok) {
+    try { verifiedWorktreePath = realpathSync(cwd); } catch { verifiedWorktreePath = cwd; }
+  }
   const record: VerificationRecord = {
     command: verify.command,
     ok: result.ok,
@@ -259,6 +289,7 @@ export async function runConfiguredVerification(
     ...(result.timedOut ? { timedOut: true } : {}),
     durationMs: result.durationMs,
     ...(outputTail ? { outputTail } : {}),
+    ...(verifiedWorktreePath !== undefined ? { originalWorktreePath: verifiedWorktreePath } : {}),
   };
   if (cacheCtx && record.ok) {
     try {

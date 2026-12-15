@@ -93,7 +93,8 @@ describe("verify cache", () => {
     // counter.log is gitignored, so the worktree still counts as clean and hits the cache.
     const second = await runConfiguredVerification(verifyCfg(command), {}, repo, { run: hostRun });
     expect(second.record).toMatchObject({ command, ok: true, exitCode: 0, cached: true });
-    expect(second.result).toMatchObject({ ok: true, exitCode: 0, timedOut: false, durationMs: 0 });
+    expect(second.result).toMatchObject({ ok: true, exitCode: 0, timedOut: false });
+    expect(second.result.durationMs).toBeGreaterThanOrEqual(0);
     expect(second.result.output).toBe("");
     expect(runCount(repo)).toBe(1);
 

@@ -70,6 +70,8 @@ function recordFromStored(data: unknown, command: string): VerificationRecord | 
   if (d.timedOut === true) record.timedOut = true;
   if (typeof d.durationMs === "number") record.durationMs = d.durationMs;
   if (typeof d.outputTail === "string") record.outputTail = d.outputTail;
+  if (typeof d.originalDurationMs === "number") record.originalDurationMs = d.originalDurationMs;
+  if (typeof d.originalWorktreePath === "string") record.originalWorktreePath = d.originalWorktreePath;
   return record;
 }
 
