@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, status, wait, result, merge, cancel, get_mode).
+description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, followUp, status, wait, result, merge, cancel, get_mode).
 ---
 
 # Orchestrating work with TunedHarness helpers
@@ -26,6 +26,7 @@ The roles below are the usual ones. Roles are whatever `.harness/config.yaml` de
 - `coder`: making changes in a worktree.
 - `reviewer`: a second look at a branch or diff.
 - A role with `readOnly: true` cannot edit files or write via Bash; it only reports findings.
+- If a role has `instructions` in `.harness/config.yaml`, follow them; they are appended to the helper's brief.
 
 Use `get_mode` to check the current mode.
 In supervised mode, present your plan and wait for the user's go-ahead
@@ -34,16 +35,19 @@ before the first dispatch. In autonomous mode you may proceed directly.
 ## Run
 
 1. `dispatch` every independent task first (they run in parallel, up to the configured limit).
-2. Call `wait` on the job ids; use `status` to check progress.
-3. Call `result` for each finished job. It gives a summary and a diff stat only, so read the
-   actual changes with `git diff <baseRef>...harness/<jobId>` (baseRef is in the result's job
-   object), or inspect the worktree.
+2. Call `wait` on the job ids; use `status` to check progress (and `logs` via CLI if needed).
+3. Call `result` for each finished job. It gives a summary, diff stat, commits, verification
+   result and run telemetry only, so read the actual changes with
+   `git diff <baseRef>...harness/<jobId>` (baseRef is in the result's job object), or inspect
+   the worktree.
 4. Only then `merge`. Never merge a job whose diff you have not read.
-5. If a result is weak, wrong or incomplete, do not patch around it:
-   to continue or correct the job, dispatch again with `baseRef: "harness/<jobId>"`
-   and sharper instructions naming what was missing, rather than starting over.
+5. If a result is weak, wrong or incomplete, do not patch around it. If the job is `done` or
+   `failed` and its worktree still exists, call `followUp` with the jobId and sharp
+   instructions: it resumes the same helper session and worktree (faster, keeps context).
+   If `followUp` is unavailable (job merged/cleaned, or no session id), dispatch a new coder
+   with `baseRef: "harness/<jobId>"` and sharper instructions naming what was missing.
    A job failed by the configured `verify.command` includes the failing output in
-   `result.error`; fix it with a follow-up job on that branch.
+   `result.error`; fix it with `followUp` on that job.
 6. If `result` or `merge` reports `noChanges: true`, the helper committed nothing new;
    check the job's summary and do not expect a merge commit.
 7. After merging, run the project's tests yourself and check they pass. If

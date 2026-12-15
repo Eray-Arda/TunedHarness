@@ -15,13 +15,15 @@ export interface Profile {
 
 export interface HarnessConfig {
   maxParallel: number;
-  roles: Record<string, { profile: string; readOnly?: boolean }>;
+  roles: Record<string, { profile: string; readOnly?: boolean; instructions?: string }>;
   profiles: Record<string, Profile>;
   helper: {
     /** A helper still running after this many minutes is killed and marked failed. */
     timeoutMinutes: number;
     /** Cap on agentic turns per job; no cap when unset. */
     maxTurns?: number;
+    /** Pass --max-budget-usd to Claude Code (client-side estimate; may overshoot, pricing may be unknown). */
+    maxBudgetUsd?: number;
     /** Domains sandboxed Bash may reach. Empty means no network. */
     allowedDomains: string[];
     /** Give helpers the WebFetch and WebSearch tools. */
@@ -47,11 +49,18 @@ const profileSchema = z
 
 const configSchema = z.object({
   maxParallel: z.number().int().positive().default(3),
-  roles: z.record(z.string(), z.object({ profile: z.string(), readOnly: z.boolean().optional() })).default({}),
+  roles: z
+    .record(z.string(), z.object({
+      profile: z.string(),
+      readOnly: z.boolean().optional(),
+      instructions: z.string().optional(),
+    }))
+    .default({}),
   helper: z
     .object({
       timeoutMinutes: z.number().positive().default(30),
       maxTurns: z.number().int().positive().optional(),
+      maxBudgetUsd: z.number().positive().optional(),
       allowedDomains: z.array(z.string()).default([]),
       web: z.boolean().default(true),
       allowLocalBinding: z.boolean().default(false),
@@ -131,6 +140,7 @@ profiles:                   # how a helper is run
 # helper:
 #   timeoutMinutes: 30      # kill a helper that runs longer
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
+#   maxBudgetUsd: 2         # --max-budget-usd cap (client-side estimate; optional)
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch / WebSearch; false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)

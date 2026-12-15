@@ -128,6 +128,9 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(res.job.summary).toBeTruthy();
     expect(res.job.costUsd).toBeCloseTo(0.0123);
     expect(res.job.tokens).toEqual({ input: 100, output: 20, cacheRead: 7 });
+    expect(res.job.numTurns).toBe(2);
+    expect(res.job.durationMs).toBe(123);
+    expect(res.job.sessionId).toBe(`fake-session-${jobId}`);
     expect(res.job.branch).toBe(`harness/${jobId}`);
 
     const mr = await m.merge(jobId, "merge");
@@ -618,6 +621,105 @@ worktree:
     expect(await until(() => !alive(helperPid), 3000)).toBe(true);
     expect(existsSync(join(w.jobs[0].worktree, "partial-kill.txt"))).toBe(true);
   }, 25_000);
+
+  it("captures the helper session id and records it on the job", async () => {
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.sessionId).toBe(`fake-session-${jobId}`);
+    expect(job.runCount).toBe(1);
+  });
+
+  it("followUp resumes the same session in the same worktree and accumulates commits", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "first task" });
+    const first = (await m.wait([jobId], 20)).jobs[0];
+    expect(first.state).toBe("done");
+    const r = await m.followUp(jobId, "second task");
+    expect(r.jobId).toBe(jobId);
+    expect(["queued", "running"]).toContain(r.state);
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.followUp).toBeUndefined();
+    expect(job.runCount).toBe(2);
+    expect(job.task).toBe("second task");
+    expect(job.taskHistory).toEqual(["first task"]);
+    expect(job.sessionId).toBe(`fake-session-${jobId}`);
+    expect(job.summary).toContain("out-2.txt");
+    const argv = JSON.parse(readFileSync(side(job, "argv.json"), "utf8"));
+    expect(argv[argv.indexOf("--resume") + 1]).toBe(job.sessionId);
+    const log = git(job.worktree, "log", "--format=%s", `${first.baseRef}..HEAD`).trim().split("\n");
+    expect(log).toHaveLength(2);
+    expect(existsSync(join(job.worktree, "out-1.txt"))).toBe(true);
+    expect(existsSync(join(job.worktree, "out-2.txt"))).toBe(true);
+    const res = m.result(jobId);
+    expect(res.commits).toHaveLength(2);
+    expect((await m.merge(jobId, "merge")).ok).toBe(true);
+    expect(existsSync(join(repo, "out-1.txt"))).toBe(true);
+    expect(existsSync(join(repo, "out-2.txt"))).toBe(true);
+  });
+
+  it("followUp keeps the stream log across runs", async () => {
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "first" });
+    await m.wait([jobId], 20);
+    const before = readFileSync(join(m.status(jobId)[0].worktree, "..", "..", "jobs", jobId, "stream.jsonl"), "utf8");
+    await m.followUp(jobId, "second");
+    await m.wait([jobId], 20);
+    const after = readFileSync(join(m.status(jobId)[0].worktree, "..", "..", "jobs", jobId, "stream.jsonl"), "utf8");
+    expect(after.startsWith(before)).toBe(true);
+    expect((after.match(/fake-session-/g) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("followUp on a verification-failed job reruns verification and can succeed", async () => {
+    const repo = makeRepo();
+    addVerify(repo, "verify:\n  command: 'test -f out-2.txt'\n");
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "first" });
+    const failed = (await m.wait([jobId], 20)).jobs[0];
+    expect(failed.state).toBe("failed");
+    expect(failed.error).toContain("verification failed");
+    const r = await m.followUp(jobId, "create out-2.txt too");
+    expect(r.jobId).toBe(jobId);
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.verification).toMatchObject({ ok: true, exitCode: 0 });
+    expect(await m.merge(jobId, "merge")).toMatchObject({ ok: true });
+  });
+
+  it("followUp refuses jobs that cannot be resumed with clear reasons", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "first" });
+    await m.wait([jobId], 20);
+    const job = m.status(jobId)[0];
+    // dirty worktree
+    writeFileSync(join(job.worktree, "dirty.txt"), "x");
+    await expect(m.followUp(jobId, "more")).rejects.toMatchObject({ code: "WORKTREE_DIRTY" });
+    rmSync(join(job.worktree, "dirty.txt"), { force: true });
+    // merged job
+    expect((await m.merge(jobId, "merge")).ok).toBe(true);
+    await expect(m.followUp(jobId, "more")).rejects.toMatchObject({ code: "NOT_FOLLOWABLE" });
+    // missing session id
+    const other = noChangeJob(repo, "20260101-000000-feed");
+    await expect(m.followUp(other.id, "more")).rejects.toMatchObject({ code: "NO_SESSION" });
+    // running job
+    process.env.FAKE_MODE = "sleep";
+    const slow = await m.dispatch({ role: "coder", task: "slow" });
+    await expect(m.followUp(slow.jobId, "more")).rejects.toMatchObject({ code: "NOT_FOLLOWABLE" });
+    m.cancel(slow.jobId);
+  });
+
+  it("prefers whole-session token totals from modelUsage when present", async () => {
+    process.env.FAKE_MODE = "model-usage";
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "x" });
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.tokens).toEqual({ input: 999, output: 88, cacheRead: 77 });
+  });
 
   it("rejects invalid job ids and tampered job records", () => {
     const repo = makeRepo();

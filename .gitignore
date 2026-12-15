@@ -2,3 +2,5 @@ node_modules
 dist
 .harness/jobs/
 .harness/worktrees/
+.claude/settings.local.json
+.codex/config.toml

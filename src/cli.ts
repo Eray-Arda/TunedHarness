@@ -11,6 +11,8 @@ import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import { type Job, JobManager, assertJobOwned, isValidJobId, jobsDir, readJob } from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, setMode, type Mode } from "./state.js";
+import { doctorCmd } from "./doctor.js";
+export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
 
@@ -32,7 +34,13 @@ function ensureGitignore(root: string): void {
   const file = join(root, ".gitignore");
   const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
   const have = new Set(existing.split("\n").map((l) => l.trim()));
-  const missing = [".harness/jobs/", ".harness/worktrees/"].filter((l) => !have.has(l));
+  const wanted = [
+    ".harness/jobs/",
+    ".harness/worktrees/",
+    ".claude/settings.local.json",
+    ".codex/config.toml",
+  ];
+  const missing = wanted.filter((l) => !have.has(l));
   if (missing.length === 0) return;
   const sep = existing === "" || existing.endsWith("\n") ? "" : "\n";
   appendFileSync(file, sep + missing.join("\n") + "\n");
@@ -78,6 +86,8 @@ function writeCodexServer(root: string): void {
   server.env_vars = merged;
   // The default 60 s tool timeout is shorter than `wait` (default 300 s, max 600 s).
   server.tool_timeout_sec = 660;
+  server.required = true;
+  server.supports_parallel_tool_calls = true;
   writeIfChanged(file, stringify(cfg) + "\n");
 }
 
@@ -140,7 +150,8 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
 
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
   out("Claude Code: registered in .mcp.json (command 'harness-mcp'; run `npm run install:copy` in the TunedHarness checkout so it is on PATH).");
-  out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml.");
+  out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
+  out("Next: commit .gitignore, .harness/config.yaml, .mcp.json, AGENTS.md and .claude/skills/orchestrate/SKILL.md before merging helper jobs. .claude/settings.local.json and .codex/config.toml are personal and gitignored.");
   await probeModels(out);
 }
 
@@ -205,8 +216,11 @@ export async function statusCmd(cwd: string, out: Out = console.log): Promise<vo
   }
   const rows = [["ID", "ROLE", "STATE", "AGE", "TOKENS", "COST", "LAST ACTIVITY"]];
   for (const j of jobs) {
+    const activity = j.lastActivity
+      ? `${j.lastActivityAt ? `${age(j.lastActivityAt)} ` : ""}${j.lastActivity}`
+      : "";
     rows.push([
-      j.id, j.role, j.state, age(j.createdAt), tokenCell(j.tokens), costCell(j.costUsd), j.lastActivity ?? "",
+      j.id, j.role, j.state, age(j.createdAt), tokenCell(j.tokens), costCell(j.costUsd), activity,
     ]);
   }
   const w = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
@@ -227,6 +241,16 @@ function toolInput(input: any): string {
 
 export function renderEvent(ev: any): string[] {
   if (!ev || typeof ev !== "object") return [];
+  if (ev.type === "system" && ev.subtype === "init") {
+    const tools = Array.isArray(ev.tools) ? ` tools=${ev.tools.length}` : "";
+    const session = typeof ev.session_id === "string" ? ` session=${ev.session_id.slice(0, 8)}` : "";
+    const mode = typeof ev.permissionMode === "string" ? ` mode=${ev.permissionMode}` : "";
+    return [`init: model=${ev.model ?? "?"}${session}${tools}${mode}`];
+  }
+  if (ev.type === "system" && ev.subtype === "api_retry") {
+    const status = ev.error_status ? ` HTTP ${ev.error_status}` : "";
+    return [`api retry ${ev.attempt ?? "?"}${status}`];
+  }
   if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
     const lines: string[] = [];
     for (const c of ev.message.content) {
@@ -246,7 +270,10 @@ export function renderEvent(ev: any): string[] {
       && Object.values(mu).some((entry: any) => entry?.costBasis === "unknown");
     const cost = !unknownCost && typeof ev.total_cost_usd === "number"
       ? ` (cost $${ev.total_cost_usd.toFixed(4)})` : "";
-    return [`result [${ev.subtype ?? "?"}]: ${short(ev.result ?? "", 300)}${tokens}${cost}`];
+    const turns = typeof ev.num_turns === "number" ? `${ev.num_turns} turns` : "";
+    const dur = typeof ev.duration_ms === "number" ? `${(ev.duration_ms / 1000).toFixed(1)}s` : "";
+    const telemetry = turns || dur ? ` (${[turns, dur].filter(Boolean).join(", ")})` : "";
+    return [`result [${ev.subtype ?? "?"}]: ${short(ev.result ?? "", 300)}${tokens}${cost}${telemetry}`];
   }
   return [];
 }
@@ -347,6 +374,11 @@ export function buildProgram(): Command {
   p.command("clean").option("--done", "only merged, cancelled and failed jobs")
     .description("remove worktrees and branches of finished jobs")
     .action((o: { done?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
+  p.command("doctor").description("check config, tokens, tools, sandbox and host setup")
+    .action(() => run(async () => {
+      const r = doctorCmd(process.cwd(), console.log);
+      if (r.failures > 0) process.exitCode = 1;
+    }));
   return p;
 }
 

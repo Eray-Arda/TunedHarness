@@ -16,7 +16,7 @@ function build(
   env: Record<string, string>,
   prompt = "do it",
   name = "p1",
-  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string } = {},
+  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string } = {},
 ) {
   return buildHelperLaunch({
     profileName: name,
@@ -228,6 +228,20 @@ describe("buildHelperLaunch", () => {
     expect(l.args[i + 1]).toBe("60");
   });
 
+  it("helper.maxBudgetUsd adds --max-budget-usd", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
+      helper: { timeoutMinutes: 30, allowedDomains: [], web: false, maxBudgetUsd: 2.5 },
+    });
+    const i = l.args.indexOf("--max-budget-usd");
+    expect(i).toBeGreaterThan(-1);
+    expect(l.args[i + 1]).toBe("2.5");
+  });
+
+  it("maxBudgetUsd unset omits --max-budget-usd", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" });
+    expect(l.args).not.toContain("--max-budget-usd");
+  });
+
   it("maxTurns unset omits --max-turns", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
       helper: { timeoutMinutes: 30, allowedDomains: [], web: false },
@@ -241,6 +255,7 @@ describe("buildHelperLaunch", () => {
     for (const t of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) expect(d).toContain(t);
     expect(l.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
     expect(l.args[1]).toContain("Do not modify or commit anything");
+    expect(l.args[1]).toContain("Cite file paths and line numbers");
     expect(l.args[1]).not.toContain("Commit all of your work");
   });
 
@@ -271,12 +286,42 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" });
     expect(HELPER_PREAMBLE).toContain("helper, not the orchestrator");
     expect(HELPER_PREAMBLE).toContain("AGENTS.md or CLAUDE.md");
+    expect(HELPER_PREAMBLE).toMatch(/tests or checks/i);
     expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
     expect(disallowedOf(l).split(",")).not.toContain("Write");
   });
 
   it("custom missing token names tokenEnv", () => {
     expect(() => build({ backend: "custom", model: "m", baseUrl: "https://x", tokenEnv: "MY_TOK" }, {})).toThrow(/MY_TOK/);
+  });
+
+  it("appends role instructions to the preamble", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
+      roleInstructions: "Focus on security and cite file paths.",
+    });
+    expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(l.args[1]).toContain("Role instructions:\nFocus on security and cite file paths.");
+    expect(l.args[1]).toContain("\n\ndo it");
+  });
+
+  it("appends role instructions to read-only preamble too", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "review", "p1", {
+      readOnly: true, roleInstructions: "Only report findings, ordered by severity.",
+    });
+    expect(l.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
+    expect(l.args[1]).toContain("Only report findings, ordered by severity.");
+  });
+
+  it("resumeSessionId adds --resume with the session id", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { resumeSessionId: "sess-123" });
+    const i = l.args.indexOf("--resume");
+    expect(i).toBeGreaterThan(-1);
+    expect(l.args[i + 1]).toBe("sess-123");
+  });
+
+  it("no resumeSessionId -> no --resume", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" });
+    expect(l.args).not.toContain("--resume");
   });
 
   it("prompt passes verbatim as one arg", () => {

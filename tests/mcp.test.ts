@@ -74,16 +74,17 @@ afterEach(() => {
 });
 
 describe("mcp server", { timeout: 30_000 }, () => {
-  it("lists exactly the 7 tools, no set_mode, with orchestrator guidance", async () => {
+  it("lists exactly the 8 tools, no set_mode, with orchestrator guidance", async () => {
     const client = await connect(makeRepo());
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ["cancel", "dispatch", "get_mode", "merge", "result", "status", "wait"],
+      ["cancel", "dispatch", "followUp", "get_mode", "merge", "result", "status", "wait"],
     );
     const desc = (n: string) => tools.find((t) => t.name === n)!.description ?? "";
     expect(desc("dispatch")).toMatch(/immediately/i);
     expect(desc("dispatch")).toMatch(/worktree/i);
     expect(desc("dispatch")).toMatch(/wait/);
+    expect(desc("followUp")).toMatch(/resume/i);
     expect(desc("result")).toMatch(/read/i);
     expect(desc("merge")).toMatch(/refus/i);
     expect(desc("get_mode")).toMatch(/user/i);
@@ -209,6 +210,24 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(r.data.job.task).toBe(task);
     expect(r.data.job.summary).toBeTruthy();
     expect(r.data.commits.length).toBeGreaterThan(0);
+  });
+
+  it("followUp tool resumes a done job and returns the job's new state", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const d = await call(client, "dispatch", { role: "coder", task: "first" });
+    const jobId = d.data.jobId as string;
+    await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    const f = await call(client, "followUp", { jobId, task: "second" });
+    expect(f.isError).toBeFalsy();
+    expect(f.data.jobId).toBe(jobId);
+    expect(["queued", "running"]).toContain(f.data.state);
+    const w = await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(w.data.jobs[0].state).toBe("done");
+    const r = await call(client, "result", { jobId });
+    expect(r.data.job.task).toBe("second");
+    expect(r.data.job.runCount).toBe(2);
+    expect(r.data.commits.length).toBeGreaterThanOrEqual(2);
   });
 
   it("cancel returns a compact job", async () => {

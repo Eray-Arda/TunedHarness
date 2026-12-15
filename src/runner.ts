@@ -88,7 +88,9 @@ async function main(): Promise<void> {
   if (!jobDir) throw new Error("usage: harness-runner <jobDir>");
   const finish = (patch: Partial<Job>) =>
     patchJob(jobDir, (j) =>
-      j.state === "running" ? { ...patch, endedAt: new Date().toISOString() } : null);
+      j.state === "running"
+        ? { ...patch, followUp: undefined, endedAt: new Date().toISOString() }
+        : null);
 
   try {
     const job = readJob(jobDir);
@@ -97,9 +99,15 @@ async function main(): Promise<void> {
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
-    prepareWorktree(repoRoot, job.worktree, cfg.worktree);
+    const resumed = job.followUp === true;
+    if (resumed) {
+      if (!job.sessionId) throw new Error("follow-up job has no session id to resume");
+      if (!existsSync(job.worktree)) throw new Error(`follow-up worktree is missing: ${job.worktree}`);
+    } else {
+      prepareWorktree(repoRoot, job.worktree, cfg.worktree);
+    }
     // Linked paths (e.g. node_modules) are symlinks into the main tree; never auto-commit them.
-    if (cfg.worktree.link.length > 0) {
+    if (!resumed && cfg.worktree.link.length > 0) {
       const p = git(job.worktree, ["rev-parse", "--git-path", "info/exclude"]).trim();
       const file = isAbsolute(p) ? p : resolve(job.worktree, p);
       mkdirSync(dirname(file), { recursive: true });
@@ -115,12 +123,19 @@ async function main(): Promise<void> {
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
+      roleInstructions: cfg.roles[job.role].instructions,
+      resumeSessionId: resumed ? job.sessionId : undefined,
     });
 
     const streamFile = join(jobDir, "stream.jsonl");
     const stderrFile = join(jobDir, "stderr.log");
-    writeFileSync(streamFile, "");
-    writeFileSync(stderrFile, "");
+    if (!resumed) {
+      writeFileSync(streamFile, "");
+      writeFileSync(stderrFile, "");
+    } else {
+      if (!existsSync(streamFile)) writeFileSync(streamFile, "");
+      if (!existsSync(stderrFile)) writeFileSync(stderrFile, "");
+    }
 
     const child = spawn(launch.bin, launch.args, {
       cwd: job.worktree,
@@ -144,9 +159,12 @@ async function main(): Promise<void> {
       t.unref();
     });
 
+    let sessionId: string | undefined = job.sessionId;
     let summary: string | undefined;
     let costUsd: number | undefined;
     let tokens: Job["tokens"];
+    let numTurns: number | undefined;
+    let durationMs: number | undefined;
     let resultIsError = false;
     let resultSubtype: string | undefined;
     let resultText: string | undefined;
@@ -174,6 +192,10 @@ async function main(): Promise<void> {
       try { ev = JSON.parse(line); } catch { return; }
       const act = describeEvent(ev);
       if (act) lastActivity = act;
+      if (typeof ev.session_id === "string" && ev.session_id && ev.session_id !== sessionId) {
+        sessionId = ev.session_id;
+        patchJob(jobDir, (j) => (j.state === "running" ? { sessionId } : null));
+      }
       // Without bypassPermissions a headless helper is refused every edit and command: stop it at once.
       if (ev.type === "system" && ev.subtype === "init" && typeof ev.permissionMode === "string"
         && ev.permissionMode !== "bypassPermissions") {
@@ -190,8 +212,27 @@ async function main(): Promise<void> {
         }
         if (typeof ev.subtype === "string") resultSubtype = ev.subtype;
         if (ev.is_error === true) resultIsError = true;
-        if (ev.usage && typeof ev.usage === "object") {
-          const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+        if (typeof ev.num_turns === "number" && Number.isFinite(ev.num_turns)) numTurns = ev.num_turns;
+        if (typeof ev.duration_ms === "number" && Number.isFinite(ev.duration_ms)) durationMs = ev.duration_ms;
+        const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+        let fromModelUsage: Job["tokens"];
+        if (ev.modelUsage && typeof ev.modelUsage === "object") {
+          let input = 0, output = 0, cacheRead = 0, seen = false;
+          for (const entry of Object.values(ev.modelUsage) as any[]) {
+            if (!entry || typeof entry !== "object") continue;
+            if (typeof entry.inputTokens === "number" || typeof entry.outputTokens === "number"
+              || typeof entry.cacheReadInputTokens === "number") {
+              seen = true;
+              input += num(entry.inputTokens);
+              output += num(entry.outputTokens);
+              cacheRead += num(entry.cacheReadInputTokens);
+            }
+          }
+          if (seen) fromModelUsage = { input, output, cacheRead };
+        }
+        if (fromModelUsage) {
+          tokens = fromModelUsage;
+        } else if (ev.usage && typeof ev.usage === "object") {
           tokens = {
             input: num(ev.usage.input_tokens),
             output: num(ev.usage.output_tokens),
@@ -207,7 +248,8 @@ async function main(): Promise<void> {
       if (lastActivity !== flushedActivity && Date.now() - lastFlush > 500) {
         flushedActivity = lastActivity;
         lastFlush = Date.now();
-        patchJob(jobDir, (j) => (j.state === "running" ? { lastActivity } : null));
+        const lastActivityAt = new Date().toISOString();
+        patchJob(jobDir, (j) => (j.state === "running" ? { lastActivity, lastActivityAt } : null));
       }
     };
 
@@ -236,9 +278,12 @@ async function main(): Promise<void> {
     handleLine(buf);
 
     const base: Partial<Job> = {
+      ...(sessionId !== undefined ? { sessionId } : {}),
       ...(summary !== undefined ? { summary } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),
       ...(tokens !== undefined ? { tokens } : {}),
+      ...(numTurns !== undefined ? { numTurns } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
       ...(permissionDenials > 0 ? { permissionDenials } : {}),
       ...(lastActivity !== undefined ? { lastActivity } : {}),
     };

@@ -16,15 +16,16 @@ const side = join(process.env.FAKE_SIDE_DIR, id);
 mkdirSync(side, { recursive: true });
 writeFileSync(join(side, "prompt.txt"), prompt);
 writeFileSync(join(side, "helper.pid"), String(process.pid));
+writeFileSync(join(side, "argv.json"), JSON.stringify(argv));
 const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const git = (...a) => execFileSync("git", a, { cwd, stdio: "ignore" });
 const usage = { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 7 };
 
 if (mode === "default-mode") {
-  emit({ type: "system", subtype: "init", permissionMode: "default" });
+  emit({ type: "system", subtype: "init", permissionMode: "default", session_id: `fake-session-${id}` });
   await new Promise((r) => setTimeout(r, 30_000));
 }
-emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions" });
+emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions", session_id: `fake-session-${id}` });
 
 if (mode === "denied") {
   emit({
@@ -78,6 +79,18 @@ if (mode === "grandchild") {
   process.on("SIGTERM", () => { /* deliberately ignore */ });
   emit({ type: "assistant", message: { content: [{ type: "text", text: "ignoring SIGTERM" }] } });
   setInterval(() => {}, 1000);
+} else if (mode === "model-usage") {
+  const n = readdirSync(cwd).filter((f) => f.startsWith("out-")).length + 1;
+  const file = `out-${n}.txt`;
+  writeFileSync(file, `output of ${id}\n`);
+  git("add", file);
+  git("commit", "-q", "-m", `fake work ${id}`);
+  emit({
+    type: "result", subtype: "success", result: "done",
+    total_cost_usd: 0.5, usage,
+    modelUsage: { m1: { inputTokens: 999, outputTokens: 88, cacheReadInputTokens: 77 } },
+  });
+  process.exit(0);
 } else if (mode === "unknown-cost") {
   const n = readdirSync(cwd).filter((f) => f.startsWith("out-")).length + 1;
   const file = `out-${n}.txt`;
@@ -87,7 +100,7 @@ if (mode === "grandchild") {
   emit({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
   emit({
     type: "result", subtype: "success", result: `Finished ${file}`,
-    total_cost_usd: 9.99, usage,
+    total_cost_usd: 9.99, usage, num_turns: 2, duration_ms: 123,
     modelUsage: { m1: { costBasis: "unknown" } },
   });
   process.exit(0);
@@ -111,7 +124,7 @@ if (mode === "grandchild") {
   emit({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
   emit({
     type: "result", subtype: "success", result: `Finished ${file}`,
-    total_cost_usd: 0.0123, usage,
+    total_cost_usd: 0.0123, usage, num_turns: 2, duration_ms: 123,
   });
   process.exit(0);
 }

@@ -95,6 +95,22 @@ export function createServer(
   );
 
   server.registerTool(
+    "followUp",
+    {
+      description:
+        "Continue a done or failed job by resuming (--resume) its helper session in the same worktree and branch; faster and cheaper " +
+        "than a fresh helper because the model keeps its context. Use this to fix review feedback or a failed verification gate. " +
+        "Only works when the job recorded a session id and its worktree still exists (not merged/cleaned). " +
+        "Next: call `wait`, then `result`; merge only after reading the updated diff.",
+      inputSchema: {
+        jobId: z.string().describe("Job id of a done or failed job to resume."),
+        task: z.string().describe("Follow-up instructions for the same helper session."),
+      },
+    },
+    runWith(async (a: { jobId: string; task: string }) => jobs.followUp(a.jobId, a.task)),
+  );
+
+  server.registerTool(
     "status",
     {
       description:

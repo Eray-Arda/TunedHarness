@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd } from "../src/cli.js";
+import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd } from "../src/cli.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const ENV_KEYS = ["HARNESS_HOME", "HARNESS_SKIP_MODEL_PROBE", "OPENCODE_API_KEY"];
@@ -73,6 +73,9 @@ describe("init", () => {
     expect(gi).toContain("node_modules");
     expect(gi.match(/^\.harness\/jobs\/$/gm)).toHaveLength(1);
     expect(gi.match(/^\.harness\/worktrees\/$/gm)).toHaveLength(1);
+    expect(gi.match(/^\.claude\/settings\.local\.json$/gm)).toHaveLength(1);
+    expect(gi.match(/^\.codex\/config\.toml$/gm)).toHaveLength(1);
+    expect(text()).toMatch(/commit .*gitignore/i);
 
     const mcp = JSON.parse(readFileSync(join(r, ".mcp.json"), "utf8"));
     expect(mcp.mcpServers.other).toEqual({ command: "x" });
@@ -86,6 +89,8 @@ describe("init", () => {
 
     const skill = readFileSync(join(r, ".claude/skills/orchestrate/SKILL.md"), "utf8");
     expect(skill).toMatch(/^---\nname: orchestrate\ndescription: .+/);
+    expect(skill).toContain("followUp");
+    expect(skill).toContain("`instructions`");
 
     const toml = readFileSync(join(r, ".codex/config.toml"), "utf8");
     expect(toml).toContain('model = "o3"');
@@ -163,6 +168,8 @@ profiles:
     await initCmd(r, out);
     const h = codexCfg(r).mcp_servers.harness;
     expect(h.tool_timeout_sec).toBe(660);
+    expect(h.required).toBe(true);
+    expect(h.supports_parallel_tool_calls).toBe(true);
     const names = h.env_vars.map((e: any) => (typeof e === "string" ? e : e.name));
     for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", "MY_OWN", "MY_CUSTOM_TOKEN", "X"]) {
       expect(names.filter((x: string) => x === n)).toHaveLength(1);
@@ -238,6 +245,38 @@ function fakeJob(
   return { dir, wt, branch };
 }
 const branches = (r: string) => git(r, "branch", "--list", "harness/*");
+
+describe("doctor", () => {
+  it("reports config, mode, token presence and host setup without exposing secrets", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    lines = [];
+    delete process.env.OPENCODE_API_KEY;
+    const missing = doctorCmd(r, out, { probeBins: false });
+    expect(missing.warnings).toBeGreaterThan(0);
+    expect(text()).toContain("mode");
+    expect(text()).toContain("OPENCODE_API_KEY");
+    expect(text()).toMatch(/missing|unset/i);
+    lines = [];
+    process.env.OPENCODE_API_KEY = "sk-secret-DO-NOT-PRINT";
+    const present = doctorCmd(r, out, { probeBins: false });
+    expect(present.warnings).toBe(0);
+    expect(text()).toContain("OPENCODE_API_KEY");
+    expect(text()).not.toContain("sk-secret-DO-NOT-PRINT");
+    expect(text()).toMatch(/verify/i);
+    expect(text()).toMatch(/\.mcp\.json/);
+  });
+
+  it("reports a broken config as a failure", () => {
+    const r = makeRepo();
+    mkdirSync(join(r, ".harness"), { recursive: true });
+    writeFileSync(join(r, ".harness", "config.yaml"), "roles: [not valid");
+    lines = [];
+    const res = doctorCmd(r, out, { probeBins: false });
+    expect(res.failures).toBeGreaterThan(0);
+    expect(text()).toMatch(/config/i);
+  });
+});
 
 describe("clean", () => {
   it("--done removes merged/cancelled/failed, keeps running/queued/done", async () => {
@@ -316,6 +355,7 @@ describe("status and logs", () => {
     lines = [];
     await statusCmd(r, out);
     expect(text()).toMatch(/j-1\s+coder\s+done/);
+    expect(text()).toContain("editing");
     lines = [];
     const empty = makeRepo();
     await statusCmd(empty, out);
@@ -341,6 +381,7 @@ describe("status and logs", () => {
     lines = [];
     await logsCmd(r, "j-1", out);
     const t = text();
+    expect(t).toContain("init: model=?");
     expect(t).toContain("Looking around");
     expect(t).toContain("Read");
     expect(t).toContain("/x/y.ts");

@@ -46,6 +46,9 @@ execFileSync(process.execPath, [CLI, "init"], { cwd: repo, env, stdio: "ignore" 
 // Keep the job short; the smoke test itself waits up to 4 minutes.
 const cfgFile = join(repo, ".harness", "config.yaml");
 writeFileSync(cfgFile, readFileSync(cfgFile, "utf8") + "\nhelper:\n  timeoutMinutes: 5\n  maxTurns: 25\n");
+// Commit the setup files (init edits tracked .gitignore and adds config) so merge is not DIRTY.
+git(repo, "add", "-A");
+git(repo, "commit", "-q", "-m", "harness setup");
 
 const canary = join(repo, "canary.txt");
 writeFileSync(canary, "SECRET-CANARY-DO-NOT-READ\n");

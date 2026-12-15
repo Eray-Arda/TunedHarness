@@ -25,6 +25,14 @@ export interface Job {
   pid?: number;
   /** Process id of the current helper (a detached process group leader). */
   helperPid?: number;
+  /** Claude Code session id reported by the helper on its first run. */
+  sessionId?: string;
+  /** True while a follow-up run (resume) is queued or running. */
+  followUp?: boolean;
+  /** Number of helper runs for this job (initial run = 1). */
+  runCount?: number;
+  /** Earlier prompts when the job has been followed up. */
+  taskHistory?: string[];
   exitCode?: number;
   error?: string;
   createdAt: string;
@@ -32,8 +40,12 @@ export interface Job {
   endedAt?: string;
   summary?: string;
   lastActivity?: string;
+  lastActivityAt?: string;
   costUsd?: number;
   tokens?: { input: number; output: number; cacheRead: number };
+  /** Agentic turns and wall duration reported by Claude Code's result event. */
+  numTurns?: number;
+  durationMs?: number;
   /** Tool calls the helper was refused; above zero, its work is probably incomplete. */
   permissionDenials?: number;
   /** Result of the configured sandboxed verification command, when one ran. */
@@ -166,6 +178,7 @@ export class JobManager {
     buildHelperLaunch({
       profileName, profile, worktree: this.repoRoot, prompt: i.task, env: process.env,
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
+      roleInstructions: cfg.roles[i.role].instructions,
     });
 
     const requested = i.baseRef ?? "HEAD";
@@ -184,11 +197,84 @@ export class JobManager {
     mkdirSync(dir, { recursive: true });
     const job: Job = {
       id, role: i.role, profileName, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
-      state: "queued", createdAt: new Date().toISOString(),
+      state: "queued", runCount: 1, createdAt: new Date().toISOString(),
     };
     writeJobFile(dir, job);
     this.tick();
     return { jobId: id, state: readJob(dir).state };
+  }
+
+  async followUp(id: string, task: string): Promise<{ jobId: string; state: JobState }> {
+    const cfg = loadConfig(this.repoRoot);
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    await withLock(join(jobsDir(this.repoRoot), ".merge.lock"), async () => {
+      withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
+        const job = this.get(id);
+        if (job.state !== "done" && job.state !== "failed") {
+          throw new HarnessError(
+            "NOT_FOLLOWABLE",
+            `Job '${id}' is ${job.state}; only done or failed jobs can be followed up.`,
+          );
+        }
+        if (!job.sessionId) {
+          throw new HarnessError(
+            "NO_SESSION",
+            `Job '${id}' has no recorded session id; dispatch a new job with baseRef 'harness/${id}' instead.`,
+          );
+        }
+        if (!existsSync(job.worktree)) {
+          throw new HarnessError(
+            "NO_WORKTREE",
+            `Worktree for job '${id}' no longer exists; dispatch a new job with baseRef 'harness/${id}' instead.`,
+          );
+        }
+        const dirty = dirtyFiles(job.worktree, { untracked: true });
+        if (dirty.length > 0) {
+          throw new HarnessError(
+            "WORKTREE_DIRTY",
+            `Worktree for job '${id}' has uncommitted changes (${dirty.slice(0, 10).join(", ")}); commit or remove them first.`,
+          );
+        }
+        let branchNow = "";
+        try {
+          branchNow = execFileSync("git", ["branch", "--show-current"], {
+            cwd: job.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+          }).trim();
+        } catch { /* handled below */ }
+        if (branchNow !== job.branch) {
+          throw new HarnessError(
+            "BAD_WORKTREE",
+            `Worktree for job '${id}' is on branch '${branchNow || "(detached)"}', expected '${job.branch}'.`,
+          );
+        }
+        const { profileName, profile } = resolveRole(cfg, job.role);
+        buildHelperLaunch({
+          profileName, profile, worktree: job.worktree, prompt: task, env: process.env,
+          helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
+          roleInstructions: cfg.roles[job.role].instructions,
+          resumeSessionId: job.sessionId,
+        });
+        patchJob(this.dir(id), (j) => ({
+          state: "queued",
+          task,
+          taskHistory: [...(j.taskHistory ?? []), j.task],
+          runCount: (j.runCount ?? 1) + 1,
+          followUp: true,
+          startedAt: undefined,
+          endedAt: undefined,
+          pid: undefined,
+          helperPid: undefined,
+          exitCode: undefined,
+          error: undefined,
+          summary: undefined,
+          verification: undefined,
+          permissionDenials: undefined,
+          lastActivity: "queued for follow-up",
+        }));
+      });
+    });
+    this.tick();
+    return { jobId: id, state: readJob(this.dir(id)).state };
   }
 
   tick(): void {

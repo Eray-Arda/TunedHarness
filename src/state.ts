@@ -5,7 +5,7 @@ import { harnessHome } from "./paths.js";
 
 export type Mode = "supervised" | "autonomous";
 
-export const HARNESS_TOOLS = ["dispatch", "status", "wait", "result", "merge", "cancel", "get_mode"] as const;
+export const HARNESS_TOOLS = ["dispatch", "followUp", "status", "wait", "result", "merge", "cancel", "get_mode"] as const;
 export const ALWAYS_ALLOWED = ["status", "wait", "result", "get_mode"] as const;
 
 /** First 16 hex chars of sha256 of the repo's realpath. */

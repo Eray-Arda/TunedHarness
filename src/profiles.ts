@@ -20,14 +20,17 @@ const HELPER_IDENTITY = [
 
 export const HELPER_PREAMBLE = [
   ...HELPER_IDENTITY,
+  "Stay within the task's requested files or scope unless adjacent changes are needed to make it work.",
+  "Run the relevant tests or checks before finishing, and fix failures you caused.",
   "Commit all of your work on the current branch before you finish.",
-  "Finish with a short summary of what changed and anything left undone.",
+  "Finish with a short summary: what changed, how you verified it, and anything left undone or blocked.",
 ].join("\n");
 
 export const HELPER_READONLY_PREAMBLE = [
   ...HELPER_IDENTITY,
   "Do not modify or commit anything; only report findings.",
-  "Finish with a short summary of what changed and anything left undone.",
+  "Cite file paths and line numbers; separate facts from uncertain hypotheses and order findings by severity.",
+  "Finish with a short summary of what you checked, what you found, and anything left undone.",
 ].join("\n");
 
 const BASE_DISALLOWED_TOOLS = [
@@ -70,6 +73,10 @@ export function buildHelperLaunch(input: {
   readOnly?: boolean;
   /** Common git dir of the repository; its hooks/config/exclude stay read-only to helpers. */
   gitCommonDir?: string;
+  /** Extra role-specific guidance appended to the preamble. */
+  roleInstructions?: string;
+  /** Resume this Claude Code session instead of starting a fresh one. */
+  resumeSessionId?: string;
 }): HelperLaunch {
   const { profileName, profile, worktree, prompt } = input;
   const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, allowLocalBinding: false };
@@ -168,7 +175,9 @@ export function buildHelperLaunch(input: {
   writeFileSync(tmpFile, JSON.stringify(settings, null, 2) + "\n");
   renameSync(tmpFile, settingsFile);
 
-  const preamble = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE;
+  const basePreamble = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE;
+  const extra = input.roleInstructions?.trim();
+  const preamble = extra ? `${basePreamble}\n\nRole instructions:\n${extra}` : basePreamble;
   const args = [
     "-p", preamble + "\n\n" + prompt,
     "--settings", settingsFile,
@@ -181,6 +190,12 @@ export function buildHelperLaunch(input: {
   ];
   if (helper.maxTurns !== undefined) {
     args.push("--max-turns", String(helper.maxTurns));
+  }
+  if (helper.maxBudgetUsd !== undefined) {
+    args.push("--max-budget-usd", String(helper.maxBudgetUsd));
+  }
+  if (input.resumeSessionId) {
+    args.push("--resume", input.resumeSessionId);
   }
   return {
     bin: input.env.HARNESS_CLAUDE_BIN ?? "claude",

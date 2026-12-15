@@ -1,0 +1,127 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadConfig } from "./config.js";
+import { HarnessError } from "./errors.js";
+import { repoRootOf } from "./git.js";
+import { getMode } from "./state.js";
+import { harnessHome } from "./paths.js";
+import { verifySandboxAvailable } from "./verify.js";
+
+export type DoctorOut = (line: string) => void;
+export interface DoctorOptions {
+  env?: NodeJS.ProcessEnv;
+  probeBins?: boolean;
+}
+export interface DoctorResult {
+  failures: number;
+  warnings: number;
+}
+
+/** Read-only environment/setup diagnostics; never prints secret values. */
+export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {}): DoctorResult {
+  const env = opts.env ?? process.env;
+  let failures = 0;
+  let warnings = 0;
+  const ok = (name: string, detail: string) => out(`[ok] ${name}: ${detail}`);
+  const warn = (name: string, detail: string) => { warnings++; out(`[warn] ${name}: ${detail}`); };
+  const fail = (name: string, detail: string) => { failures++; out(`[fail] ${name}: ${detail}`); };
+
+  let root: string;
+  try {
+    root = repoRootOf(cwd);
+  } catch (e) {
+    fail("repo", e instanceof Error ? e.message : String(e));
+    return { failures, warnings };
+  }
+  ok("repo", root);
+
+  let cfg: ReturnType<typeof loadConfig> | undefined;
+  try {
+    cfg = loadConfig(root);
+    ok("config", `.harness/config.yaml (${Object.keys(cfg.roles).length} roles, ${Object.keys(cfg.profiles).length} profiles)`);
+  } catch (e) {
+    fail("config", e instanceof Error ? e.message : String(e));
+  }
+
+  ok("mode", getMode(root));
+
+  if (cfg) {
+    const required = new Set<string>();
+    const missing = new Set<string>();
+    for (const profile of Object.values(cfg.profiles)) {
+      const name = profile.backend === "opencode-go" ? "OPENCODE_API_KEY"
+        : profile.backend === "custom" ? profile.tokenEnv : undefined;
+      if (!name) continue;
+      required.add(name);
+      if (!env[name]) missing.add(name);
+    }
+    if (missing.size > 0) {
+      warn("tokens", `missing from this environment: ${[...missing].join(", ")} (helpers using those profiles fail dispatch)`);
+    } else if (required.size > 0) {
+      ok("tokens", `${[...required].join(", ")} set (values not shown)`);
+    } else {
+      ok("tokens", "no token variables required by configured profiles");
+    }
+    for (const [role, entry] of Object.entries(cfg.roles)) {
+      const flags = [entry.profile, entry.readOnly ? "readOnly" : "writable", entry.instructions ? "instructions" : ""].filter(Boolean);
+      out(`     role ${role}: ${flags.join(", ")}`);
+    }
+    if (cfg.verify) {
+      if (verifySandboxAvailable()) ok("verify", `sandbox available for '${cfg.verify.command}'`);
+      else warn("verify", "no sandbox-exec/bwrap found; verify.command will fail");
+    } else {
+      ok("verify", "not configured");
+    }
+  }
+
+  try {
+    const mcp = JSON.parse(readFileSync(join(root, ".mcp.json"), "utf8"));
+    if (mcp?.mcpServers?.harness) ok(".mcp.json", "harness server registered");
+    else warn(".mcp.json", "harness server missing; run `harness init`");
+  } catch {
+    warn(".mcp.json", "missing or unreadable; run `harness init`");
+  }
+  if (existsSync(join(root, ".codex", "config.toml"))) ok(".codex/config.toml", "present");
+  else warn(".codex/config.toml", "missing; run `harness init`");
+  if (existsSync(join(root, ".claude", "skills", "orchestrate", "SKILL.md"))) ok("skill", "orchestrate skill installed");
+  else warn("skill", "missing .claude/skills/orchestrate/SKILL.md; run `harness init`");
+  try {
+    const agents = readFileSync(join(root, "AGENTS.md"), "utf8");
+    if (agents.includes("<!-- harness:start -->")) ok("AGENTS.md", "harness section present");
+    else warn("AGENTS.md", "harness section missing; run `harness init`");
+  } catch {
+    warn("AGENTS.md", "missing; run `harness init`");
+  }
+  ok("harness home", harnessHome(env));
+
+  if (opts.probeBins !== false) {
+    const run = (bin: string, args: string[]) => {
+      const r = spawnSync(bin, args, { encoding: "utf8", timeout: 4000, env });
+      if (r.error) {
+        return { ok: false as const, detail: (r.error as NodeJS.ErrnoException).code ?? r.error.message, raw: "" };
+      }
+      const raw = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
+      return { ok: r.status === 0, detail: raw.split("\n")[0] ?? "", raw };
+    };
+    const claudeBin = env.HARNESS_CLAUDE_BIN ?? "claude";
+    const cv = run(claudeBin, ["--version"]);
+    if (cv.ok) ok("claude", cv.detail || claudeBin);
+    else fail("claude", `${claudeBin}: ${cv.detail || "not runnable (helpers need the claude CLI)"}`);
+    if (claudeBin === "claude" || claudeBin.endsWith("/claude")) {
+      const auth = run("claude", ["auth", "status"]);
+      if (auth.ok) {
+        try {
+          const data = JSON.parse(auth.raw);
+          out(`     claude auth: ${data.loggedIn ? "logged in" : "not logged in"}${data.authMethod ? ` (${data.authMethod})` : ""}`);
+        } catch { /* non-JSON auth output is fine */ }
+      }
+    }
+    const xv = run("codex", ["--version"]);
+    if (xv.ok) ok("codex", xv.detail || "codex");
+    else warn("codex", `${xv.detail || "not found"} (only needed for the Codex host)`);
+  }
+
+  ok("summary", `${failures} failure(s), ${warnings} warning(s)`);
+  return { failures, warnings };
+}

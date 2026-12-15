@@ -35,12 +35,29 @@ describe("loadConfig", () => {
     expect(cfg.profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
     expect(cfg.worktree).toEqual({ link: [] });
     expect(cfg.helper).toMatchObject({ timeoutMinutes: 30, allowedDomains: [], web: true, allowLocalBinding: false });
+    expect(cfg.helper.maxBudgetUsd).toBeUndefined();
   });
 
   it("missing file", () => {
     const e = codeOf(() => loadConfig(repo));
     expect(e.code).toBe("NO_CONFIG");
     expect(e.message).toContain("harness init");
+  });
+
+  it("parses per-role instructions", () => {
+    write(DEFAULT_CONFIG_YAML + "\n");
+    write(DEFAULT_CONFIG_YAML.replace(
+      "coder:    { profile: go-deepseek }",
+      "coder:    { profile: go-deepseek, instructions: 'Run the tests before finishing.' }",
+    ));
+    expect(loadConfig(repo).roles.coder.instructions).toBe("Run the tests before finishing.");
+  });
+
+  it("parses helper.maxBudgetUsd and rejects non-positive values", () => {
+    write(DEFAULT_CONFIG_YAML + "\nhelper:\n  maxBudgetUsd: 2.5\n");
+    expect(loadConfig(repo).helper.maxBudgetUsd).toBe(2.5);
+    write(DEFAULT_CONFIG_YAML + "\nhelper:\n  maxBudgetUsd: 0\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
 
   it("role pointing to unknown profile", () => {
