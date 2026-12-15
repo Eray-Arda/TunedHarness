@@ -110,6 +110,26 @@ describe("loadConfig", () => {
     expect(DEFAULT_CONFIG_YAML).toContain("preMerge");
   });
 
+  it("worktree.teardown parses and defaults to unset", () => {
+    write(DEFAULT_CONFIG_YAML);
+    expect(loadConfig(repo).worktree.teardown).toBeUndefined();
+    write(DEFAULT_CONFIG_YAML + "\nworktree:\n  teardown: 'rm -rf node_modules'\n");
+    expect(loadConfig(repo).worktree.teardown).toBe("rm -rf node_modules");
+    expect(DEFAULT_CONFIG_YAML).toContain("teardown");
+  });
+
+  it("worktree.retainDays accepts positive numbers, defaults to unset, and rejects zero/negative/non-numbers", () => {
+    write(DEFAULT_CONFIG_YAML);
+    expect(loadConfig(repo).worktree.retainDays).toBeUndefined();
+    write(DEFAULT_CONFIG_YAML + "\nworktree:\n  retainDays: 2.5\n");
+    expect(loadConfig(repo).worktree.retainDays).toBe(2.5);
+    expect(DEFAULT_CONFIG_YAML).toContain("retainDays");
+    for (const bad of ["0", "-1", "soon", "'7'"]) {
+      write(DEFAULT_CONFIG_YAML + `\nworktree:\n  retainDays: ${bad}\n`);
+      expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    }
+  });
+
   it("config containing mode: is ignored", () => {
     write("mode: autonomous\n" + DEFAULT_CONFIG_YAML);
     const cfg = loadConfig(repo);

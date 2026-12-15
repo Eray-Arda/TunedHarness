@@ -64,7 +64,43 @@ export function tryAcquireLock(file: string): boolean {
   return false; // next loop iteration creates the lock via the atomic link path
 }
 
-function release(file: string): void {
+/** Pid recorded in a lock file, or undefined when unreadable/not a positive integer. */
+export function lockOwner(file: string): number | undefined {
+  return readOwner(file);
+}
+
+/** True when the lock file exists and its owner pid is alive (dead or unreadable is not live). */
+export function lockHeldByLiveProcess(file: string): boolean {
+  const owner = readOwner(file);
+  return owner !== undefined && pidAlive(owner);
+}
+
+/**
+ * Remove a lock file whose owner pid is dead. Never removes a lock owned by a live process and never
+ * treats age as staleness; returns true only when this call removed a dead owner's lock.
+ */
+export function removeStaleLock(file: string): boolean {
+  const owner = readOwner(file);
+  if (owner === undefined || pidAlive(owner)) return false;
+  // Take over by renaming, then verify we moved the dead lock and not a fresh one that won a race.
+  const grave = `${file}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(file, grave);
+  } catch {
+    return false;
+  }
+  const moved = readOwner(grave);
+  if (moved !== owner) {
+    try { linkSync(grave, file); } catch { /* retaken by someone else */ }
+    try { unlinkSync(grave); } catch { /* ignore */ }
+    return false;
+  }
+  try { unlinkSync(grave); } catch { /* ignore */ }
+  return true;
+}
+
+/** Release a lock held by this process (no-op when it is not ours). */
+export function releaseLock(file: string): void {
   if (readOwner(file) !== process.pid) return;
   try { unlinkSync(file); } catch { /* already gone */ }
 }
@@ -80,7 +116,7 @@ export async function withLock<T>(file: string, fn: () => T | Promise<T>, giveUp
   try {
     return await fn();
   } finally {
-    release(file);
+    releaseLock(file);
   }
 }
 
@@ -96,6 +132,6 @@ export function withLockSync<T>(file: string, fn: () => T): T {
   try {
     return fn();
   } finally {
-    release(file);
+    releaseLock(file);
   }
 }
