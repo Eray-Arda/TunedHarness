@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { loadConfig, resolveRole } from "./config.js";
@@ -141,6 +141,26 @@ function isRunnerPid(pid: number): boolean {
     // `ps` exits with a status when there is no such process. No status means `ps` itself could not
     // run (e.g. blocked by a sandbox): trust the pid we recorded rather than leave the helper running.
     return typeof (e as { status?: unknown }).status !== "number" && pidAlive(pid);
+  }
+}
+
+/** True when `pid` looks like a helper (`claude` or HARNESS_CLAUDE_BIN); guards against pid reuse. */
+function isHelperPid(pid: number): boolean {
+  try {
+    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const bin = process.env.HARNESS_CLAUDE_BIN;
+    return cmd.includes("claude") || (!!bin && cmd.includes(basename(bin)));
+  } catch (e) {
+    // As in isRunnerPid: with no exit status `ps` could not run, so trust the recorded pid.
+    return typeof (e as { status?: unknown }).status !== "number" && pidAlive(pid);
+  }
+}
+
+/** Stop the helper group left behind when its runner died; best effort. */
+function killOrphanedHelper(pid: number | undefined): void {
+  if (pid === undefined || !pidAlive(pid) || !isHelperPid(pid)) return;
+  try { process.kill(-pid, "SIGTERM"); } catch {
+    try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
   }
 }
 
@@ -294,6 +314,8 @@ export class JobManager {
           ? !pidAlive(job.pid)
           : Date.now() - Date.parse(job.startedAt ?? job.createdAt) > NO_PID_GRACE_MS;
         if (gone) {
+          // The runner is gone, but its detached helper group may still be editing the worktree.
+          killOrphanedHelper(job.helperPid);
           // Re-check under the job lock: the runner may have written its final state meanwhile.
           patchJob(this.dir(job.id), (j) =>
             j.state === "running"
