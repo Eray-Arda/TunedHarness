@@ -227,6 +227,7 @@ export function createServer(
         "Read a job's changes: the name-status file list and the unified patch of `<baseRef>...harness/<jobId>`. " +
         "For a job with `dependsOn` this is only its own work (`baseRef` is the point after its dependencies were merged in, and `inheritedFrom` lists them): review each dependency through its own job. " +
         "Works for any job whose branch still exists, including merged jobs whose worktree is gone. " +
+        "A dependent job that has not started yet returns an empty diff with a hint, because its worktree and branch are created when it starts. " +
         "The patch is cut at maxChars (default 60000) with `truncated` and `totalChars` set; use `path` to read one file or directory at a time. " +
         "Read this before `merge`.",
       inputSchema: {

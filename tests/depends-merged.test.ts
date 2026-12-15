@@ -373,7 +373,9 @@ describe("dependsOnMode 'merged' through the runner", { timeout: 30_000 }, () =>
     const b = await m.dispatch({ role: "coder", task: "b", dependsOn: [a], dependsOnMode: "merged" });
     const jb = m.status(b.jobId)[0];
     expect(jb.state).toBe("queued");
-    // Give the dependent's branch a commit that conflicts with a later main change.
+    // The dependent has no worktree while queued; create it (as start would) to give its branch a
+    // commit that conflicts with a later main change.
+    createWorktree(repo, b.jobId, jb.baseRef);
     writeFileSync(join(jb.worktree, "shared.txt"), "dependent branch\n");
     git(jb.worktree, "add", "shared.txt");
     git(jb.worktree, "commit", "-q", "-m", "dependent branch edits shared");

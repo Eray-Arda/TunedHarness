@@ -10,7 +10,7 @@ import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
-  headSha, isInHead, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
+  headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
 } from "./git.js";
 import {
@@ -466,7 +466,7 @@ export class JobManager {
   async dispatch(i: {
     role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
   }): Promise<{
-    jobId: string; state: JobState; queuePosition?: number; blockedBy?: string[];
+    jobId: string; state: JobState; queuePosition?: number; blockedBy?: string[]; error?: string;
   }> {
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
@@ -493,7 +493,10 @@ export class JobManager {
     }
 
     const id = newJobId();
-    const wt = createWorktree(this.repoRoot, id, baseRef);
+    // A job with dependencies gets its worktree and branch only when it actually starts
+    // (see `start`), so a dependent that never runs leaves nothing behind for `harness clean`.
+    const planned = { path: join(this.repoRoot, ".harness", "worktrees", id), branch: `harness/${id}` };
+    const wt = dependsOn.length > 0 ? planned : createWorktree(this.repoRoot, id, baseRef);
     const dir = this.dir(id);
     mkdirSync(dir, { recursive: true });
     const job: Job = {
@@ -515,6 +518,7 @@ export class JobManager {
       jobId: id, state: now.state,
       ...(queuePosition !== undefined ? { queuePosition } : {}),
       ...(blockedBy.length > 0 ? { blockedBy } : {}),
+      ...(now.state === "failed" && now.error !== undefined ? { error: now.error } : {}),
     };
   }
 
@@ -530,6 +534,13 @@ export class JobManager {
           );
         }
         if (!job.sessionId) {
+          if (this.neverStarted(job)) {
+            throw new HarnessError(
+              "NO_SESSION",
+              `Job '${id}' never started, so it has no session and no branch exists; to retry, dispatch a NEW job ` +
+                `with the same task and dependsOn, not a baseRef of 'harness/${id}'.`,
+            );
+          }
           throw new HarnessError(
             "NO_SESSION",
             `Job '${id}' has no recorded session id; dispatch a new job with baseRef 'harness/${id}' instead.`,
@@ -630,8 +641,7 @@ export class JobManager {
     }
     for (const job of this.startable(queued)) {
       if (running >= max) break;
-      this.start(job);
-      running++;
+      if (this.start(job)) running++;
     }
   }
 
@@ -719,8 +729,35 @@ export class JobManager {
     return ready;
   }
 
-  private start(job: Job): void {
+  private start(job: Job): boolean {
     const dir = this.dir(job.id);
+    const failStart = (error: string): false => {
+      let applied = false;
+      const next = patchJob(dir, (j) => {
+        if (j.state !== "queued") return null;
+        applied = true;
+        return { state: "failed", error, endedAt: new Date().toISOString() };
+      });
+      if (applied) notifyJob(this.repoRoot, next);
+      return false;
+    };
+    // Dependent jobs are dispatched without a worktree; create it now from the recorded baseRef,
+    // right before the runner merges dependency branches into it.
+    if (job.followUp !== true && (job.dependsOn?.length ?? 0) > 0) {
+      if (existsSync(job.worktree)) {
+        if (!isRegisteredWorktree(this.repoRoot, job.worktree, job.branch)) {
+          return failStart(
+            `worktree path ${job.worktree} exists but is not a registered git worktree; remove it and re-dispatch`,
+          );
+        }
+      } else {
+        try {
+          createWorktree(this.repoRoot, job.id, job.baseRef);
+        } catch (e) {
+          return failStart((e as Error).message);
+        }
+      }
+    }
     patchJob(dir, () => ({ state: "running", startedAt: new Date().toISOString() }));
     try {
       const child = spawn(process.execPath, [this.runnerPath, dir], {
@@ -732,8 +769,10 @@ export class JobManager {
       child.unref();
       if (child.pid === undefined) throw new Error("runner failed to spawn");
       patchJob(dir, () => ({ pid: child.pid }));
+      return true;
     } catch (e) {
       patchJob(dir, () => ({ state: "failed", error: `could not start runner: ${(e as Error).message}`, endedAt: new Date().toISOString() }));
+      return false;
     }
   }
 
@@ -811,14 +850,15 @@ export class JobManager {
     } catch { /* worktree removed (merged) */ }
     const commits = branchCommits(this.repoRoot, base, job.branch);
     const inherited = job.ownBase ? branchCommits(this.repoRoot, job.baseRef, job.ownBase) : [];
-    const noChanges = TERMINAL.includes(job.state) && commits.length === 0 ? true : undefined;
+    const neverStarted = this.neverStarted(job);
+    const noChanges = !neverStarted && TERMINAL.includes(job.state) && commits.length === 0 ? true : undefined;
     const predicted = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
     const check = predicted ? { ...predicted, against: headSha(this.repoRoot).slice(0, 12) } : undefined;
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
     let readOnly = false;
     try { readOnly = loadConfig(this.repoRoot).roles[job.role]?.readOnly === true; } catch { /* no usable config */ }
     return {
-      job, diffStat: stat, diffCommand: `git diff ${base}...${job.branch}`, commits,
+      job, diffStat: stat, diffCommand: neverStarted ? "" : `git diff ${base}...${job.branch}`, commits,
       ...(base ? { effectiveBase: base } : {}),
       ...(job.findings ? { findings: job.findings } : {}),
       ...(job.findingsError ? { findingsError: job.findingsError } : {}),
@@ -828,6 +868,20 @@ export class JobManager {
       ...(check ? { mergeCheck: check } : {}),
       ...(noChanges ? { noChanges: true as const } : {}),
     };
+  }
+
+  /** True for a job that never started and whose branch does not exist. */
+  private neverStarted(job: Job): boolean {
+    return job.startedAt === undefined && !branchExists(this.repoRoot, job.branch);
+  }
+
+  /** True for a dependent job that has not started yet, so its worktree and branch do not exist. */
+  private worktreePending(job: Job): boolean {
+    return job.state === "queued"
+      && job.followUp !== true
+      && job.startedAt === undefined
+      && (job.dependsOn?.length ?? 0) > 0
+      && !existsSync(job.worktree);
   }
 
   /**
@@ -880,6 +934,13 @@ export class JobManager {
   } {
     const job = this.get(id);
     if (!branchExists(this.repoRoot, job.branch)) {
+      if (this.worktreePending(job)) {
+        const base = this.effectiveBase(job);
+        return {
+          jobId: id, baseRef: base, branch: job.branch, files: [], patch: "", truncated: false, totalChars: 0,
+          hint: "Job has not started yet; its worktree and branch are created when it starts.",
+        };
+      }
       throw new HarnessError("NO_BRANCH", `Branch '${job.branch}' of job '${id}' no longer exists, so its diff cannot be read.`);
     }
     const base = this.effectiveBase(job);
