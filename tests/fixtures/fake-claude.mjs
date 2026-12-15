@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE:
-// ok | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term.
+// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -114,6 +114,9 @@ if (mode === "grandchild") {
   if (mode === "conflict") {
     file = "shared.txt";
     writeFileSync(file, `changed by ${id}\n`);
+  } else if (mode === "unique") {
+    file = `unique-${id}.txt`;
+    writeFileSync(file, `output of ${id}\n`);
   } else {
     const n = readdirSync(cwd).filter((f) => f.startsWith("out-")).length + 1;
     file = `out-${n}.txt`;

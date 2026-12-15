@@ -158,3 +158,38 @@ export function isInHead(repoRoot: string, ref: string): boolean {
     return false;
   }
 }
+
+/**
+ * Merge the branches `harness/<dep>` into the checked-out branch of `wtPath`, in order (the start of a
+ * dependent job). A conflicting merge is aborted, leaving the worktree clean.
+ */
+export function mergeDependencyBranches(wtPath: string, deps: string[]): void {
+  const has = (k: string) => {
+    try { return git(wtPath, ["config", k]).trim().length > 0; } catch { return false; }
+  };
+  const ident = has("user.name") && has("user.email")
+    ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
+  for (const dep of deps) {
+    const branch = `harness/${dep}`;
+    try {
+      git(wtPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+    } catch {
+      throw new Error(`dependency ${dep}: branch ${branch} no longer exists (was it cleaned?)`);
+    }
+    try {
+      git(wtPath, [...ident, "-c", "commit.gpgsign=false", "merge", "--no-edit", branch]);
+    } catch (e) {
+      let conflicts: string[] = [];
+      try {
+        conflicts = git(wtPath, ["diff", "--name-only", "--diff-filter=U"])
+          .split("\n").map((l) => l.trim()).filter(Boolean);
+      } catch { /* ignore */ }
+      try { git(wtPath, ["merge", "--abort"]); } catch { /* no merge in progress */ }
+      throw new Error(
+        conflicts.length > 0
+          ? `dependency ${dep}: merging ${branch} conflicts in ${conflicts.join(", ")}`
+          : `dependency ${dep}: merging ${branch} failed: ${gitFailMessage(e)}`,
+      );
+    }
+  }
+}

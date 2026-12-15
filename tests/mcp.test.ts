@@ -264,4 +264,39 @@ describe("recursion guard", () => {
     expect(execFileSync("head", ["-1", p], { encoding: "utf8" })).toBe("#!/usr/bin/env node\n");
     expect(statSync(p).mode & 0o111).not.toBe(0);
   });
+  it("dispatch accepts dependsOn; status shows blockedBy; wait on the dependent alone works", async () => {
+    const client = await connect(makeRepo());
+    const { tools } = await client.listTools();
+    const dispatch = tools.find((t) => t.name === "dispatch")!;
+    expect(Object.keys((dispatch.inputSchema as { properties: object }).properties)).toContain("dependsOn");
+    expect(dispatch.description).toMatch(/dependsOn/);
+    expect(dispatch.description).toMatch(/sequential/i);
+    expect(tools.find((t) => t.name === "merge")!.description).toMatch(/dependenc/i);
+
+    const a = (await call(client, "dispatch", { role: "coder", task: "a" })).data.jobId as string;
+    const b = await call(client, "dispatch", { role: "coder", task: "b", dependsOn: [a] });
+    expect(b.isError).toBeFalsy();
+    const bId = b.data.jobId as string;
+    const s = await call(client, "status", { jobId: bId });
+    expect(s.data.jobs[0].dependsOn).toEqual([a]);
+    expect(["queued", "running", "done"]).toContain(s.data.jobs[0].state);
+    if (s.data.jobs[0].state === "queued") expect(s.data.jobs[0].blockedBy).toEqual([a]);
+
+    const w = await call(client, "wait", { jobIds: [bId], timeoutSec: 30 });
+    expect(w.data.timedOut).toBe(false);
+    expect(w.data.jobs[0].state).toBe("done");
+    expect(w.data.jobs[0].blockedBy).toBeUndefined();
+  });
+
+  it("dispatch rejects bad dependencies with a code and more than 5", async () => {
+    const client = await connect(makeRepo());
+    const bad = await call(client, "dispatch", { role: "coder", task: "b", dependsOn: ["nope"] });
+    expect(bad.isError).toBe(true);
+    expect(bad.data.code).toBe("NO_SUCH_JOB");
+    const many = (await client.callTool({
+      name: "dispatch",
+      arguments: { role: "coder", task: "b", dependsOn: ["1", "2", "3", "4", "5", "6"] },
+    })) as { isError?: boolean };
+    expect(many.isError).toBe(true);
+  });
 });

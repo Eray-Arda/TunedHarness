@@ -29,6 +29,8 @@ export interface Job {
   sessionId?: string;
   /** True while a follow-up run (resume) is queued or running. */
   followUp?: boolean;
+  /** Jobs whose branches are merged into this one before its first run; it stays queued until they are done. */
+  dependsOn?: string[];
   /** Number of helper runs for this job (initial run = 1). */
   runCount?: number;
   /** Earlier prompts when the job has been followed up. */
@@ -62,6 +64,7 @@ export interface Job {
 
 const TERMINAL: JobState[] = ["done", "failed", "cancelled", "merged"];
 const MAX_WAIT_SEC = 600;
+const MAX_DEPENDENCIES = 5;
 const NO_PID_GRACE_MS = 15_000;
 
 export function jobsDir(repoRoot: string): string {
@@ -170,7 +173,7 @@ export class JobManager {
     return jobs.sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  async dispatch(i: { role: string; task: string; baseRef?: string }): Promise<{ jobId: string; state: JobState }> {
+  async dispatch(i: { role: string; task: string; baseRef?: string; dependsOn?: string[] }): Promise<{ jobId: string; state: JobState }> {
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
     // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
@@ -180,6 +183,8 @@ export class JobManager {
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
       roleInstructions: cfg.roles[i.role].instructions,
     });
+
+    const dependsOn = this.validateDependencies(i.dependsOn);
 
     const requested = i.baseRef ?? "HEAD";
     let baseRef: string;
@@ -198,6 +203,7 @@ export class JobManager {
     const job: Job = {
       id, role: i.role, profileName, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
     };
     writeJobFile(dir, job);
     this.tick();
@@ -306,11 +312,71 @@ export class JobManager {
         queued.push(job);
       }
     }
-    for (const job of queued) {
+    for (const job of this.startable(queued)) {
       if (running >= max) break;
       this.start(job);
       running++;
     }
+  }
+
+  /** Deduplicate and check dependency ids at dispatch: each must be an existing job that has not failed or been cancelled. */
+  private validateDependencies(ids: string[] | undefined): string[] {
+    const deps = [...new Set(ids ?? [])];
+    if (deps.length > MAX_DEPENDENCIES) {
+      throw new HarnessError("BAD_DEPENDENCY", `A job can depend on at most ${MAX_DEPENDENCIES} jobs; got ${deps.length}.`);
+    }
+    for (const id of deps) {
+      const dep = this.get(id); // NO_SUCH_JOB
+      if (dep.state === "failed" || dep.state === "cancelled") {
+        throw new HarnessError("BAD_DEPENDENCY", `Cannot depend on job '${id}': it is ${dep.state}.`);
+      }
+    }
+    return deps;
+  }
+
+  private dependencyState(id: string): JobState | undefined {
+    if (!isValidJobId(id)) return undefined;
+    try {
+      return readJob(this.dir(id)).state;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private waitsOnDependencies(job: Job): boolean {
+    return job.state === "queued" && job.followUp !== true && (job.dependsOn?.length ?? 0) > 0;
+  }
+
+  /** Dependencies of a queued first-run job that are not yet done or merged (empty once it may start). */
+  blockedBy(job: Job): string[] {
+    if (!this.waitsOnDependencies(job)) return [];
+    return job.dependsOn!.filter((id) => {
+      const s = this.dependencyState(id);
+      return s !== "done" && s !== "merged";
+    });
+  }
+
+  /**
+   * The queued jobs that may start now, in order. A job waiting on dependencies is skipped (and so
+   * takes no slot); one whose dependency failed, was cancelled or vanished is failed here instead.
+   */
+  private startable(queued: Job[]): Job[] {
+    const ready: Job[] = [];
+    for (const job of queued) {
+      if (!this.waitsOnDependencies(job)) { ready.push(job); continue; }
+      const dead = job.dependsOn!
+        .map((id) => ({ id, state: this.dependencyState(id) }))
+        .find((d) => d.state === undefined || d.state === "failed" || d.state === "cancelled");
+      if (dead) {
+        patchJob(this.dir(job.id), (j) =>
+          j.state === "queued"
+            ? { state: "failed", error: `dependency ${dead.id} ${dead.state ?? "missing"}`, endedAt: new Date().toISOString() }
+            : null);
+      } else if (this.blockedBy(job).length === 0) {
+        ready.push(job);
+      }
+    }
+    return ready;
   }
 
   private start(job: Job): void {
