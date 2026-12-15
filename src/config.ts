@@ -203,7 +203,7 @@ profiles:                   # how a helper is run
 #   postMerge: true         # with preMerge: false, run it on the merged result after each merge instead (default true; false skips)
 #   cache: true             # cache passing results by command + git tree sha for clean worktrees (default true; false disables)
 # notify:                   # optional command run when a job reaches done, failed or stalled (not sandboxed; your user's privileges)
-#   command: osascript -e 'display notification "$HARNESS_EVENT $HARNESS_JOB_ID" with title "TunedHarness"'
+#   command: osascript -e "display notification \\"$HARNESS_EVENT $HARNESS_JOB_ID\\" with title \\"TunedHarness\\""
 #   on: [done, failed, stalled] # events that trigger it (default: all three)
 #   timeoutSeconds: 10      # kill the command's process group after this long (default 10)
 # worktree:
