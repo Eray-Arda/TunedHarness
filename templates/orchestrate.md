@@ -28,7 +28,9 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
   Helpers do not see this conversation.
 - Helpers' shell commands have no network by default, so do not give them tasks that need it
   (installing dependencies, calling online services); do those yourself. They can read the web
-  with WebFetch and WebSearch unless the config turns that off.
+  with WebFetch unless the config turns that off, and search it with the search tools of any
+  `helper.mcpServers` entry (for example `mcp__brave__*`); the built-in WebSearch does not work
+  on non-Anthropic backends and is disallowed there.
 
 ## Roles
 
