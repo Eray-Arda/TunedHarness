@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
-import { mergeDependencyBranches, prepareWorktree } from "./git.js";
+import { headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
 import { notifyJob } from "./notify.js";
 import { buildHelperLaunch } from "./profiles.js";
@@ -129,7 +129,12 @@ async function main(): Promise<void> {
       }
     }
     if (!resumed && job.dependsOn?.length) {
-      mergeDependencyBranches(job.worktree, job.dependsOn);
+      if (job.dependsOnMode === "merged") {
+        // Dependencies are already merged into main: bring the branch up to the current main HEAD.
+        mergeMainHead(job.worktree, headSha(repoRoot));
+      } else {
+        mergeDependencyBranches(job.worktree, job.dependsOn);
+      }
       // Everything before this commit is inherited from the dependencies; `result` and `diff` start from here.
       const ownBase = git(job.worktree, ["rev-parse", "HEAD"]).trim();
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));

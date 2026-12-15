@@ -19,6 +19,10 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
   dependencies and `verify` configured, B fails fast (`dependencies do not pass verify together`)
   if A and the others break each other, before a helper is started; fix that, then re-dispatch B.
   `dispatch` returns `queuePosition` or `blockedBy` when the job could not start at once.
+  Prefer `dependsOnMode: "merged"` when B must build on what is really on the main branch (for
+  example A may still be revised, superseded or squash-merged): B then stays queued and listed in
+  `blockedBy` until you have merged A yourself, and starts from the current main HEAD instead of
+  merging A's branch.
 - Do small things yourself. Dispatch only work that is large enough to be worth a helper.
 - Give each helper a self-contained task: goal, relevant files, constraints, how to verify.
   Helpers do not see this conversation.
