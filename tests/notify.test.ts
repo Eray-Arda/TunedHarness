@@ -200,6 +200,28 @@ describe("notifyJob", () => {
     expect(envValue(text, "HARNESS_JOB_ERROR")).toHaveLength(500);
   });
 
+  it("keeps only the first non-empty line of a multiline error", async () => {
+    const dummy = tempDir();
+    const out = join(dummy, "env.txt");
+    const repo = configRepo(`notify:\n  command: ${JSON.stringify(capture(out))}\n`);
+    notifyJob(repo, job({
+      state: "failed",
+      error: "helper stalled: no output for 15 minutes\nresult [x]: some last text\nstderr:\nnoise",
+    }));
+    const text = await waitForFile(out);
+    expect(envValue(text, "HARNESS_EVENT")).toBe("stalled");
+    expect(envValue(text, "HARNESS_JOB_ERROR")).toBe("helper stalled: no output for 15 minutes");
+  });
+
+  it("skips leading blank lines in the error", async () => {
+    const dummy = tempDir();
+    const out = join(dummy, "env.txt");
+    const repo = configRepo(`notify:\n  command: ${JSON.stringify(capture(out))}\n`);
+    notifyJob(repo, job({ state: "failed", error: "\n  \r\n  real error here  \nsecond line" }));
+    const text = await waitForFile(out);
+    expect(envValue(text, "HARNESS_JOB_ERROR")).toBe("real error here");
+  });
+
   it("honours the on filter", async () => {
     const dummy = tempDir();
     const out = join(dummy, "env.txt");
