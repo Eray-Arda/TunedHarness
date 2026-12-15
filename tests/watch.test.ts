@@ -105,20 +105,35 @@ describe("renderFrame", () => {
   });
 
   it("shows 'quiet <age>' at 60s idle or more and 'last action Ns ago' before that", () => {
-    const recent = makeJob("job-aaaa", { lastActivityAt: iso(BASE - 59_000) });
-    const quiet60 = makeJob("job-bbbb", { lastActivityAt: iso(BASE - 60_000) });
-    const quiet3m = makeJob("job-cccc", { lastActivityAt: iso(BASE - 180_000) });
+    const startedAt = iso(BASE - 600_000);
+    const recent = makeJob("job-aaaa", { startedAt, lastActivityAt: iso(BASE - 59_000) });
+    const quiet60 = makeJob("job-bbbb", { startedAt, lastActivityAt: iso(BASE - 60_000) });
+    const quiet3m = makeJob("job-cccc", { startedAt, lastActivityAt: iso(BASE - 180_000) });
     const lines = render([recent, quiet60, quiet3m]);
 
     const recentLine = lineWith(lines, "aaaa");
     expect(recentLine).toContain("last action 59s ago");
     expect(recentLine).not.toContain("quiet");
+    expect(recentLine).toContain("10:00");
 
     const quiet60Line = lineWith(lines, "bbbb");
     expect(quiet60Line).toContain("quiet 60s");
     expect(quiet60Line).not.toContain("last action");
 
     expect(lineWith(lines, "cccc")).toContain("quiet 3m");
+  });
+
+  it("ignores a lastActivityAt carried over from a previous run", () => {
+    const resumed = makeJob("job-f00d", {
+      runCount: 2,
+      startedAt: iso(BASE - 30_000),
+      lastActivityAt: iso(BASE - 900_000),
+    });
+    const line = lineWith(render([resumed]), "f00d");
+    expect(line).not.toContain("quiet");
+    expect(line).not.toContain("⚠");
+    expect(line).not.toContain("(stall at");
+    expect(line).toContain("last action 30s ago");
   });
 
   it("adds the warning marker and '(stall at Nm)' once idle reaches half the stall limit", () => {

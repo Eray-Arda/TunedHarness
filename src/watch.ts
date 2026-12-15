@@ -3,7 +3,7 @@ import { readCurrentActivity } from "./activity.js";
 import { loadConfig } from "./config.js";
 import { repoRootOf } from "./git.js";
 import {
-  DEFAULT_STALL_MINUTES, JobManager, jobsDir, stallTimeoutMs, type Job, type JobState,
+  DEFAULT_STALL_MINUTES, JobManager, jobsDir, stallReferenceTime, stallTimeoutMs, type Job, type JobState,
 } from "./jobs.js";
 
 const RECENT_FINISHED_MS = 10 * 60_000;
@@ -140,9 +140,8 @@ function elapsedText(job: Job, now: number): string {
 
 /** Time since the last helper action (lastActivityAt; falling back to start/creation before any output). */
 function idleMs(job: Job, now: number): number | undefined {
-  const ref = parseMs(job.lastActivityAt) ?? parseMs(job.startedAt) ?? parseMs(job.createdAt);
-  if (ref === undefined) return undefined;
-  return Math.max(0, now - ref);
+  const ref = stallReferenceTime(job);
+  return ref === undefined ? undefined : Math.max(0, now - ref);
 }
 
 function unmetDependencies(job: Job, jobs: Job[]): string[] {
