@@ -466,6 +466,82 @@ describe("runWatchApp", () => {
     await app.promise;
     expect(app.done).toBe(true);
   });
+
+  it("reports a send that finishes after quit as a plain line after restoring the terminal", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "d101", {
+      state: "done",
+      sessionId: "sess-1",
+      endedAt: new Date().toISOString(),
+    });
+    mkdirSync(join(repo, ".harness", "worktrees"), { recursive: true });
+    git(repo, "worktree", "add", "-q", "-b", job.branch, job.worktree, "HEAD");
+    writeJob(repo, job);
+    writeFileSync(join(job.worktree, "scratch.txt"), "x\n");
+    const lockPath = join(jobsDir(repo), ".merge.lock");
+    writeFileSync(lockPath, String(process.pid));
+
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r");
+    app.input.emitData("hi");
+    app.input.emitData("\r");
+    await sleep(20);
+    app.input.emitData("\x1b");
+    app.input.emitData("q");
+    await sleep(20);
+    rmSync(lockPath, { force: true });
+    await app.promise;
+
+    const out = app.output();
+    const idx = out.lastIndexOf("\x1b[?1049l");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const afterRestore = visible(out.slice(idx + "\x1b[?1049l".length));
+    expect(afterRestore).toContain(`message to ${job.id.slice(-4)}: `);
+    expect(afterRestore).toContain("uncommitted changes");
+  });
+
+  it("retries startIfFree only for waiting_for_slot sends", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "d201", {
+      state: "queued",
+      startedAt: undefined,
+      lastActivityAt: undefined,
+    });
+
+    let withTaskStarts = 0;
+    const mgrWithTask = {
+      listJobs: () => [job],
+      message: async () => ({ ok: true, messageId: "m1", state: "queued", delivery: "with_task" }),
+      cancel: () => job,
+      startIfFree: () => { withTaskStarts++; return false; },
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const appWithTask = startApp(repo, mgrWithTask, { intervalMs: 10 });
+    appWithTask.input.emitData("\r");
+    appWithTask.input.emitData("hi");
+    appWithTask.input.emitData("\r");
+    await sleep(50);
+    expect(withTaskStarts).toBe(0);
+    await appWithTask.quit();
+
+    let slotStarts = 0;
+    const mgrWaiting = {
+      listJobs: () => [job],
+      message: async () => ({ ok: true, messageId: "m2", state: "queued", delivery: "waiting_for_slot" }),
+      cancel: () => job,
+      startIfFree: () => { slotStarts++; return false; },
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const appWaiting = startApp(repo, mgrWaiting, { intervalMs: 10 });
+    appWaiting.input.emitData("\r");
+    appWaiting.input.emitData("hi");
+    appWaiting.input.emitData("\r");
+    await waitFor(() => slotStarts > 0);
+    expect(slotStarts).toBeGreaterThan(0);
+    await appWaiting.quit();
+  });
 });
 
 describe("watchCmd without interactive input", () => {

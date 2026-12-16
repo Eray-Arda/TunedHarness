@@ -89,6 +89,7 @@ export async function runWatchApp(
   let quitResolve!: () => void;
   const quitPromise = new Promise<void>((resolve) => { quitResolve = resolve; });
   const pendingSends = new Set<Promise<void>>();
+  const deferredQuitLines: string[] = [];
 
   const requestQuit = (): void => {
     if (quitting) return;
@@ -292,28 +293,35 @@ export async function runWatchApp(
     }
   };
 
+  const reportQuitOutcome = (jobId: string, outcome: string): void => {
+    const line = `message to ${shortId(jobId)}: ${cleanText(stripAnsi(outcome))}\n`;
+    if (restored) safeWrite(line);
+    else deferredQuitLines.push(line);
+  };
+
   const startSend = (jobId: string, text: string): void => {
     const run = (async (): Promise<void> => {
       let notice: string | undefined;
       try {
         const res = await mgr.message(jobId, "user", text, { startOnly: true });
-        if (quitting) return;
         if (res.ok) {
-          if (res.state === "queued") retryStart.add(jobId);
+          if (!quitting && res.delivery === "waiting_for_slot") retryStart.add(jobId);
           notice = messageNotice(res);
         } else {
           notice = res.hint;
         }
       } catch (e) {
-        if (quitting) return;
         notice = errorText(e);
       }
-      if (notice !== undefined && !quitting) {
-        try {
-          setOutcomeNotice(notice);
-        } catch (e) {
-          fail(e);
-        }
+      if (notice === undefined) return;
+      if (quitting) {
+        reportQuitOutcome(jobId, notice);
+        return;
+      }
+      try {
+        setOutcomeNotice(notice);
+      } catch (e) {
+        fail(e);
       }
     })();
     pendingSends.add(run);
@@ -466,6 +474,7 @@ export async function runWatchApp(
     try { unsubscribeResize?.(); } catch { /* ignore */ }
     try { input.off("data", onData); } catch { /* ignore */ }
     try { input.pause(); } catch { /* ignore */ }
+    for (const line of deferredQuitLines.splice(0)) safeWrite(line);
     if (pendingSends.size > 0) {
       safeWrite("waiting for pending message to finish…\n");
       await Promise.allSettled([...pendingSends]);
