@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, followUp, status, wait, result, diff, merge, revert, cancel, get_mode).
+description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, followUp, status, wait, result, diff, merge, revert, cancel, peek, message, get_mode).
 ---
 
 # Orchestrating work with TunedHarness helpers
@@ -54,7 +54,7 @@ before the first dispatch. In autonomous mode you may proceed directly.
 
 ## Run
 
-If the harness tools are not loaded (only listed as deferred tools), load them with the host's tool search first, e.g. in Claude Code `ToolSearch` with `select:mcp__harness__dispatch,mcp__harness__followUp,mcp__harness__status,mcp__harness__wait,mcp__harness__result,mcp__harness__diff,mcp__harness__merge,mcp__harness__revert,mcp__harness__cancel,mcp__harness__get_mode`.
+If the harness tools are not loaded (only listed as deferred tools), load them with the host's tool search first, e.g. in Claude Code `ToolSearch` with `select:mcp__harness__dispatch,mcp__harness__followUp,mcp__harness__status,mcp__harness__wait,mcp__harness__result,mcp__harness__diff,mcp__harness__merge,mcp__harness__revert,mcp__harness__cancel,mcp__harness__peek,mcp__harness__message,mcp__harness__get_mode`.
 
 1. `dispatch` every independent task first (they run in parallel, up to the configured limit). After the first dispatch, mention to the user that `harness watch` in a terminal panel beside the chat shows live helper activity.
 2. Call `wait` on the job ids; use `status` to check progress (queued jobs show `queuePosition`;
@@ -108,11 +108,24 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    To land that work again, dispatch from `baseRef: "harness/<jobId>"` after reverting the revert.
 9. Use `cancel` for jobs that are no longer needed.
 10. A running job whose `lastActivityAt` (in `status`/`wait`) is far in the past is stalled, not
-    thinking. Helpers are also killed automatically after `helper.stallMinutes` of silence, but do
-    not wait for that: `cancel` it, then `followUp` the job (its leftovers are committed) or
-    re-dispatch the task.
+    thinking. `peek` it first: a long test run or a slow model also looks quiet. Helpers are also
+    killed automatically after `helper.stallMinutes` of silence, but do not wait for that: if it is
+    stuck, `cancel` it, then `followUp` the job (its leftovers are committed) or re-dispatch the task.
 11. If `.harness/config.yaml` sets `notify.command`, the user gets an external notification when a
     job reaches `done`, `failed` or `stalled`; that does not replace reporting the result here.
+
+## Looking inside and messaging
+
+- `peek {jobId}` shows a helper's text, tool calls and shortened results; pass the returned `cursor`
+  back as `since` to read only what is new. Use it on a long or quiet job before cancelling, and
+  when a result surprises you. It costs you context, so do not poll it for every job.
+- When a helper drifts or misses something, `message` it instead of cancelling and re-dispatching:
+  it keeps its context and work, and reads the message after its current tool call. A message to a
+  `done`, `failed` or `cancelled` job restarts it in the same session and worktree. A refusal is a
+  normal result (`ok: false`, `reason`, `hint`).
+- The user can message and stop helpers from `harness watch`. `status`, `wait` and `result` list a
+  job's `messages`; check them when reviewing, because the user may have changed what was asked.
+- `merge` refuses `UNDELIVERED_MESSAGE` while a message is still waiting; `followUp` delivers it.
 
 ## Rules
 

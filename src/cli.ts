@@ -422,7 +422,7 @@ export function buildProgram(): Command {
     .option("--stale", "instead prune stale worktrees, locks and old jobs (worktree.retainDays); never touches queued, running or done jobs")
     .description("remove worktrees, branches and job dirs of finished jobs (merged, cancelled, failed); also unmerged done jobs unless --done is given. Queued and running jobs are kept.")
     .action((o: { done?: boolean; stale?: boolean }) => run(() => cleanCmd(process.cwd(), o)));
-  p.command("watch").description("live view of helper jobs, meant for a terminal panel beside the chat")
+  p.command("watch").description("view helper jobs in a terminal panel beside the chat: open one to read it, message it or stop it")
     .option("--all", "show every job, including merged, cancelled and old finished jobs")
     .option("--interval <ms>", "refresh interval in milliseconds", "1000")
     .option("--once", "print one plain frame and exit")
