@@ -8,6 +8,8 @@ import { harnessHome } from "./paths.js";
 export interface HelperLaunch {
   bin: string;
   args: string[];
+  /** The complete first user message, written to stdin as stream-json. */
+  prompt: string;
   /** The COMPLETE environment for the child process. */
   env: Record<string, string>;
 }
@@ -217,7 +219,9 @@ export function buildHelperLaunch(input: {
   const extra = input.roleInstructions?.trim();
   const preamble = `${basePreamble}${findingsBlock}${extra ? `\n\nRole instructions:\n${extra}` : ""}`;
   const args = [
-    "-p", preamble + "\n\n" + prompt,
+    "-p",
+    "--input-format", "stream-json",
+    "--replay-user-messages",
     "--settings", settingsFile,
     "--model", profile.model,
     "--output-format", "stream-json",
@@ -239,6 +243,7 @@ export function buildHelperLaunch(input: {
   return {
     bin: input.env.HARNESS_CLAUDE_BIN ?? "claude",
     args,
+    prompt: preamble + "\n\n" + prompt,
     env,
   };
 }
