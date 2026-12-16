@@ -5,7 +5,6 @@ import {
   parseKeys,
   reduce,
   syncSelection,
-  type Key,
   type WatchState,
 } from "../src/watch-state.js";
 
