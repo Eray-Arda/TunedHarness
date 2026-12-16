@@ -26,7 +26,7 @@ export function safeText(s: string): string {
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
     .replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b[@-_]/g, "")
-    .replace(/[\t\n\r]/g, " ")
+    .replace(/\r\n|[\t\n\r]/g, " ")
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, "");
 }
 
