@@ -224,22 +224,22 @@ describe("findings config and preamble", () => {
       ...opts,
     });
     const ro = launch({ readOnly: true });
-    expect(ro.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
-    expect(ro.args[1]).toContain(FINDINGS_INSTRUCTIONS);
-    expect(ro.args[1]).toContain("```json");
-    expect(ro.args[1]).toContain("verdict");
-    expect(ro.args[1]).toContain("findings");
+    expect(ro.prompt.startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
+    expect(ro.prompt).toContain(FINDINGS_INSTRUCTIONS);
+    expect(ro.prompt).toContain("```json");
+    expect(ro.prompt).toContain("verdict");
+    expect(ro.prompt).toContain("findings");
 
     const roOff = launch({ readOnly: true, findings: false });
-    expect(roOff.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
-    expect(roOff.args[1]).not.toContain(FINDINGS_INSTRUCTIONS);
+    expect(roOff.prompt.startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
+    expect(roOff.prompt).not.toContain(FINDINGS_INSTRUCTIONS);
 
     const writable = launch({});
-    expect(writable.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
-    expect(writable.args[1]).not.toContain(FINDINGS_INSTRUCTIONS);
+    expect(writable.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(writable.prompt).not.toContain(FINDINGS_INSTRUCTIONS);
 
     const writableOn = launch({ readOnly: false, findings: true });
-    expect(writableOn.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
-    expect(writableOn.args[1]).toContain(FINDINGS_INSTRUCTIONS);
+    expect(writableOn.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(writableOn.prompt).toContain(FINDINGS_INSTRUCTIONS);
   });
 });

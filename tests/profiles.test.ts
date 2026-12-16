@@ -95,11 +95,13 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" });
     expect(l.bin).toBe("claude");
     expect(l.args[0]).toBe("-p");
-    expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
-    expect(l.args.slice(2, 11)).toEqual([
+    expect(l.args.slice(0, 4)).toEqual(["-p", "--input-format", "stream-json", "--replay-user-messages"]);
+    expect(l.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(l.args.slice(4, 13)).toEqual([
       "--settings", join(home, "profiles", "p1.json"), "--model", "glm-5.3",
       "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
     ]);
+    expect(l.args).not.toContain(l.prompt);
     expect(l.args).toContain("--strict-mcp-config");
     expect(l.args).not.toContain("--mcp-config");
     expect(l.args).not.toContain("--max-turns");
@@ -253,10 +255,10 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { readOnly: true });
     const d = disallowedOf(l).split(",");
     for (const t of ["Edit", "Write", "MultiEdit", "NotebookEdit"]) expect(d).toContain(t);
-    expect(l.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
-    expect(l.args[1]).toContain("Do not modify or commit anything");
-    expect(l.args[1]).toContain("Cite file paths and line numbers");
-    expect(l.args[1]).not.toContain("Commit all of your work");
+    expect(l.prompt.startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
+    expect(l.prompt).toContain("Do not modify or commit anything");
+    expect(l.prompt).toContain("Cite file paths and line numbers");
+    expect(l.prompt).not.toContain("Commit all of your work");
   });
 
   it("readOnly also blocks shell writes inside the worktree", () => {
@@ -287,7 +289,7 @@ describe("buildHelperLaunch", () => {
     expect(HELPER_PREAMBLE).toContain("helper, not the orchestrator");
     expect(HELPER_PREAMBLE).toContain("AGENTS.md or CLAUDE.md");
     expect(HELPER_PREAMBLE).toMatch(/types and tests/i);
-    expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(l.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
     expect(disallowedOf(l).split(",")).not.toContain("Write");
   });
 
@@ -307,17 +309,17 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", {
       roleInstructions: "Focus on security and cite file paths.",
     });
-    expect(l.args[1].startsWith(HELPER_PREAMBLE)).toBe(true);
-    expect(l.args[1]).toContain("Role instructions:\nFocus on security and cite file paths.");
-    expect(l.args[1]).toContain("\n\ndo it");
+    expect(l.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
+    expect(l.prompt).toContain("Role instructions:\nFocus on security and cite file paths.");
+    expect(l.prompt).toContain("\n\ndo it");
   });
 
   it("appends role instructions to read-only preamble too", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "review", "p1", {
       readOnly: true, roleInstructions: "Only report findings, ordered by severity.",
     });
-    expect(l.args[1].startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
-    expect(l.args[1]).toContain("Only report findings, ordered by severity.");
+    expect(l.prompt.startsWith(HELPER_READONLY_PREAMBLE)).toBe(true);
+    expect(l.prompt).toContain("Only report findings, ordered by severity.");
   });
 
   it("resumeSessionId adds --resume with the session id", () => {
@@ -332,9 +334,10 @@ describe("buildHelperLaunch", () => {
     expect(l.args).not.toContain("--resume");
   });
 
-  it("prompt passes verbatim as one arg", () => {
+  it("prompt passes verbatim as the first message", () => {
     const nasty = 'say "hi"\nline2 $(rm -rf /) `id` \'q\'';
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, nasty);
-    expect(l.args).toContain(HELPER_PREAMBLE + "\n\n" + nasty);
+    expect(l.prompt).toBe(HELPER_PREAMBLE + "\n\n" + nasty);
+    expect(l.args).not.toContain(nasty);
   });
 });
