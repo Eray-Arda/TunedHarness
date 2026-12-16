@@ -120,10 +120,30 @@ describe("delivery", () => {
     expect(d.closed).toBe(false);
     expect(stdin.writableEnded).toBe(false);
     expect(listMessages(dir)[0].state).toBe("sent");
-    d.handle({ type: "init" });
+    d.handle({ type: "system", subtype: "init" });
     d.handle({ type: "user", isReplay: true, message: { content: wrapMessage(m) } });
     expect(listMessages(dir)[0].state).toBe("delivered");
     expect(d.closed).toBe(false);
+    d.handle({ type: "result" });
+    expect(d.closed).toBe(true);
+    expect(stdin.writableEnded).toBe(true);
+  });
+
+  it("clears the grace timer when the last sent message is replayed, without an init event", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin, graceMs: 20 });
+    d.start("task");
+    const m = addMessage(dir, "orchestrator", "long work ahead");
+    d.handle({ type: "result" });
+    await tick();
+    expect(lines).toHaveLength(2);
+    expect(listMessages(dir)[0].state).toBe("sent");
+    d.handle({ type: "user", isReplay: true, message: { content: wrapMessage(m) } });
+    expect(listMessages(dir)[0].state).toBe("delivered");
+    await sleep(60);
+    expect(d.closed).toBe(false);
+    expect(stdin.writableEnded).toBe(false);
     d.handle({ type: "result" });
     expect(d.closed).toBe(true);
     expect(stdin.writableEnded).toBe(true);
@@ -163,7 +183,7 @@ describe("delivery", () => {
     d.start("task");
     addMessage(dir, "user", "will be replayed");
     d.handle({ type: "result" });
-    d.handle({ type: "init" });
+    d.handle({ type: "system", subtype: "init" });
     await sleep(60);
     expect(d.closed).toBe(false);
     expect(listMessages(dir)[0].state).toBe("sent");

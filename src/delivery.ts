@@ -107,13 +107,15 @@ export function createDelivery(o: { jobDir: string; stdin: NodeJS.WritableStream
       if (closedFlag) return;
       if (!ev || typeof ev !== "object") return;
       const e = ev as Record<string, unknown>;
-      if (e.type === "init") {
+      if (e.type === "system" && e.subtype === "init") {
         clearTimer();
         return;
       }
       if (e.type === "user") {
         if (e.isReplay === true) {
           for (const id of parseMessageIds(replayContent(e))) setMessageState(jobDir, id, "delivered");
+          const stillSent = listMessages(jobDir).some((m) => m.state === "sent");
+          if (!stillSent) clearTimer();
         }
         return;
       }
