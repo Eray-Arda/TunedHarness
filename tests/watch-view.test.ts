@@ -429,23 +429,28 @@ describe("renderView transcript and scrolling", () => {
       now: BASE,
       stallMs: 900_000,
     };
-    const max = viewMaxScroll({ ...base, scroll: 0 });
-    expect(max).toBeGreaterThan(0);
+    for (const height of [12, 8, 6, 5, 3]) {
+      const sized = { ...base, height };
+      const max = viewMaxScroll({ ...sized, scroll: 0 });
+      expect(max).toBeGreaterThan(0);
 
-    const atZero = view({ ...base, scroll: 0 });
-    expect(atZero).toContain("line9");
-    expect(atZero).not.toContain("line0");
+      const atZero = view({ ...sized, scroll: 0 });
+      const zeroText = atZero.join("\n");
+      expect(zeroText).toContain("line9");
+      expect(zeroText).not.toContain("line0");
 
-    const atMax = view({ ...base, scroll: max });
-    expect(atMax).toContain("line0");
-    expect(atMax).not.toContain("line9");
+      const atMax = view({ ...sized, scroll: max });
+      const maxText = atMax.join("\n");
+      expect(maxText).toContain("line0");
+      expect(maxText).not.toContain("line9");
 
-    const pastTop = view({ ...base, scroll: 999 });
-    expect(pastTop).toEqual(atMax);
+      const pastTop = view({ ...sized, scroll: 999 });
+      expect(pastTop).toEqual(atMax);
 
-    const oneBack = view({ ...base, scroll: 1 });
-    expect(oneBack).not.toEqual(atZero);
-    expect(oneBack).not.toEqual(atMax);
+      const oneBack = view({ ...sized, scroll: 1 });
+      expect(oneBack).not.toEqual(atZero);
+      expect(oneBack).not.toEqual(atMax);
+    }
   });
 
   it("expands and collapses tool output with expanded", () => {
