@@ -99,6 +99,8 @@ if (mode === "chat") {
   process.exit(0);
 }
 if (mode === "late-chat") {
+  // Hold the first turn open briefly so a test can queue a message mid-turn.
+  await new Promise((r) => setTimeout(r, Number(process.env.FAKE_TURN1_MS ?? 1_000)));
   emit({
     type: "result", subtype: "success", result: "first turn",
     total_cost_usd: 0.01,
