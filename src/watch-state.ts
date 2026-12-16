@@ -36,6 +36,16 @@ function parseAvailable(s: string, final: boolean): { keys: Key[]; rest: string 
       if (!final && rest.length >= 2 && PASTE_START.startsWith(rest)) {
         return { keys, rest };
       }
+      if (rest.startsWith("\x1bO")) {
+        if (rest.length >= 3) {
+          const c = rest[2];
+          if (c === "A") keys.push({ name: "up" });
+          else if (c === "B") keys.push({ name: "down" });
+          i += 3;
+          continue;
+        }
+        if (!final) return { keys, rest };
+      }
       if (rest.startsWith("\x1b[A")) {
         keys.push({ name: "up" });
         i += 3;
@@ -274,6 +284,7 @@ export function reduce(
 }
 
 export function syncSelection(s: WatchState, ids: string[], previousIds: string[]): WatchState {
+  if (s.screen === "view") return s;
   if (ids.length === 0) {
     return s.selected === undefined ? s : { ...s, selected: undefined };
   }

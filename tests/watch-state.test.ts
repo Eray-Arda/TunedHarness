@@ -43,6 +43,21 @@ describe("parseKeys", () => {
     expect(parseKeys("\x1b[1;5A\x1b[3~x")).toEqual([{ name: "char", ch: "x" }]);
   });
 
+  it("parses application cursor sequences and consumes other ESC O sequences whole", () => {
+    expect(parseKeys("\x1bOA\x1bOB\x1bOCx")).toEqual([
+      { name: "up" },
+      { name: "down" },
+      { name: "char", ch: "x" },
+    ]);
+    const feed = createKeyParser();
+    expect(feed("\x1bO")).toEqual([]);
+    expect(feed("A")).toEqual([{ name: "up" }]);
+    expect(feed("\x1bO")).toEqual([]);
+    expect(feed("B")).toEqual([{ name: "down" }]);
+    expect(feed("\x1bO")).toEqual([]);
+    expect(feed("C")).toEqual([]);
+  });
+
   it("parses a multi-line bracketed paste as one paste key", () => {
     expect(parseKeys("\x1b[200~a\r\nb\x1b[201~")).toEqual([{ name: "paste", text: "a\nb" }]);
   });
@@ -239,6 +254,12 @@ describe("syncSelection", () => {
     const last: WatchState = { ...initialState(), selected: "c" };
     expect(syncSelection(last, ["a", "b"], ["a", "b", "c"]).selected).toBe("b");
     expect(syncSelection(s, [], ["a"]).selected).toBeUndefined();
+  });
+
+  it("does not change the selection while the opened view is active", () => {
+    const s = viewState({ selected: "b" });
+    expect(syncSelection(s, ["a", "c"], ["a", "b", "c"]).selected).toBe("b");
+    expect(syncSelection(s, [], ["a", "b", "c"]).selected).toBe("b");
   });
 
   it("selects the first job when nothing was selected", () => {

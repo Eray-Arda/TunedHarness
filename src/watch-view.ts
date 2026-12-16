@@ -74,7 +74,7 @@ function taskLines(job: Job, width: number): string[] {
 
 function bodyLines(input: ViewInput, width: number): string[] {
   const lines: string[] = [];
-  if (input.truncated) lines.push("(earlier output not shown)");
+  if (input.truncated) lines.push(safeLine("(earlier output not shown)", width));
 
   const fmtOpts = { width, expanded: input.expanded, jobState: input.job.state };
   const seen = new Set<string>();
@@ -127,22 +127,43 @@ function computeLayout(input: ViewInput): Layout {
     };
   }
   if (height >= 4) {
+    const notice = input.notice !== undefined;
     return {
       width,
       height,
       task: [],
       body,
-      bodyHeight: height - 3,
+      bodyHeight: notice ? height - 3 : height - 2,
       showRule: false,
-      showHint: true,
+      showHint: notice,
       showInput: true,
     };
   }
   if (height === 3) {
-    return { width, height, task: [], body, bodyHeight: 1, showRule: false, showHint: false, showInput: true };
+    const notice = input.notice !== undefined;
+    return {
+      width,
+      height,
+      task: [],
+      body,
+      bodyHeight: notice ? 0 : 1,
+      showRule: false,
+      showHint: notice,
+      showInput: true,
+    };
   }
   if (height === 2) {
-    return { width, height, task: [], body, bodyHeight: 1, showRule: false, showHint: false, showInput: false };
+    const notice = input.notice !== undefined;
+    return {
+      width,
+      height,
+      task: [],
+      body,
+      bodyHeight: notice ? 0 : 1,
+      showRule: false,
+      showHint: notice,
+      showInput: false,
+    };
   }
   return {
     width,

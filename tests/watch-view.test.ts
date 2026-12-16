@@ -108,6 +108,33 @@ describe("renderView layout", () => {
     }
   });
 
+  it("drops the hint under 6 rows without a notice, and shows a notice last when set", () => {
+    for (const height of [5, 3]) {
+      const plain = view({ entries: [{ kind: "text", text: "BODY", end: 1 }], width: 40, height });
+      expect(plain).toHaveLength(height);
+      expect(plain.join("\n")).not.toContain("↑↓ scroll");
+      expect(plain.join("\n")).toContain("BODY");
+      expect(plain.some((l) => l.startsWith("› "))).toBe(true);
+
+      const noticed = view({
+        entries: [{ kind: "text", text: "BODY", end: 1 }],
+        notice: "not delivered",
+        width: 40,
+        height,
+      });
+      expect(noticed).toHaveLength(height);
+      expect(noticed[noticed.length - 1]).toBe("not delivered");
+      expect(noticed.join("\n")).not.toContain("↑↓ scroll");
+      expect(noticed[0]).toContain("←");
+      if (height === 5) {
+        expect(noticed.join("\n")).toContain("BODY");
+      } else {
+        expect(noticed.join("\n")).not.toContain("BODY");
+        expect(noticed.some((l) => l.startsWith("› "))).toBe(true);
+      }
+    }
+  });
+
   it("follows the newest line at scroll 0 and clamps when scrolled past the top", () => {
     const entries: Entry[] = Array.from({ length: 10 }, (_, i) => ({
       kind: "text" as const,
@@ -154,6 +181,17 @@ describe("renderView layout", () => {
     const bodyStart = lines.indexOf("(earlier output not shown)");
     expect(bodyStart).toBeGreaterThan(0);
     expect(lines[bodyStart + 1]).toBe("newest");
+  });
+
+  it("truncates the earlier-output marker to a 20-column terminal", () => {
+    const lines = view({
+      truncated: true,
+      entries: [{ kind: "text", text: "newest", end: 1 }],
+      width: 20,
+      height: 8,
+    });
+    for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(20);
+    expect(lines.join("\n")).toContain("(earlier output");
   });
 });
 
