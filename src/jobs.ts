@@ -16,9 +16,10 @@ import {
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
 } from "./lock.js";
-import { addMessage, MAX_MESSAGE_CHARS, pendingMessages, type MessageFrom } from "./messages.js";
+import { addMessage, listMessages, MAX_MESSAGE_CHARS, messageLabel, pendingMessages, type MessageFrom } from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
+import { peekPage } from "./transcript.js";
 import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "merged";
@@ -124,6 +125,22 @@ export type MessageResult =
       | "WORKTREE_DIRTY" | "STILL_STOPPING" | "COMMIT_FAILED";
     hint: string; kept: boolean;
   };
+
+export interface PeekResult {
+  jobId: string;
+  state: JobState;
+  text: string;
+  /** Opaque cursor; pass it back as `since` to read only newer entries. */
+  cursor: string;
+  /** Entries left out of the newest page (only when `since` was not given). */
+  earlier?: number;
+  /** Newer entries not returned because of `maxChars` (only when `since` was given). */
+  remaining?: number;
+  /** True when the log was too large and older bytes were not read. */
+  truncated?: boolean;
+  /** Messages still waiting for the helper to read them. */
+  pending: { from: MessageFrom; text: string; label: string }[];
+}
 
 export type RevertResult =
   | { ok: true; commit: string }
@@ -1074,6 +1091,44 @@ export class JobManager {
     this.tickIfFree();
     if (id === undefined) return this.listAll();
     return [this.get(id)];
+  }
+
+  /**
+   * Read a job's transcript without starting, ticking or changing anything. Pass the returned
+   * `cursor` back as `since` to continue from where the previous peek stopped.
+   */
+  peek(id: string, o: { since?: string; maxChars?: number } = {}): PeekResult {
+    const job = this.get(id);
+    let since: number | undefined;
+    if (o.since !== undefined) {
+      if (typeof o.since !== "string" || !/^\d+$/.test(o.since) || !Number.isSafeInteger(Number(o.since))) {
+        throw new HarnessError("BAD_ARGS", "since must be a non-negative integer cursor returned by peek");
+      }
+      since = Number(o.since);
+    }
+    const dir = this.dir(id);
+    const page = peekPage(dir, job.state, {
+      ...(since !== undefined ? { since } : {}),
+      ...(o.maxChars !== undefined ? { maxChars: o.maxChars } : {}),
+    });
+    // Messages the helper has not been confirmed to have read yet (queued, sent or unconfirmed).
+    const pending = listMessages(dir)
+      .filter((m) => m.state !== "delivered")
+      .map((m) => ({
+        from: m.from,
+        text: m.text,
+        label: messageLabel(m, job.state),
+      }));
+    return {
+      jobId: id,
+      state: job.state,
+      text: page.text,
+      cursor: String(page.cursor),
+      ...(page.earlier !== undefined ? { earlier: page.earlier } : {}),
+      ...(page.remaining !== undefined ? { remaining: page.remaining } : {}),
+      ...(page.truncated ? { truncated: true } : {}),
+      pending,
+    };
   }
 
   /** Read-only snapshot of all jobs: no tick, no lock, no writes. For viewers. */

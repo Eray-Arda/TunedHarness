@@ -74,11 +74,11 @@ afterEach(() => {
 });
 
 describe("mcp server", { timeout: 30_000 }, () => {
-  it("lists exactly the 10 tools, no set_mode, with orchestrator guidance", async () => {
+  it("lists exactly the 12 tools, no set_mode, with orchestrator guidance", async () => {
     const client = await connect(makeRepo());
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ["cancel", "diff", "dispatch", "followUp", "get_mode", "merge", "result", "revert", "status", "wait"],
+      ["cancel", "diff", "dispatch", "followUp", "get_mode", "merge", "message", "peek", "result", "revert", "status", "wait"],
     );
     const desc = (n: string) => tools.find((t) => t.name === n)!.description ?? "";
     expect(desc("dispatch")).toMatch(/immediately/i);
