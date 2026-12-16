@@ -10,14 +10,15 @@ import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
-  headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
+  commitLeftovers, headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
 } from "./git.js";
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
 } from "./lock.js";
+import { addMessage, MAX_MESSAGE_CHARS, pendingMessages, type MessageFrom } from "./messages.js";
 import { notifyJob } from "./notify.js";
-import { buildHelperLaunch } from "./profiles.js";
+import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
 import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "merged";
@@ -46,6 +47,8 @@ export interface Job {
   sessionId?: string;
   /** True while a follow-up run (resume) is queued or running. */
   followUp?: boolean;
+  /** True when this resumed run was queued only by a message (no new task or instruction). */
+  messageRestart?: boolean;
   /** Jobs whose branches are merged into this one before its first run; it stays queued until they are done. */
   dependsOn?: string[];
   /**
@@ -105,8 +108,21 @@ export type MergeResult =
     verified?: boolean; verification?: VerificationRecord; hint?: string;
   }
   | {
-    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED";
+    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED" | "UNDELIVERED_MESSAGE";
     conflicts?: string[]; files?: string[]; verification?: VerificationRecord; hint?: string;
+  };
+
+export type MessageResult =
+  | {
+    ok: true; messageId: string; state: JobState;
+    delivery: "queued" | "with_task" | "restarted" | "waiting_for_slot" | "waiting_for_keys";
+    missing?: string[];
+  }
+  | {
+    ok: false;
+    reason: "MERGED" | "NEVER_STARTED" | "NO_SESSION" | "NO_WORKTREE" | "BAD_WORKTREE"
+      | "WORKTREE_DIRTY" | "STILL_STOPPING" | "COMMIT_FAILED";
+    hint: string; kept: boolean;
   };
 
 export type RevertResult =
@@ -120,6 +136,34 @@ export type RevertResult =
 const JOB_STATES: JobState[] = ["queued", "running", "done", "failed", "cancelled", "merged"];
 
 /** State counts, token sums and the sum of known costs over `jobs` (costUsd omitted when none is known). */
+/** Patch that requeues a finished or stopped job as a resumed run (shared by followUp and message restarts). */
+export function resumePatch(job: Job, o: { instruction?: string }): Partial<Job> {
+  const instruction = o.instruction;
+  return {
+    state: "queued",
+    ...(instruction !== undefined
+      ? { task: instruction, taskHistory: [...(job.taskHistory ?? []), job.task] }
+      : {}),
+    runCount: (job.runCount ?? 1) + 1,
+    followUp: true,
+    messageRestart: instruction === undefined ? true : undefined,
+    startedAt: undefined,
+    lastActivityAt: undefined,
+    streamStartOffset: undefined,
+    endedAt: undefined,
+    pid: undefined,
+    helperPid: undefined,
+    exitCode: undefined,
+    error: undefined,
+    summary: undefined,
+    findings: undefined,
+    findingsError: undefined,
+    verification: undefined,
+    permissionDenials: undefined,
+    lastActivity: "queued for follow-up",
+  };
+}
+
 export function jobTotals(jobs: Job[]): {
   byState: Record<JobState, number>;
   tokens: { input: number; output: number; cacheRead: number };
@@ -337,6 +381,12 @@ function listFilesRecursive(dir: string, prefix = ""): { file: string; rel: stri
   return out;
 }
 
+type RestartFailure = Extract<MessageResult, { ok: false }>;
+type RestartOutcome =
+  | { kind: "ok"; messageId?: string }
+  | { kind: "active"; jobState: JobState; messageId: string }
+  | { kind: "refused"; failure: RestartFailure };
+
 const JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 export function isValidJobId(id: string): boolean {
@@ -454,6 +504,11 @@ export class JobManager {
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), fn, giveUpMs);
   }
 
+  /** Run `fn` while holding the merge lock (same lock merges, follow-ups and restarts take). */
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withMergeLock(fn);
+  }
+
   private dir(id: string): string {
     return join(jobsDir(this.repoRoot), id);
   }
@@ -540,84 +595,41 @@ export class JobManager {
   }
 
   async followUp(id: string, task: string): Promise<{ jobId: string; state: JobState }> {
-    const cfg = loadConfig(this.repoRoot);
     await this.withMergeLock(async () => {
       withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
         const job = this.get(id);
-        if (job.state !== "done" && job.state !== "failed") {
+        if (job.state !== "done" && job.state !== "failed" && job.state !== "cancelled") {
           throw new HarnessError(
             "NOT_FOLLOWABLE",
-            `Job '${id}' is ${job.state}; only done or failed jobs can be followed up.`,
+            `Job '${id}' is ${job.state}; only done, failed or cancelled jobs can be followed up.`,
           );
         }
-        if (!job.sessionId) {
-          if (this.neverStarted(job)) {
-            throw new HarnessError(
-              "NO_SESSION",
-              `Job '${id}' never started, so it has no session and no branch exists; to retry, dispatch a NEW job ` +
-                `with the same task and dependsOn, not a baseRef of 'harness/${id}'.`,
-            );
-          }
-          throw new HarnessError(
-            "NO_SESSION",
-            `Job '${id}' has no recorded session id; dispatch a new job with baseRef 'harness/${id}' instead.`,
-          );
-        }
-        if (!existsSync(job.worktree)) {
-          throw new HarnessError(
-            "NO_WORKTREE",
-            `Worktree for job '${id}' no longer exists; dispatch a new job with baseRef 'harness/${id}' instead.`,
-          );
-        }
-        const dirty = dirtyFiles(job.worktree, { untracked: true });
-        if (dirty.length > 0) {
-          throw new HarnessError(
-            "WORKTREE_DIRTY",
-            `Worktree for job '${id}' has uncommitted changes (${dirty.slice(0, 10).join(", ")}); commit or remove them first.`,
-          );
-        }
-        let branchNow = "";
-        try {
-          branchNow = execFileSync("git", ["branch", "--show-current"], {
-            cwd: job.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-          }).trim();
-        } catch { /* handled below */ }
-        if (branchNow !== job.branch) {
-          throw new HarnessError(
-            "BAD_WORKTREE",
-            `Worktree for job '${id}' is on branch '${branchNow || "(detached)"}', expected '${job.branch}'.`,
-          );
-        }
-        const { profileName, profile } = resolveRole(cfg, job.role);
-        buildHelperLaunch({
-          profileName, profile, worktree: job.worktree, prompt: task, env: process.env,
-          helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
-          findings: roleFindings(cfg.roles[job.role]),
-          roleInstructions: cfg.roles[job.role].instructions,
-          resumeSessionId: job.sessionId,
-        });
-        patchJob(this.dir(id), (j) => ({
-          state: "queued",
-          task,
-          taskHistory: [...(j.taskHistory ?? []), j.task],
-          runCount: (j.runCount ?? 1) + 1,
-          followUp: true,
-          startedAt: undefined,
-          lastActivityAt: undefined,
-          streamStartOffset: undefined,
-          endedAt: undefined,
-          pid: undefined,
-          helperPid: undefined,
-          exitCode: undefined,
-          error: undefined,
-          summary: undefined,
-          findings: undefined,
-          findingsError: undefined,
-          verification: undefined,
-          permissionDenials: undefined,
-          lastActivity: "queued for follow-up",
-        }));
       });
+      const outcome = await this.restartUnderMergeLock(id, {
+        instruction: task,
+        validate: (job) => {
+          const cfg = loadConfig(this.repoRoot);
+          const { profileName, profile } = resolveRole(cfg, job.role);
+          buildHelperLaunch({
+            profileName, profile, worktree: job.worktree, prompt: task, env: process.env,
+            helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
+            findings: roleFindings(cfg.roles[job.role]),
+            roleInstructions: cfg.roles[job.role].instructions,
+            resumeSessionId: job.sessionId,
+          });
+        },
+      });
+      if (outcome.kind === "refused") {
+        const f = outcome.failure;
+        if (f.reason === "MERGED") {
+          throw new HarnessError("NOT_FOLLOWABLE", `Job '${id}' is merged; only done, failed or cancelled jobs can be followed up.`);
+        }
+        const code = f.reason === "NEVER_STARTED" ? "NO_SESSION" : f.reason;
+        throw new HarnessError(code, f.hint);
+      }
+      if (outcome.kind === "active") {
+        throw new HarnessError("NOT_FOLLOWABLE", `Job '${id}' is ${outcome.jobState}; only done, failed or cancelled jobs can be followed up.`);
+      }
     });
     this.tick();
     return { jobId: id, state: readJob(this.dir(id)).state };
@@ -639,7 +651,8 @@ export class JobManager {
 
   private tickLocked(): void {
     let max = 3;
-    try { max = loadConfig(this.repoRoot).maxParallel; } catch { /* keep default */ }
+    let cfg: ReturnType<typeof loadConfig> | undefined;
+    try { cfg = loadConfig(this.repoRoot); max = cfg.maxParallel; } catch { /* keep default */ }
 
     let running = 0;
     const queued: Job[] = [];
@@ -663,6 +676,8 @@ export class JobManager {
           running++;
         }
       } else if (job.state === "queued") {
+        // A follow-up waiting for keys this process lacks stays queued (the server starts it later).
+        if (job.followUp === true && this.missingEnvFor(job, cfg).length > 0) continue;
         queued.push(job);
       }
     }
@@ -756,7 +771,7 @@ export class JobManager {
     return ready;
   }
 
-  private start(job: Job): boolean {
+  private start(job: Job, opts: { noTick?: boolean } = {}): boolean {
     const dir = this.dir(job.id);
     const failStart = (error: string): false => {
       let applied = false;
@@ -790,7 +805,7 @@ export class JobManager {
       const child = spawn(process.execPath, [this.runnerPath, dir], {
         detached: true,
         stdio: "ignore",
-        env: process.env,
+        env: opts.noTick ? { ...process.env, HARNESS_NO_TICK: "1" } : process.env,
       });
       child.on("error", () => { /* surfaces as a vanished pid on the next tick */ });
       child.unref();
@@ -801,6 +816,261 @@ export class JobManager {
       patchJob(dir, () => ({ state: "failed", error: `could not start runner: ${(e as Error).message}`, endedAt: new Date().toISOString() }));
       return false;
     }
+  }
+
+  /** Names of launch environment variables this process lacks for starting `job`. */
+  private missingEnvFor(job: Job, cfg?: ReturnType<typeof loadConfig>): string[] {
+    try {
+      const c = cfg ?? loadConfig(this.repoRoot);
+      const { profile } = resolveRole(c, job.role);
+      return missingLaunchEnv(profile, c.helper, process.env);
+    } catch {
+      return [];
+    }
+  }
+
+  private missingFor(id: string): string[] {
+    try {
+      return this.missingEnvFor(readJob(this.dir(id)));
+    } catch {
+      return [];
+    }
+  }
+
+  private stateOf(id: string): JobState {
+    return readJob(this.dir(id)).state;
+  }
+
+  /**
+   * Start only queued job `id` if a slot is free and this process has the keys it needs.
+   * Never starts other queued jobs; children get HARNESS_NO_TICK=1 so they also start only themselves.
+   */
+  startIfFree(id: string): boolean {
+    if (!isValidJobId(id)) return false;
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    let started = false;
+    withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
+      let max = 3;
+      let cfg: ReturnType<typeof loadConfig> | undefined;
+      try { cfg = loadConfig(this.repoRoot); max = cfg.maxParallel; } catch { /* keep default */ }
+      let running = 0;
+      let target: Job | undefined;
+      for (const job of this.listAll()) {
+        if (job.state === "running") {
+          const gone = job.pid !== undefined
+            ? !pidAlive(job.pid)
+            : Date.now() - Date.parse(job.startedAt ?? job.createdAt) > NO_PID_GRACE_MS;
+          if (!gone) running++;
+        } else if (job.state === "queued" && job.id === id) {
+          target = job;
+        }
+      }
+      if (!target || running >= max) return;
+      if (this.missingEnvFor(target, cfg).length > 0) return;
+      if (this.waitsOnDependencies(target) && this.blockedBy(target).length > 0) return;
+      started = this.start(target, { noTick: true });
+    });
+    return started;
+  }
+
+  /** Permanent reasons a finished job cannot be restarted (checked before anything is stored). */
+  private permanentRestartRefusal(job: Job): RestartFailure | undefined {
+    const id = job.id;
+    if (job.state === "merged") {
+      return { reason: "MERGED", hint: `Job '${id}' is merged and cannot be restarted.`, kept: false };
+    }
+    if (this.neverStarted(job)) {
+      return {
+        reason: "NEVER_STARTED",
+        hint: `Job '${id}' never started, so it has no session and no branch exists; to retry, dispatch a NEW job ` +
+          `with the same task and dependsOn, not a baseRef of 'harness/${id}'.`,
+        kept: false,
+      };
+    }
+    if (!job.sessionId) {
+      return {
+        reason: "NO_SESSION",
+        hint: `Job '${id}' has no recorded session id; dispatch a new job with baseRef 'harness/${id}' instead.`,
+        kept: false,
+      };
+    }
+    if (!existsSync(job.worktree)) {
+      return {
+        reason: "NO_WORKTREE",
+        hint: `Worktree for job '${id}' no longer exists; dispatch a new job with baseRef 'harness/${id}' instead.`,
+        kept: false,
+      };
+    }
+    let branchNow = "";
+    try {
+      branchNow = execFileSync("git", ["branch", "--show-current"], {
+        cwd: job.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch { /* handled below */ }
+    if (branchNow !== job.branch) {
+      return {
+        reason: "BAD_WORKTREE",
+        hint: `Worktree for job '${id}' is on branch '${branchNow || "(detached)"}', expected '${job.branch}'.`,
+        kept: false,
+      };
+    }
+    return undefined;
+  }
+
+  /** Wait up to 10 s for a finished job's old runner/helper processes to exit; true if still alive. */
+  private async waitForOldProcesses(job: Job): Promise<boolean> {
+    const alive = (): boolean => [job.pid, job.helperPid].some((p) => p !== undefined && pidAlive(p));
+    if (!alive()) return false;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (!alive()) return false;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return alive();
+  }
+
+  /**
+   * Restart a finished/stopped job. The merge lock must already be held. Permanent refusals store
+   * nothing; once the message is stored, failures keep it (kept: true). Does not start the job.
+   */
+  private async restartUnderMergeLock(
+    id: string,
+    o: { instruction?: string; message?: { from: MessageFrom; text: string }; validate?: (job: Job) => void },
+  ): Promise<RestartOutcome> {
+    const jobsLock = join(jobsDir(this.repoRoot), ".lock");
+    let job: Job | undefined;
+    let messageId: string | undefined;
+    let failure: RestartFailure | undefined;
+    let activeState: JobState | undefined;
+    withLockSync(jobsLock, () => {
+      const j = this.get(id);
+      if (o.message && (j.state === "queued" || j.state === "running")) {
+        // A concurrent restart requeued or started it before we got the lock: treat as an active job.
+        messageId = addMessage(this.dir(id), o.message.from, o.message.text).id;
+        activeState = j.state;
+        return;
+      }
+      if (!o.message && j.state !== "done" && j.state !== "failed" && j.state !== "cancelled" && j.state !== "merged") {
+        throw new HarnessError(
+          "NOT_FOLLOWABLE",
+          `Job '${id}' is ${j.state}; only done, failed or cancelled jobs can be followed up.`,
+        );
+      }
+      failure = this.permanentRestartRefusal(j);
+      if (failure) return;
+      o.validate?.(j);
+      if (o.message) messageId = addMessage(this.dir(id), o.message.from, o.message.text).id;
+      job = j;
+    });
+    if (activeState !== undefined) return { kind: "active", jobState: activeState, messageId: messageId! };
+    if (failure || !job) return { kind: "refused", failure: failure! };
+
+    if (await this.waitForOldProcesses(job)) {
+      return {
+        kind: "refused",
+        failure: {
+          reason: "STILL_STOPPING",
+          hint: `Job '${id}' is still stopping (its old runner or helper is alive); try again shortly.`,
+          kept: true,
+        },
+      };
+    }
+    if (job.state === "cancelled") {
+      try {
+        commitLeftovers(job.worktree);
+      } catch (e) {
+        return {
+          kind: "refused",
+          failure: {
+            reason: "COMMIT_FAILED",
+            hint: `Could not commit the stopped helper's leftover changes: ${(e as Error).message}`,
+            kept: true,
+          },
+        };
+      }
+    }
+    let dirty: string[] = [];
+    try { dirty = dirtyFiles(job.worktree, { untracked: true }); } catch { /* ignore */ }
+    if (dirty.length > 0) {
+      return {
+        kind: "refused",
+        failure: {
+          reason: "WORKTREE_DIRTY",
+          hint: `Worktree for job '${id}' has uncommitted changes (${dirty.slice(0, 10).join(", ")}); commit or remove them first.`,
+          kept: true,
+        },
+      };
+    }
+    withLockSync(jobsLock, () => {
+      patchJob(this.dir(id), (j) => resumePatch(j, o.instruction !== undefined ? { instruction: o.instruction } : {}));
+    });
+    return { kind: "ok", ...(messageId !== undefined ? { messageId } : {}) };
+  }
+
+  /**
+   * Send a message to a job. A queued or running job takes only the jobs lock (never waits for a
+   * merge); a finished or stopped job is restarted. `startOnly` starts only this job if a slot is
+   * free instead of ticking the queue.
+   */
+  async message(
+    id: string,
+    from: MessageFrom,
+    text: string,
+    o: { startOnly?: boolean } = {},
+  ): Promise<MessageResult> {
+    if (typeof text !== "string" || text.trim().length === 0) {
+      throw new HarnessError("BAD_MESSAGE", "message text is blank");
+    }
+    if (text.length > MAX_MESSAGE_CHARS) {
+      throw new HarnessError("BAD_MESSAGE", `message text is longer than ${MAX_MESSAGE_CHARS} characters`);
+    }
+    mkdirSync(jobsDir(this.repoRoot), { recursive: true });
+    const jobsLock = join(jobsDir(this.repoRoot), ".lock");
+    let active: { messageId: string; wasQueued: boolean } | undefined;
+    withLockSync(jobsLock, () => {
+      const job = this.get(id);
+      if (job.state !== "queued" && job.state !== "running") return;
+      const m = addMessage(this.dir(id), from, text);
+      active = { messageId: m.id, wasQueued: job.state === "queued" };
+    });
+    if (active) {
+      const { messageId, wasQueued } = active;
+      if (!wasQueued) {
+        return { ok: true, messageId, state: this.stateOf(id), delivery: "queued" };
+      }
+      if (o.startOnly) this.startIfFree(id);
+      else this.tick();
+      const state = this.stateOf(id);
+      if (state === "queued") {
+        const missing = this.missingFor(id);
+        if (missing.length > 0) {
+          return { ok: true, messageId, state, delivery: "waiting_for_keys", missing };
+        }
+      }
+      return { ok: true, messageId, state, delivery: "with_task" };
+    }
+    const outcome = await this.withMergeLock(() => this.restartUnderMergeLock(id, { message: { from, text } }));
+    if (outcome.kind === "refused") {
+      return { ok: false, ...outcome.failure };
+    }
+    if (outcome.kind === "active") {
+      return {
+        ok: true, messageId: outcome.messageId, state: outcome.jobState,
+        delivery: outcome.jobState === "queued" ? "with_task" : "queued",
+      };
+    }
+    const messageId = outcome.messageId!;
+    const missing = this.missingFor(id);
+    if (missing.length > 0) {
+      return { ok: true, messageId, state: this.stateOf(id), delivery: "waiting_for_keys", missing };
+    }
+    if (o.startOnly) this.startIfFree(id);
+    else this.tick();
+    const state = this.stateOf(id);
+    if (state === "queued") {
+      return { ok: true, messageId, state, delivery: "waiting_for_slot" };
+    }
+    return { ok: true, messageId, state, delivery: "restarted" };
   }
 
   status(id?: string): Job[] {
@@ -998,6 +1268,15 @@ export class JobManager {
       this.tick();
       const job = this.get(id);
       if (job.state !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
+      let stateNow: JobState = job.state;
+      let undelivered = false;
+      withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
+        const fresh = this.get(id);
+        stateNow = fresh.state;
+        if (fresh.state === "done" && pendingMessages(this.dir(id)).length > 0) undelivered = true;
+      });
+      if (stateNow !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
+      if (undelivered) return { ok: false as const, reason: "UNDELIVERED_MESSAGE" as const, hint: "followUp delivers it" };
       // In the helper's worktree untracked files count: removing the worktree would lose them.
       if (existsSync(job.worktree) && dirtyFiles(job.worktree, { untracked: true }).length > 0) {
         return { ok: false as const, reason: "WORKTREE_DIRTY" as const };
@@ -1213,6 +1492,7 @@ export class JobManager {
     const closed: string[] = [];
     for (const job of this.listAll()) {
       if (job.state !== "done") continue;
+      if (pendingMessages(this.dir(job.id)).length > 0) continue;
       // A job with no commits of its own is "contained" trivially: leave it for an explicit merge.
       if (branchCommits(this.repoRoot, job.baseRef, job.branch).length === 0) continue;
       if (!isInHead(this.repoRoot, job.branch)) continue;
