@@ -381,7 +381,7 @@ function listFilesRecursive(dir: string, prefix = ""): { file: string; rel: stri
   return out;
 }
 
-type RestartFailure = Extract<MessageResult, { ok: false }>;
+type RestartFailure = Omit<Extract<MessageResult, { ok: false }>, "ok">;
 type RestartOutcome =
   | { kind: "ok"; messageId?: string }
   | { kind: "active"; jobState: JobState; messageId: string }
