@@ -13,8 +13,8 @@ const PEEK_WIDTH = 120;
 
 export type Entry = { end: number } & (
   | { kind: "text"; text: string }
-  | { kind: "tool"; name: string; arg: string }
-  | { kind: "output"; lines: string[]; isError: boolean }
+  | { kind: "tool"; name: string; arg: string; callId?: string }
+  | { kind: "output"; lines: string[]; isError: boolean; callId?: string }
   | { kind: "message"; id: string }
   | { kind: "run"; run: number; instruction?: string }
   | { kind: "end"; ok: boolean; text: string }
@@ -100,13 +100,17 @@ function entriesFromEvent(ev: unknown, end: number): Entry[] {
     if (!Array.isArray(content)) return out;
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
-      const b = block as { type?: unknown; text?: unknown; name?: unknown; input?: unknown };
+      const b = block as { type?: unknown; text?: unknown; name?: unknown; input?: unknown; id?: unknown };
       if (b.type === "text" && typeof b.text === "string") {
         const text = stripAnsi(b.text);
         if (text.length > 0) out.push({ kind: "text", text, end });
       } else if (b.type === "tool_use" && typeof b.name === "string") {
         const name = stripAnsi(b.name);
-        if (name.trim()) out.push({ kind: "tool", name, arg: toolArg(b.input), end });
+        if (name.trim()) {
+          const entry: Extract<Entry, { kind: "tool" }> = { kind: "tool", name, arg: toolArg(b.input), end };
+          if (typeof b.id === "string" && b.id.length > 0) entry.callId = b.id;
+          out.push(entry);
+        }
       }
     }
     return out;
@@ -124,10 +128,14 @@ function entriesFromEvent(ev: unknown, end: number): Entry[] {
     if (!Array.isArray(content)) return out;
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
-      const b = block as { type?: unknown; content?: unknown; is_error?: unknown };
+      const b = block as { type?: unknown; content?: unknown; is_error?: unknown; tool_use_id?: unknown };
       if (b.type !== "tool_result") continue;
       const text = stripAnsi(toolResultText(b.content));
-      out.push({ kind: "output", lines: text.replace(/\n+$/, "").split("\n"), isError: b.is_error === true, end });
+      const entry: Extract<Entry, { kind: "output" }> = {
+        kind: "output", lines: text.replace(/\n+$/, "").split("\n"), isError: b.is_error === true, end,
+      };
+      if (typeof b.tool_use_id === "string" && b.tool_use_id.length > 0) entry.callId = b.tool_use_id;
+      out.push(entry);
     }
     return out;
   }
