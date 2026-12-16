@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -152,8 +152,7 @@ const apps: AppHandle[] = [];
 afterEach(async () => {
   for (const app of apps) {
     if (!app.done) {
-      app.input.emitData("\x1b");
-      app.input.emitData("q");
+      app.input.emitData("\x1b\x1b\x1b");
       try { await app.promise; } catch { /* ignore */ }
     }
   }
@@ -198,8 +197,7 @@ function startApp(
     done: false,
     promise,
     quit: async () => {
-      input.emitData("\x1b");
-      input.emitData("q");
+      input.emitData("\x1b\x1b\x1b");
       await promise;
     },
   };
@@ -209,7 +207,7 @@ function startApp(
 }
 
 describe("runWatchApp", () => {
-  it("opens the selected job on enter and returns on escape", async () => {
+  it("shows the selected helper row and its transcript on the one screen, and escapes to quit", async () => {
     const repo = makeRepo();
     const job = makeJob(repo, "a1f3");
     writeJob(
@@ -217,19 +215,92 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "hello from helper" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo));
-    expect(app.lastFrameText()).toContain("a1f3");
-    expect(app.lastFrameText()).toContain("enter open");
-
-    app.input.emitData("\r");
-    const view = app.lastFrameText();
-    expect(view).toContain("← a1f3");
-    expect(view).toContain("hello from helper");
+    const screen = app.lastFrameText();
+    expect(screen).toContain("▌● a1f3");
+    expect(screen).toContain("hello from helper");
+    expect(screen).toContain("tab next helper");
 
     app.input.emitData("\x1b");
-    const list = app.lastFrameText();
-    expect(list).toContain("enter open");
-    expect(list).not.toContain("← a1f3");
+    await app.promise;
+    expect(app.done).toBe(true);
+  });
 
+  it("switches helpers with tab and shift-tab, keeping drafts per helper and sending to the shown one", async () => {
+    const repo = makeRepo();
+    const a = makeJob(repo, "aaaa");
+    const b = makeJob(repo, "bbbb");
+    const dirA = writeJob(repo, a);
+    const dirB = writeJob(repo, b);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+
+    app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+    app.input.emitData("to-b");
+
+    app.input.emitData("\x1b[Z");
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+    expect(app.lastFrameText()).not.toContain("to-b");
+    app.input.emitData("to-a");
+    app.input.emitData("\r");
+    await waitFor(() => listMessages(dirA).length === 1);
+    expect(listMessages(dirA)[0].text).toBe("to-a");
+    expect(listMessages(dirB).length).toBe(0);
+
+    app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+    expect(app.lastFrameText()).toContain("to-b");
+    app.input.emitData("\r");
+    await waitFor(() => listMessages(dirB).length === 1);
+    expect(listMessages(dirB)[0].text).toBe("to-b");
+    expect(listMessages(dirA).length).toBe(1);
+
+    app.input.emitData("\x1b[Z");
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+    app.input.emitData("\x1b[Z");
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+    await app.quit();
+  });
+
+  it("never moves the selection by itself while the record exists, and moves to a neighbour when it is gone", async () => {
+    const repo = makeRepo();
+    const a = makeJob(repo, "aaaa");
+    const b = makeJob(repo, "bbbb");
+    writeJob(repo, a);
+    writeJob(repo, b);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+    app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+
+    writeJob(repo, makeJob(repo, "0000"));
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+
+    rmSync(join(jobsDir(repo), b.id), { recursive: true, force: true });
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+    await app.quit();
+  });
+
+  it("reads the transcript once and then picks up appended bytes on redraw", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "c0de");
+    const dir = writeJob(
+      repo, job,
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "first line" }] } }) + "\n",
+    );
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("first line");
+    expect(app.lastFrameText()).not.toContain("second line");
+
+    appendFileSync(
+      join(dir, "stream.jsonl"),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "second line" }] } }) + "\n",
+    );
+    app.input.emitData("\x1b[A");
+    expect(app.lastFrameText()).toContain("first line");
+    expect(app.lastFrameText()).toContain("second line");
     await app.quit();
   });
 
@@ -238,8 +309,7 @@ describe("runWatchApp", () => {
     const job = makeJob(repo, "bb01");
     const dir = writeJob(repo, job);
     const app = startApp(repo, new JobManager(repo));
-    app.input.emitData("\r");
-    expect(app.lastFrameText()).toContain("← bb01");
+    expect(app.lastFrameText()).toContain("▌● bb01");
 
     app.input.emitData("hi");
     app.input.emitData("\r");
@@ -257,7 +327,6 @@ describe("runWatchApp", () => {
     const job = makeJob(repo, "bb02");
     const dir = writeJob(repo, job);
     const app = startApp(repo, new JobManager(repo));
-    app.input.emitData("\r");
     const bytes = Buffer.from("é", "utf8");
     app.input.emitData(bytes.subarray(0, 1));
     app.input.emitData(bytes.subarray(1));
@@ -280,15 +349,15 @@ describe("runWatchApp", () => {
     writeJob(repo, running);
     writeJob(repo, dependent);
     const app = startApp(repo, new JobManager(repo));
-    expect(app.lastFrameText()).toContain("aaaa");
+    expect(app.lastFrameText()).toContain("▌● aaaa");
 
-    app.input.emitData("x");
+    app.input.emitData("\x18");
     const confirm = app.lastFrameText();
-    expect(confirm).toContain("press x again to stop aaaa");
+    expect(confirm).toContain("press ctrl+x again to stop aaaa");
     expect(confirm).toContain("(1 waiting jobs will fail)");
     expect(readJobState(repo, running.id)).toBe("running");
 
-    app.input.emitData("x");
+    app.input.emitData("\x18");
     expect(readJobState(repo, running.id)).toBe("cancelled");
     expect(readJobState(repo, dependent.id)).toBe("queued");
     await app.quit();
@@ -304,8 +373,8 @@ describe("runWatchApp", () => {
     });
     writeJob(repo, done);
     const app = startApp(repo, new JobManager(repo));
-    app.input.emitData("x");
-    app.input.emitData("x");
+    app.input.emitData("\x18");
+    app.input.emitData("\x18");
     expect(app.lastFrameText()).toContain("already finished");
     expect(readJobState(repo, done.id)).toBe("done");
     await app.quit();
@@ -319,7 +388,7 @@ describe("runWatchApp", () => {
     expect(app.output()).toContain("\x1b[?2004h");
     expect(app.output()).toContain("\x1b[?25l");
 
-    app.input.emitData("q");
+    app.input.emitData("\x1b");
     await app.promise;
 
     const out = app.output();
@@ -339,8 +408,7 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "body text here" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo), { size: { columns: 80, rows: 24 } });
-    app.input.emitData("\r");
-    expect(app.lastFrameText()).toContain("← e001");
+    expect(app.lastFrameText()).toContain("▌● e001");
 
     app.resize(20, 5);
     const lines = frameLinesOf(app.chunks[app.chunks.length - 1]);
@@ -349,7 +417,8 @@ describe("runWatchApp", () => {
       expect(displayWidth(visible(line))).toBeLessThanOrEqual(20);
     }
     const text = lines.map(visible).join("\n");
-    expect(text).toContain("←");
+    expect(text).toContain("e001");
+    expect(text).toContain("body text here");
     expect(text).toContain("› ");
     await app.quit();
   });
@@ -391,15 +460,14 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "still here" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo));
-    app.input.emitData("\r");
-    expect(app.lastFrameText()).toContain("← f001");
+    expect(app.lastFrameText()).toContain("still here");
 
     job.state = "done";
     job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
     job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
     writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
     app.resize(100, 24);
-    expect(app.lastFrameText()).toContain("← f001");
+    expect(app.lastFrameText()).toContain("f001");
     expect(app.lastFrameText()).toContain("still here");
 
     rmSync(join(jobsDir(repo), job.id), { recursive: true, force: true });
@@ -421,7 +489,6 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const app = startApp(repo, fakeMgr);
-    app.input.emitData("\r");
     app.input.emitData("hi");
     app.input.emitData("\r");
     await waitFor(() => app.lastFrameText().includes("restart refused"));
@@ -447,13 +514,11 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const app = startApp(repo, fakeMgr);
-    app.input.emitData("\r");
     app.input.emitData("hi");
     app.input.emitData("\r");
     expect(calls).toEqual([{ id: job.id, from: "user", text: "hi" }]);
 
     app.input.emitData("\x1b");
-    app.input.emitData("q");
     await sleep(20);
     expect(app.done).toBe(false);
     const restoredAt = app.output().lastIndexOf("\x1b[?1049l");
@@ -482,12 +547,10 @@ describe("runWatchApp", () => {
     writeFileSync(lockPath, String(process.pid));
 
     const app = startApp(repo, new JobManager(repo));
-    app.input.emitData("\r");
     app.input.emitData("hi");
     app.input.emitData("\r");
     await sleep(20);
     app.input.emitData("\x1b");
-    app.input.emitData("q");
     await sleep(20);
     rmSync(lockPath, { force: true });
     await app.promise;
@@ -518,7 +581,6 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const appWithTask = startApp(repo, mgrWithTask, { intervalMs: 10 });
-    appWithTask.input.emitData("\r");
     appWithTask.input.emitData("hi");
     appWithTask.input.emitData("\r");
     await sleep(50);
@@ -535,7 +597,6 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const appWaiting = startApp(repo, mgrWaiting, { intervalMs: 10 });
-    appWaiting.input.emitData("\r");
     appWaiting.input.emitData("hi");
     appWaiting.input.emitData("\r");
     await waitFor(() => slotStarts > 0);

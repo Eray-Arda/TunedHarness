@@ -67,23 +67,7 @@ const lineWith = (lines: string[], needle: string): string => {
   return found;
 };
 
-describe("renderFrame list", () => {
-  it("marks the selected job", () => {
-    const a = makeJob("job-a1f3", { task: "first task" });
-    const b = makeJob("job-b7c2", { task: "second task" });
-    const lines = render([a, b], { interactive: true, selected: b.id });
-
-    expect(lineWith(lines, "a1f3").startsWith("  ")).toBe(true);
-    expect(lineWith(lines, "a1f3").startsWith("▸ ")).toBe(false);
-    expect(lineWith(lines, "b7c2").startsWith("▸ ")).toBe(true);
-    expect(textOf(lines)).toContain("↑↓ select · enter open · x stop · q quit");
-    expect(textOf(lines)).not.toContain("Ctrl-C to quit");
-
-    const notice = render([a, b], { interactive: true, selected: a.id, notice: "restart refused: no key" });
-    expect(textOf(notice)).toContain("restart refused: no key");
-    expect(textOf(notice)).not.toContain("↑↓ select");
-  });
-
+describe("renderFrame (plain, non-interactive output)", () => {
   it("wraps a narrow row so elapsed time and the stall warning survive", () => {
     const j = makeJob("job-b7c2", {
       role: "reviewer",
@@ -96,37 +80,6 @@ describe("renderFrame list", () => {
     expect(lineWith(lines, "b7c2")).toContain("09:00");
     expect(textOf(lines)).toContain("stall at 15m");
     expect(lines.filter((l) => l.startsWith("    ")).length).toBeGreaterThanOrEqual(2);
-  });
-
-  it("never exceeds height and keeps the selected job visible", () => {
-    const jobs = Array.from({ length: 10 }, (_, i) => makeJob(`job-000${i}`, { task: `task ${i}` }));
-    const selected = jobs[9].id;
-    const lines = render(jobs, { height: 8, interactive: true, selected });
-    expect(lines.length).toBeLessThanOrEqual(8);
-    for (const line of lines) expect(cols(line)).toBeLessThanOrEqual(140);
-    expect(lineWith(lines, "0009").startsWith("▸ ")).toBe(true);
-    expect(lines.some((l) => /\+\d+ more/.test(l))).toBe(true);
-  });
-
-  it("fits 20 columns by 5 rows", () => {
-    const a = makeJob("job-1234", {
-      task: "a long task that cannot fit",
-      startedAt: iso(BASE - 9 * 60_000),
-      lastActivityAt: iso(BASE - 8 * 60_000),
-    });
-    const b = makeJob("job-5678", {
-      task: "another long task", state: "queued", startedAt: undefined, lastActivityAt: undefined,
-    });
-    const lines = render([a, b], {
-      width: 20,
-      height: 5,
-      interactive: true,
-      selected: a.id,
-      activity: new Map([[a.id, ["Read some/file.ts"]]]),
-    });
-    expect(lines.length).toBeLessThanOrEqual(5);
-    for (const line of lines) expect(cols(line)).toBeLessThanOrEqual(20);
-    expect(lineWith(lines, "1234").startsWith("▸ ")).toBe(true);
   });
 
   it("shows a stopped job for 10 minutes", () => {
@@ -162,23 +115,21 @@ describe("renderFrame list", () => {
       startedAt: iso(BASE - 9 * 60_000),
       lastActivityAt: iso(BASE - 1_000),
     });
-    const lines = render([j], { width: 20, interactive: true, selected: j.id });
+    const lines = render([j], { width: 20 });
     expect(lines[0]).toContain("09:00");
     expect(lines[0]).not.toContain("running");
     for (const line of lines) expect(cols(line)).toBeLessThanOrEqual(20);
   });
 
-  it("renders as before without interactive or height", () => {
+  it("renders the plain list without interactive markers or keys", () => {
     const j = makeJob("job-a1f3", { task: "task a1f3" });
     const lines = render([j], { width: 140 });
     const header = lineWith(lines, "a1f3");
     expect(header.startsWith("● a1f3  coder     task a1f3")).toBe(true);
     expect(header).toContain("running 02:00   last action 5s ago");
-    expect(header.startsWith("▸ ")).toBe(false);
-    expect(header.startsWith("  ")).toBe(false);
     expect(lines[lines.length - 1]).toContain("Ctrl-C to quit");
     expect(textOf(lines)).not.toContain("↑↓");
-    expect(render([j], { width: 140, selected: j.id })).toEqual(lines);
+    expect(textOf(lines)).not.toContain("tab next helper");
 
     const withActions = render([j], {
       width: 140,

@@ -1,12 +1,13 @@
 export type Key =
   | { name: "up" | "down" | "pageup" | "pagedown" | "enter" | "escape" | "backspace" | "ctrl-c" | "ctrl-o" | "ctrl-x" }
+  | { name: "tab" | "shift-tab" }
   | { name: "char"; ch: string }
   | { name: "paste"; text: string };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
-const KNOWN_CSI = ["\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~"];
+const KNOWN_CSI = ["\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[Z"];
 
 function normalizePaste(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -66,6 +67,11 @@ function parseAvailable(s: string, final: boolean): { keys: Key[]; rest: string 
         i += 4;
         continue;
       }
+      if (rest.startsWith("\x1b[Z")) {
+        keys.push({ name: "shift-tab" });
+        i += 3;
+        continue;
+      }
       if (!final && rest.length >= 2) {
         if (KNOWN_CSI.some((seq) => seq.startsWith(rest))) {
           return { keys, rest };
@@ -85,6 +91,11 @@ function parseAvailable(s: string, final: boolean): { keys: Key[]; rest: string 
       continue;
     }
 
+    if (ch === "\t") {
+      keys.push({ name: "tab" });
+      i += 1;
+      continue;
+    }
     if (ch === "\r" || ch === "\n") {
       keys.push({ name: "enter" });
       i += 1;
@@ -138,11 +149,11 @@ export function createKeyParser(): (chunk: string) => Key[] {
 }
 
 export interface WatchState {
-  screen: "list" | "view";
   selected?: string;
   scroll: number;
   expanded: boolean;
-  input: string;
+  /** Per-helper message drafts, keyed by job id, so switching helpers never mixes text. */
+  drafts: Record<string, string>;
   confirmStop?: string;
   notice?: string;
 }
@@ -153,19 +164,35 @@ export type Effect =
   | { type: "stop"; jobId: string };
 
 export function initialState(): WatchState {
-  return { screen: "list", scroll: 0, expanded: false, input: "" };
+  return { scroll: 0, expanded: false, drafts: {} };
 }
 
-function moveSelection(s: WatchState, ids: string[], delta: number): WatchState {
-  if (ids.length === 0) return s.selected === undefined ? s : { ...s, selected: undefined };
+function draftOf(s: WatchState, id: string | undefined): string {
+  if (id === undefined) return "";
+  return s.drafts[id] ?? "";
+}
+
+function setDraft(s: WatchState, id: string, text: string): WatchState {
+  const drafts = { ...s.drafts };
+  if (text.length === 0) delete drafts[id];
+  else drafts[id] = text;
+  return { ...s, drafts };
+}
+
+/** Move the selection to the next (delta 1) or previous (delta -1) helper, wrapping around. */
+function switchHelper(s: WatchState, ids: string[], delta: number): WatchState {
+  if (ids.length === 0) {
+    if (s.selected === undefined) return s;
+    const { selected: _drop, ...rest } = s;
+    return rest;
+  }
   const current = s.selected === undefined ? -1 : ids.indexOf(s.selected);
   let next: number;
-  if (current < 0) {
-    next = delta < 0 ? ids.length - 1 : 0;
-  } else {
-    next = Math.min(ids.length - 1, Math.max(0, current + delta));
-  }
-  return next === current ? s : { ...s, selected: ids[next] };
+  if (current < 0) next = delta < 0 ? ids.length - 1 : 0;
+  else next = (current + delta + ids.length) % ids.length;
+  const selected = ids[next];
+  if (selected === s.selected) return s;
+  return { ...s, selected, scroll: 0 };
 }
 
 export function reduce(
@@ -176,94 +203,42 @@ export function reduce(
   const effects: Effect[] = [];
   const page = Number.isFinite(ctx.pageSize) ? Math.max(0, Math.floor(ctx.pageSize)) : 0;
 
-  if (s.screen === "list") {
-    if (k.name === "char" && k.ch === "x") {
-      if (s.selected !== undefined && s.confirmStop === s.selected) {
-        effects.push({ type: "stop", jobId: s.selected });
-        return { state: { ...s, confirmStop: undefined }, effects };
-      }
-      return {
-        state: s.selected === undefined && s.confirmStop === undefined
-          ? s
-          : { ...s, confirmStop: s.selected },
-        effects,
-      };
-    }
-    const base: WatchState = s.confirmStop === undefined ? s : { ...s, confirmStop: undefined };
-    if (k.name === "up") return { state: moveSelection(base, ctx.ids, -1), effects };
-    if (k.name === "down") return { state: moveSelection(base, ctx.ids, 1), effects };
-    if (k.name === "enter") {
-      if (base.selected !== undefined && ctx.ids.includes(base.selected)) {
-        return {
-          state: {
-            ...base,
-            screen: "view",
-            scroll: 0,
-            expanded: false,
-            input: "",
-            confirmStop: undefined,
-          },
-          effects,
-        };
-      }
-      return { state: base, effects };
-    }
-    if (k.name === "char" && k.ch === "q") {
-      effects.push({ type: "quit", interrupted: false });
-      return { state: base, effects };
-    }
-    if (k.name === "ctrl-c") {
-      effects.push({ type: "quit", interrupted: true });
-      return { state: base, effects };
-    }
-    return { state: base, effects };
-  }
-
-  // screen === "view"
   if (k.name === "ctrl-x") {
     if (s.selected !== undefined && s.confirmStop === s.selected) {
       effects.push({ type: "stop", jobId: s.selected });
       return { state: { ...s, confirmStop: undefined }, effects };
     }
+    if (s.selected === undefined) {
+      return { state: s.confirmStop === undefined ? s : { ...s, confirmStop: undefined }, effects };
+    }
     return { state: { ...s, confirmStop: s.selected }, effects };
   }
 
-  const base: WatchState = s.confirmStop === undefined ? s : { ...s, confirmStop: undefined };
+  const hadConfirm = s.confirmStop !== undefined;
+  const base: WatchState = hadConfirm ? { ...s, confirmStop: undefined } : s;
 
-  if (k.name === "char") {
-    return { state: { ...base, input: base.input + k.ch }, effects };
-  }
-  if (k.name === "paste") {
-    return { state: { ...base, input: base.input + k.text }, effects };
-  }
-  if (k.name === "backspace") {
-    const chars = Array.from(base.input);
-    if (chars.length === 0) return { state: base, effects };
-    return { state: { ...base, input: chars.slice(0, -1).join("") }, effects };
-  }
-  if (k.name === "enter") {
-    if (base.selected !== undefined && base.input.trim().length > 0) {
-      effects.push({ type: "send", jobId: base.selected, text: base.input });
-      return { state: { ...base, input: "" }, effects };
-    }
+  if (k.name === "ctrl-c") {
+    effects.push({ type: "quit", interrupted: true });
     return { state: base, effects };
   }
-  if (k.name === "ctrl-o") {
-    return { state: { ...base, expanded: !base.expanded }, effects };
-  }
+
   if (k.name === "escape") {
-    return {
-      state: {
-        ...base,
-        screen: "list",
-        scroll: 0,
-        expanded: false,
-        input: "",
-        confirmStop: undefined,
-      },
-      effects,
-    };
+    if (hadConfirm) return { state: base, effects };
+    const draft = draftOf(base, base.selected);
+    if (base.selected !== undefined && draft.length > 0) {
+      return { state: setDraft(base, base.selected, ""), effects };
+    }
+    effects.push({ type: "quit", interrupted: false });
+    return { state: base, effects };
   }
+
+  if (k.name === "tab") {
+    return { state: switchHelper(base, ctx.ids, 1), effects };
+  }
+  if (k.name === "shift-tab") {
+    return { state: switchHelper(base, ctx.ids, -1), effects };
+  }
+
   if (k.name === "up") {
     return { state: { ...base, scroll: base.scroll + 1 }, effects };
   }
@@ -276,20 +251,66 @@ export function reduce(
   if (k.name === "pagedown") {
     return { state: { ...base, scroll: Math.max(0, base.scroll - page) }, effects };
   }
-  if (k.name === "ctrl-c") {
-    effects.push({ type: "quit", interrupted: true });
+  if (k.name === "ctrl-o") {
+    return { state: { ...base, expanded: !base.expanded }, effects };
+  }
+
+  if (k.name === "char") {
+    if (base.selected === undefined) return { state: base, effects };
+    return {
+      state: setDraft(base, base.selected, draftOf(base, base.selected) + k.ch),
+      effects,
+    };
+  }
+  if (k.name === "paste") {
+    if (base.selected === undefined) return { state: base, effects };
+    return {
+      state: setDraft(base, base.selected, draftOf(base, base.selected) + k.text),
+      effects,
+    };
+  }
+  if (k.name === "backspace") {
+    if (base.selected === undefined) return { state: base, effects };
+    const chars = Array.from(draftOf(base, base.selected));
+    if (chars.length === 0) return { state: base, effects };
+    return {
+      state: setDraft(base, base.selected, chars.slice(0, -1).join("")),
+      effects,
+    };
+  }
+  if (k.name === "enter") {
+    if (base.selected !== undefined) {
+      const draft = draftOf(base, base.selected);
+      if (draft.trim().length > 0) {
+        effects.push({ type: "send", jobId: base.selected, text: draft });
+        return { state: setDraft(base, base.selected, ""), effects };
+      }
+    }
     return { state: base, effects };
   }
+
   return { state: base, effects };
 }
 
-export function syncSelection(s: WatchState, ids: string[], previousIds: string[]): WatchState {
-  if (s.screen === "view") return s;
+/**
+ * Keep the selection steady while the job record exists, even after the job ages out of the
+ * visible list. When the record is gone, move to a neighbour; the first selection is the first
+ * running job (when `preferredId` is given) or the first shown job.
+ */
+export function syncSelection(
+  s: WatchState,
+  ids: string[],
+  previousIds: string[],
+  existingIds: string[] = ids,
+  preferredId?: string,
+): WatchState {
+  if (s.selected !== undefined && existingIds.includes(s.selected)) return s;
   if (ids.length === 0) {
-    return s.selected === undefined ? s : { ...s, selected: undefined };
+    if (s.selected === undefined) return s;
+    const { selected: _drop, ...rest } = s;
+    return rest;
   }
-  if (s.selected !== undefined && ids.includes(s.selected)) return s;
-  let next = ids[0];
+  let next = preferredId !== undefined && ids.includes(preferredId) ? preferredId : ids[0];
   if (s.selected !== undefined) {
     const oldIndex = previousIds.indexOf(s.selected);
     if (oldIndex >= 0) next = ids[Math.min(oldIndex, ids.length - 1)];
