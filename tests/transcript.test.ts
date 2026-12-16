@@ -56,6 +56,20 @@ describe("readTranscript", () => {
     expect(r.entries[3]).toMatchObject({ kind: "end", ok: true, text: "all done" });
   });
 
+  it("records tool call ids on tool and output entries without changing their formatting", () => {
+    const dir = tmp();
+    writeFileSync(
+      join(dir, "stream.jsonl"),
+      toolUse("t1", "Read", { file_path: "src/a.ts" }) + toolResult("t1", "ok"),
+    );
+    const r = readTranscript(dir);
+    expect(r.entries[0]).toMatchObject({ kind: "tool", name: "Read", arg: "src/a.ts", callId: "t1" });
+    expect(r.entries[1]).toMatchObject({ kind: "output", lines: ["ok"], isError: false, callId: "t1" });
+    expect(formatEntry(r.entries[0], [], { width: 120, expanded: false, jobState: "running" })).toEqual([
+      "⏺ Read(src/a.ts)",
+    ]);
+  });
+
   it("skips a half-written last line and returns it once completed", () => {
     const dir = tmp();
     const file = join(dir, "stream.jsonl");
