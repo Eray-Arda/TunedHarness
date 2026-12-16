@@ -5,12 +5,12 @@ import { repoRootOf } from "./git.js";
 import {
   DEFAULT_STALL_MINUTES, JobManager, jobsDir, stallReferenceTime, stallTimeoutMs, type Job, type JobState,
 } from "./jobs.js";
+import { cleanText, displayWidth, padRight, truncate } from "./text.js";
 
 const RECENT_FINISHED_MS = 10 * 60_000;
 const ROLE_WIDTH = 8;
 const TASK_WIDTH = 32;
 const MAX_ACTIONS = 3;
-const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g;
 
 const RESET = "\x1b[0m";
 const DIM = "\x1b[2m";
@@ -26,6 +26,8 @@ const CLEAR_LINE = "\x1b[K";
 const CLEAR_BELOW = "\x1b[J";
 const HIDE_CURSOR = "\x1b[?25l";
 const SHOW_CURSOR = "\x1b[?25h";
+
+const INTERACTIVE_HINT = "↑↓ select · enter open · x stop · q quit";
 
 const GLYPHS: Record<JobState, string> = {
   running: "●",
@@ -56,6 +58,14 @@ export interface WatchInput {
   width: number;
   all: boolean;
   color: boolean;
+  /** Id of the job marked with `▸ ` in interactive mode and kept visible when height-limited. */
+  selected?: string;
+  /** Maximum number of lines to render, including the footer. */
+  height?: number;
+  /** Prefix each header with `▸ `/spaces and show the interactive key hint. */
+  interactive?: boolean;
+  /** Replaces the interactive hint when set. */
+  notice?: string;
 }
 
 export interface WatchOptions {
@@ -75,60 +85,6 @@ function parseMs(iso: string | undefined): number | undefined {
   if (iso === undefined) return undefined;
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : undefined;
-}
-
-/** Terminal column width of one code point: 0 for combining marks, 2 for common wide/emoji ranges. */
-function codePointWidth(cp: number): number {
-  if (cp >= 0x0300 && cp <= 0x036f) return 0;
-  if (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    (cp >= 0x2e80 && cp <= 0xa4cf) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe30 && cp <= 0xfe6f) ||
-    (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1f64f) ||
-    (cp >= 0x1f900 && cp <= 0x1f9ff) ||
-    (cp >= 0x20000 && cp <= 0x3fffd)
-  ) {
-    return 2;
-  }
-  return 1;
-}
-
-function displayWidth(s: string): number {
-  let w = 0;
-  for (const ch of s) {
-    const cp = ch.codePointAt(0);
-    if (cp !== undefined) w += codePointWidth(cp);
-  }
-  return w;
-}
-
-function truncate(s: string, max: number): string {
-  if (max <= 0) return "";
-  if (displayWidth(s) <= max) return s;
-  if (max === 1) return "…";
-  let out = "";
-  let w = 0;
-  for (const ch of s) {
-    const cw = codePointWidth(ch.codePointAt(0) ?? 0);
-    if (w + cw > max - 1) break;
-    out += ch;
-    w += cw;
-  }
-  return out + "…";
-}
-
-function padRight(s: string, width: number): string {
-  const w = displayWidth(s);
-  return w >= width ? s : s + " ".repeat(width - w);
-}
-
-/** Strip control/bidi characters and collapse whitespace, as activity.ts does for action lines. */
-function cleanText(s: string): string {
-  return s.replace(CONTROL_RE, " ").replace(/\s+/g, " ").trim();
 }
 
 function paint(s: string, code: string, color: boolean): string {
@@ -163,13 +119,18 @@ function stallLabel(stallMs: number): string {
 }
 
 function isVisible(job: Job, now: number): boolean {
-  if (job.state === "merged" || job.state === "cancelled") return false;
-  if (job.state === "done" || job.state === "failed") {
+  if (job.state === "merged") return false;
+  if (job.state === "done" || job.state === "failed" || job.state === "cancelled") {
     const ended = parseMs(job.endedAt) ?? parseMs(job.createdAt);
     if (ended === undefined) return true;
     return now - ended <= RECENT_FINISHED_MS;
   }
   return true;
+}
+
+/** Jobs shown for the current time and `--all` setting. */
+export function visibleJobs(jobs: Job[], now: number, all: boolean): Job[] {
+  return jobs.filter((job) => all || isVisible(job, now));
 }
 
 function elapsedText(job: Job, now: number): string {
@@ -206,7 +167,24 @@ function activityFor(activity: WatchInput["activity"], id: string): string[] {
   return rec[id] ?? [];
 }
 
-function renderJob(job: Job, input: WatchInput): { header: string; actions: string[]; colorCode: string } {
+function taskOf(job: Job): string {
+  return job.taskHistory?.[0] ?? job.task;
+}
+
+interface RenderedJob {
+  id: string;
+  glyph: string;
+  role: string;
+  task: string;
+  state: JobState;
+  elapsed: string;
+  extra: string;
+  tail: string;
+  actions: string[];
+  colorCode: string;
+}
+
+function renderJob(job: Job, input: WatchInput): RenderedJob {
   let glyph = GLYPHS[job.state];
   let idle: number | undefined;
   let warn = false;
@@ -216,14 +194,18 @@ function renderJob(job: Job, input: WatchInput): { header: string; actions: stri
     if (warn) glyph = "⚠";
   }
 
-  const task = truncate(cleanText(job.task), TASK_WIDTH);
-  let stateAndTail: string;
+  const role = cleanText(job.role);
+  const task = truncate(cleanText(taskOf(job)), TASK_WIDTH);
+  let elapsed = "";
+  let extra = "";
+  let tail: string;
   if (job.state === "queued") {
     const blocked = unmetDependencies(job, input.jobs);
-    stateAndTail = `queued${blocked.length > 0 ? `  (blocked: ${blocked.map(shortId).join(", ")})` : ""}`;
+    const blockedText = blocked.length > 0 ? `(blocked: ${blocked.map(shortId).join(", ")})` : "";
+    tail = `queued${blockedText ? `  ${blockedText}` : ""}`;
+    extra = blockedText;
   } else {
-    const elapsed = elapsedText(job, input.now);
-    let extra = "";
+    elapsed = elapsedText(job, input.now);
     if (job.state === "running") {
       if (idle !== undefined) {
         extra = idle >= 60_000 ? `quiet ${ageText(idle)}` : `last action ${ageText(idle)} ago`;
@@ -232,15 +214,26 @@ function renderJob(job: Job, input: WatchInput): { header: string; actions: stri
     } else if (job.state === "failed" && job.error) {
       extra = cleanText(job.error.split(/\r?\n/)[0]);
     }
-    stateAndTail = `${padRight(job.state, 8)}${elapsed}${extra ? `   ${extra}` : ""}`.trimEnd();
+    tail = `${padRight(job.state, 8)}${elapsed}${extra ? `   ${extra}` : ""}`.trimEnd();
   }
 
-  const header = `${glyph} ${shortId(job.id)}  ${padRight(cleanText(job.role), ROLE_WIDTH)}  ${padRight(task, TASK_WIDTH)}  ${stateAndTail}`.trimEnd();
   const actions = job.state === "running"
     ? activityFor(input.activity, job.id).slice(-MAX_ACTIONS).map((a) => a.replace(/\r?\n/g, " "))
     : [];
   const colorCode = warn ? YELLOW : STATE_COLORS[job.state];
-  return { header, actions, colorCode };
+  return { id: job.id, glyph, role, task, state: job.state, elapsed, extra, tail, actions, colorCode };
+}
+
+function headerLines(r: RenderedJob, marker: string, width: number): string[] {
+  const oneLine = `${marker}${r.glyph} ${shortId(r.id)}  ${padRight(r.role, ROLE_WIDTH)}  ${padRight(r.task, TASK_WIDTH)}  ${r.tail}`.trimEnd();
+  if (displayWidth(oneLine) <= width) return [truncate(oneLine, width)];
+  const rolePad = padRight(truncate(r.role, ROLE_WIDTH), ROLE_WIDTH);
+  const first = `${marker}${r.glyph} ${shortId(r.id)}  ${rolePad}  ${r.state}${r.elapsed ? ` ${r.elapsed}` : ""}`.trimEnd();
+  const second = `    ${r.task}`;
+  const third = r.extra ? `    ${r.extra}` : "";
+  const lines = [truncate(first, width), truncate(second, width)];
+  if (third) lines.push(truncate(third, width));
+  return lines;
 }
 
 function footerText(shown: Job[]): string {
@@ -261,26 +254,130 @@ function footerText(shown: Job[]): string {
   return parts.join(" · ");
 }
 
+interface StyledLine {
+  text: string;
+  code: string;
+}
+
+interface JobBlock {
+  jobId: string;
+  header: StyledLine[];
+  actions: StyledLine[];
+}
+
+function fitHeight(
+  blocks: JobBlock[],
+  selectedId: string | undefined,
+  footer: StyledLine[],
+  limit: number,
+  width: number,
+): StyledLine[] {
+  if (limit <= 0) return [];
+  if (limit < footer.length) return footer.slice(0, limit);
+  const budget = limit - footer.length;
+  const selectedIndex = blocks.findIndex((b) => b.jobId === selectedId);
+  const contentCount = (): number =>
+    blocks.reduce((n, b) => n + b.header.length + b.actions.length, 0);
+  const flatten = (): StyledLine[] => blocks.flatMap((b) => [...b.header, ...b.actions]);
+
+  if (contentCount() <= budget) return [...flatten(), ...footer];
+
+  // Drop action lines of unselected jobs first.
+  for (let i = 0; i < blocks.length; i++) {
+    if (i !== selectedIndex) blocks[i].actions = [];
+  }
+  if (contentCount() <= budget) return [...flatten(), ...footer];
+
+  // Then the selected job's actions, oldest first.
+  if (selectedIndex >= 0) {
+    const sel = blocks[selectedIndex];
+    while (sel.actions.length > 0 && contentCount() > budget) sel.actions.shift();
+  }
+  if (contentCount() <= budget) return [...flatten(), ...footer];
+
+  // Finally keep a window of jobs containing the selected one, marking hidden ones.
+  const markerLine = (hidden: number): StyledLine => ({
+    text: truncate(`+${hidden} more`, width),
+    code: DIM,
+  });
+  const windowLines = (start: number, end: number): StyledLine[] => {
+    const lines: StyledLine[] = [];
+    if (start > 0) lines.push(markerLine(start));
+    for (let i = start; i < end; i++) lines.push(...blocks[i].header, ...blocks[i].actions);
+    if (end < blocks.length) lines.push(markerLine(blocks.length - end));
+    return lines;
+  };
+  const blocksOnly = (start: number, end: number): StyledLine[] => {
+    const lines: StyledLine[] = [];
+    for (let i = start; i < end; i++) lines.push(...blocks[i].header, ...blocks[i].actions);
+    return lines;
+  };
+  let start = 0;
+  let end = blocks.length;
+  while (end - start > 1) {
+    if (windowLines(start, end).length <= budget) break;
+    const anchor = selectedIndex >= start && selectedIndex < end ? selectedIndex : start;
+    if (anchor === start) {
+      end--;
+    } else if (anchor === end - 1) {
+      start++;
+    } else if (anchor - start > end - 1 - anchor) {
+      start++;
+    } else {
+      end--;
+    }
+  }
+  let content = windowLines(start, end);
+  if (content.length > budget) {
+    content = blocksOnly(start, end);
+    if (content.length > budget) content = content.slice(0, budget);
+  }
+  return [...content, ...footer];
+}
+
 /**
  * Pure frame renderer for `harness watch`. Returns the lines for one frame, already truncated to
  * `width` and painted only when `color` is true. No I/O, no clock access.
  */
 export function renderFrame(input: WatchInput): string[] {
   const width = Number.isFinite(input.width) && input.width > 0 ? Math.floor(input.width) : 80;
-  const shown = input.jobs.filter((j) => input.all || isVisible(j, input.now));
-  if (shown.length === 0) return [truncate("Waiting for jobs…", width)];
-
-  const lines: string[] = [];
-  for (const job of shown) {
-    const rendered = renderJob(job, input);
-    lines.push(paint(truncate(rendered.header, width), rendered.colorCode, input.color));
-    for (const action of rendered.actions) {
-      lines.push(paint(truncate(`    ${action}`, width), DIM, input.color));
-    }
+  const rawHeight = input.height;
+  const limit = typeof rawHeight === "number" && Number.isFinite(rawHeight)
+    ? Math.max(0, Math.floor(rawHeight))
+    : undefined;
+  const shown = visibleJobs(input.jobs, input.now, input.all);
+  if (shown.length === 0) {
+    if (limit !== undefined && limit <= 0) return [];
+    return [truncate("Waiting for jobs…", width)];
   }
-  lines.push(paint(truncate(footerText(shown), width), DIM, input.color));
-  lines.push(paint(truncate("Ctrl-C to quit", width), DIM, input.color));
-  return lines;
+
+  const interactive = input.interactive === true;
+  const blocks: JobBlock[] = shown.map((job) => {
+    const rendered = renderJob(job, input);
+    const marker = interactive ? (job.id === input.selected ? "▸ " : "  ") : "";
+    const header = headerLines(rendered, marker, width).map((text) => ({
+      text,
+      code: rendered.colorCode,
+    }));
+    const actions = rendered.actions.map((action) => ({
+      text: truncate(`    ${action}`, width),
+      code: DIM,
+    }));
+    return { jobId: job.id, header, actions };
+  });
+
+  const hint = interactive
+    ? (input.notice !== undefined ? input.notice : INTERACTIVE_HINT)
+    : "Ctrl-C to quit";
+  const footer: StyledLine[] = [
+    { text: truncate(footerText(shown), width), code: DIM },
+    { text: truncate(hint, width), code: DIM },
+  ];
+
+  const lines = limit !== undefined
+    ? fitHeight(blocks, input.selected, footer, limit, width)
+    : [...blocks.flatMap((b) => [...b.header, ...b.actions]), ...footer];
+  return lines.map((line) => paint(line.text, line.code, input.color));
 }
 
 function defaultIO(): WatchIO {

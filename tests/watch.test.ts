@@ -105,7 +105,7 @@ describe("renderFrame", () => {
     expect(shown).not.toContain("second line");
     expect(shown).not.toContain("9d11");
     expect(shown).not.toContain("1111");
-    expect(shown).not.toContain("2222");
+    expect(shown).toContain("2222");
 
     const all = textOf(render(jobs, { all: true }));
     for (const tail of ["a1f3", "5e21", "9d10", "9d11", "77aa", "1111", "2222"]) {
