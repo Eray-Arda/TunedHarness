@@ -43,8 +43,8 @@ export function createDelivery(o: { jobDir: string; stdin: NodeJS.WritableStream
   };
 
   const streamDead = (): boolean => {
-    const s = stdin as { destroyed?: boolean };
-    return s.destroyed === true || stdin.writableEnded;
+    const s = stdin as NodeJS.WritableStream & { destroyed?: boolean; writableEnded?: boolean };
+    return s.destroyed === true || s.writableEnded === true;
   };
 
   const markDead = (): void => {

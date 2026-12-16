@@ -36,7 +36,9 @@ function readMessage(file: string, id: string): JobMessage | undefined {
   const raw = parsed as Record<string, unknown>;
   const from = raw.from;
   if (from !== "user" && from !== "orchestrator") return undefined;
-  if (typeof raw.text !== "string" || typeof raw.createdAt !== "string") return undefined;
+  const text = raw.text;
+  const createdAt = raw.createdAt;
+  if (typeof text !== "string" || typeof createdAt !== "string") return undefined;
   const state = raw.state;
   if (state !== "queued" && state !== "sent" && state !== "delivered" && state !== "unconfirmed") {
     return undefined;
@@ -44,12 +46,14 @@ function readMessage(file: string, id: string): JobMessage | undefined {
   const m: JobMessage = {
     id,
     from,
-    text: raw.text,
-    createdAt: raw.createdAt,
+    text,
+    createdAt,
     state,
   };
-  if (typeof raw.sentAt === "string") m.sentAt = raw.sentAt;
-  if (typeof raw.deliveredAt === "string") m.deliveredAt = raw.deliveredAt;
+  const sentAt = raw.sentAt;
+  if (typeof sentAt === "string") m.sentAt = sentAt;
+  const deliveredAt = raw.deliveredAt;
+  if (typeof deliveredAt === "string") m.deliveredAt = deliveredAt;
   return m;
 }
 
