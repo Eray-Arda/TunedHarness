@@ -228,7 +228,11 @@ function headerLines(r: RenderedJob, marker: string, width: number): string[] {
   const oneLine = `${marker}${r.glyph} ${shortId(r.id)}  ${padRight(r.role, ROLE_WIDTH)}  ${padRight(r.task, TASK_WIDTH)}  ${r.tail}`.trimEnd();
   if (displayWidth(oneLine) <= width) return [truncate(oneLine, width)];
   const rolePad = padRight(truncate(r.role, ROLE_WIDTH), ROLE_WIDTH);
-  const first = `${marker}${r.glyph} ${shortId(r.id)}  ${rolePad}  ${r.state}${r.elapsed ? ` ${r.elapsed}` : ""}`.trimEnd();
+  const suffix = r.elapsed || r.state;
+  const withRole = `${marker}${r.glyph} ${shortId(r.id)}  ${rolePad}  ${suffix}`.trimEnd();
+  const first = displayWidth(withRole) <= width
+    ? withRole
+    : `${marker}${r.glyph} ${shortId(r.id)}  ${suffix}`;
   const second = `    ${r.task}`;
   const third = r.extra ? `    ${r.extra}` : "";
   const lines = [truncate(first, width), truncate(second, width)];

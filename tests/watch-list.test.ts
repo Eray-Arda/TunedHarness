@@ -156,6 +156,18 @@ describe("renderFrame list", () => {
     expect(narrow).not.toContain("follow-up instruction");
   });
 
+  it("keeps elapsed on the first wrapped line at 20 columns", () => {
+    const j = makeJob("job-1234", {
+      task: "narrow task",
+      startedAt: iso(BASE - 9 * 60_000),
+      lastActivityAt: iso(BASE - 1_000),
+    });
+    const lines = render([j], { width: 20, interactive: true, selected: j.id });
+    expect(lines[0]).toContain("09:00");
+    expect(lines[0]).not.toContain("running");
+    for (const line of lines) expect(cols(line)).toBeLessThanOrEqual(20);
+  });
+
   it("renders as before without interactive or height", () => {
     const j = makeJob("job-a1f3", { task: "task a1f3" });
     const lines = render([j], { width: 140 });
@@ -187,5 +199,6 @@ describe("text helpers", () => {
 
   it("strips ANSI escapes and control characters but keeps newlines", () => {
     expect(stripAnsi("\x1b[31mred\x1b[0m\u0007\nnext")).toBe("red\nnext");
+    expect(stripAnsi("a\tb")).toBe("a  b");
   });
 });
