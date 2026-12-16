@@ -32,6 +32,18 @@ export function repoRootOf(cwd: string): string {
   return root;
 }
 
+/** Commit anything the helper left uncommitted so it is never lost. */
+export function commitLeftovers(worktree: string): void {
+  if (!git(worktree, ["status", "--porcelain"]).trim()) return;
+  const has = (k: string) => {
+    try { return git(worktree, ["config", k]).trim().length > 0; } catch { return false; }
+  };
+  const ident = has("user.name") && has("user.email")
+    ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
+  git(worktree, ["add", "-A"]);
+  git(worktree, [...ident, "-c", "commit.gpgsign=false", "commit", "-m", "harness: uncommitted changes from helper"]);
+}
+
 export function createWorktree(
   repoRoot: string,
   jobId: string,

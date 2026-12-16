@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
-import { headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
+import { commitLeftovers, headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
 import { createDelivery } from "./delivery.js";
-import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
+import { JobManager, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
+import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { buildHelperLaunch } from "./profiles.js";
@@ -27,18 +28,6 @@ function describeEvent(ev: any): string | undefined {
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-}
-
-/** Commit anything the helper left uncommitted so it is never lost. */
-function commitLeftovers(worktree: string): void {
-  if (!git(worktree, ["status", "--porcelain"]).trim()) return;
-  const has = (k: string) => {
-    try { return git(worktree, ["config", k]).trim().length > 0; } catch { return false; }
-  };
-  const ident = has("user.name") && has("user.email")
-    ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
-  git(worktree, ["add", "-A"]);
-  git(worktree, [...ident, "-c", "commit.gpgsign=false", "commit", "-m", "harness: uncommitted changes from helper"]);
 }
 
 /** Best-effort leftover commit for a failed or timed-out helper: never masks the original error. */
@@ -94,12 +83,13 @@ async function main(): Promise<void> {
   if (!jobDir) throw new Error("usage: harness-runner <jobDir>");
   // <repo>/.harness/jobs/<id>
   const repoRoot = dirname(dirname(dirname(jobDir)));
+  const verifyAbort = new AbortController();
   const finish = (patch: Partial<Job>) => {
     let applied = false;
     const next = patchJob(jobDir, (j) => {
       if (j.state !== "running") return null;
       applied = true;
-      return { ...patch, followUp: undefined, endedAt: new Date().toISOString() };
+      return { ...patch, followUp: undefined, messageRestart: undefined, endedAt: new Date().toISOString() };
     });
     if (applied) notifyJob(repoRoot, next);
     return next;
@@ -142,7 +132,9 @@ async function main(): Promise<void> {
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
       // Several dependencies can break each other even though each passes alone: find out before spending a helper run.
       if (job.dependsOn.length >= 2 && cfg.verify && !cfg.roles[job.role].readOnly) {
-        const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper });
+        const { result: v, record } = await runConfiguredVerification(
+          cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper, signal: verifyAbort.signal },
+        );
         if (!v.ok) {
           const tail = record.outputTail ?? "";
           const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify)}: ${cfg.verify.command}` +
@@ -155,10 +147,12 @@ async function main(): Promise<void> {
     if (resumed) markUnconfirmed(jobDir);
     const wrappedPending = pendingMessages(jobDir).map(wrapMessage);
     // First run: task then any messages queued before it started. Resumed run: waiting messages first,
-    // then the follow-up instruction.
-    const promptBody = resumed
-      ? [...wrappedPending, job.task].join("\n\n")
-      : [job.task, ...wrappedPending].join("\n\n");
+    // then the follow-up instruction (a message restart has no task or instruction).
+    const promptBody = job.messageRestart === true
+      ? wrappedPending.join("\n\n")
+      : resumed
+        ? [...wrappedPending, job.task].join("\n\n")
+        : [job.task, ...wrappedPending].join("\n\n");
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: promptBody, env: process.env,
@@ -185,7 +179,7 @@ async function main(): Promise<void> {
         type: "harness",
         subtype: "run",
         run: job.runCount ?? 2,
-        instruction: job.task,
+        ...(job.messageRestart === true ? {} : { instruction: job.task }),
       }) + "\n";
       const existing = readFileSync(streamFile, "utf8");
       appendFileSync(streamFile, (existing !== "" && !existing.endsWith("\n") ? "\n" : "") + marker);
@@ -220,6 +214,7 @@ async function main(): Promise<void> {
     process.on("SIGTERM", () => {
       if (stopping) return;
       stopping = true;
+      verifyAbort.abort();
       killHelper("SIGTERM");
       const t = setTimeout(() => { killHelper("SIGKILL"); process.exit(143); }, 1500);
       t.unref();
@@ -247,6 +242,35 @@ async function main(): Promise<void> {
     let usageCacheRead = 0;
     let usageSeen = false;
     let lastModelUsage: Job["tokens"] | undefined;
+
+    /**
+     * Success path: take the jobs lock and requeue with messageRestart if a message arrived while
+     * stdin was closed (commit/verify); otherwise write done and notify. The runner that writes done
+     * and a sender storing a message are serialised by this lock, so no message is lost either way.
+     */
+    const finishSuccess = (patch: Partial<Job>): void => {
+      let applied = false;
+      let requeued = false;
+      let next: Job | undefined;
+      withLockSync(join(jobsDir(repoRoot), ".lock"), () => {
+        const pending = pendingMessages(jobDir);
+        const shouldRequeue = pending.length > 0 && sessionId !== undefined;
+        next = patchJob(jobDir, (j) => {
+          if (j.state !== "running") return null;
+          applied = true;
+          if (shouldRequeue) {
+            requeued = true;
+            return {
+              ...patch,
+              ...(sessionId !== undefined ? { sessionId } : {}),
+              ...resumePatch(j, {}),
+            };
+          }
+          return { ...patch, followUp: undefined, messageRestart: undefined, endedAt: new Date().toISOString() };
+        });
+      });
+      if (applied && !requeued && next) notifyJob(repoRoot, next);
+    };
 
     const timeoutMs = cfg.helper.timeoutMinutes * 60_000;
     let killTimer: NodeJS.Timeout | undefined;
@@ -439,7 +463,9 @@ async function main(): Promise<void> {
       if (cfg.verify && !cfg.roles[job.role].readOnly) {
         const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
-          const { result: v, record } = await runConfiguredVerification(cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper });
+          const { result: v, record } = await runConfiguredVerification(
+            cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper, signal: verifyAbort.signal },
+          );
           const outputTail = record.outputTail ?? "";
           verification = record;
           if (!v.ok) {
@@ -465,7 +491,7 @@ async function main(): Promise<void> {
           };
         }
       }
-      finish({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
+      finishSuccess({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
     } else {
       commitLeftoversQuietly(job.worktree);
       const baseError = code !== null
@@ -483,14 +509,19 @@ async function main(): Promise<void> {
   }
 }
 
-/** Start queued jobs now that a slot is free; never let this fail the runner. */
-function tickQueue(jobDir: string): void {
+/**
+ * Start queued jobs now that a slot is free; never let this fail the runner. A runner started by
+ * `startIfFree` (HARNESS_NO_TICK=1) only retries its own job, never the rest of the queue.
+ */
+function startQueue(jobDir: string): void {
   try {
-    new JobManager(dirname(dirname(dirname(jobDir)))).tick();
+    const mgr = new JobManager(dirname(dirname(dirname(jobDir))));
+    if (process.env.HARNESS_NO_TICK === "1") mgr.startIfFree(basename(jobDir));
+    else mgr.tick();
   } catch { /* the next tool call will tick */ }
 }
 
 main().then(
-  () => { tickQueue(process.argv[2] ?? ""); process.exit(0); },
-  () => { tickQueue(process.argv[2] ?? ""); process.exit(1); },
+  () => { startQueue(process.argv[2] ?? ""); process.exit(0); },
+  () => { startQueue(process.argv[2] ?? ""); process.exit(1); },
 );

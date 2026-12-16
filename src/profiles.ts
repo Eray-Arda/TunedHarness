@@ -64,6 +64,25 @@ function confineHookCommand(): string {
   return `"${process.execPath}" "${hookPath}"`;
 }
 
+/** Names of environment variables this profile and helper config need but `env` lacks. */
+export function missingLaunchEnv(
+  profile: Profile,
+  helper: HarnessConfig["helper"],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const missing: string[] = [];
+  const need = (name: string | undefined) => {
+    if (name && !env[name] && !missing.includes(name)) missing.push(name);
+  };
+  if (profile.backend !== "anthropic") {
+    need(profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv);
+  }
+  for (const server of Object.values(helper?.mcpServers ?? {})) {
+    for (const name of server.env ?? []) need(name);
+  }
+  return missing;
+}
+
 export function buildHelperLaunch(input: {
   profileName: string;
   profile: Profile;

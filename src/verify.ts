@@ -104,6 +104,8 @@ export async function runVerification(input: {
   timeoutMs: number;
   env?: NodeJS.ProcessEnv;
   secretEnvNames?: string[];
+  /** Aborting this signal SIGKILLs the command's process group. */
+  signal?: AbortSignal;
 }): Promise<VerifyResult> {
   const started = Date.now();
   const cwd = realpathSync(input.cwd);
@@ -125,6 +127,13 @@ export async function runVerification(input: {
 
   try {
     return await new Promise<VerifyResult>((resolvePromise) => {
+      if (input.signal?.aborted) {
+        resolvePromise({
+          ok: false, exitCode: null, signal: null, timedOut: false,
+          output: "verification aborted", durationMs: Date.now() - started,
+        });
+        return;
+      }
       let child: ReturnType<typeof spawn>;
       try {
         child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
@@ -148,11 +157,15 @@ export async function runVerification(input: {
         killTimer.unref();
       }, input.timeoutMs);
       timer.unref();
+      const onAbort = () => killGroup("SIGKILL");
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+      const detachAbort = () => input.signal?.removeEventListener("abort", onAbort);
       child.stdout?.on("data", append);
       child.stderr?.on("data", append);
       child.on("error", (e) => {
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
+        detachAbort();
         append(e.message);
         resolvePromise({
           ok: false, exitCode: null, signal: null, timedOut, output: output.trim(), durationMs: Date.now() - started,
@@ -161,6 +174,7 @@ export async function runVerification(input: {
       child.on("close", (code, signal) => {
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
+        detachAbort();
         resolvePromise({
           ok: !timedOut && code === 0 && signal === null,
           exitCode: code,
@@ -252,7 +266,9 @@ export async function runConfiguredVerification(
   verify: NonNullable<HarnessConfig["verify"]>,
   profiles: HarnessConfig["profiles"],
   cwd: string,
-  opts: { run?: typeof runVerification; link?: string[]; helper?: HarnessConfig["helper"] } = {},
+  opts: {
+    run?: typeof runVerification; link?: string[]; helper?: HarnessConfig["helper"]; signal?: AbortSignal;
+  } = {},
 ): Promise<{ result: VerifyResult; record: VerificationRecord }> {
   let cacheCtx: ReturnType<typeof resolveVerifyCacheContext> = undefined;
   if (verify.cache !== false) {
@@ -305,6 +321,7 @@ export async function runConfiguredVerification(
     timeoutMs: verify.timeoutMinutes * 60_000,
     env: process.env,
     secretEnvNames,
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   const outputTail = tailLines(result.output, 20);
   let verifiedWorktreePath: string | undefined;

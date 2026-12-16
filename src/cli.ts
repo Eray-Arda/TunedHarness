@@ -361,6 +361,8 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: bool
     return;
   }
   let removed = 0;
+  const mgr = new JobManager(root);
+  await mgr.exclusive(async () => {
   for (const e of readdirSync(base, { withFileTypes: true })) {
     if (!e.isDirectory() || e.name.startsWith(".")) continue;
     const dir = join(base, e.name);
@@ -398,6 +400,7 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: bool
     out(`Removed ${job.id} (${job.state}): ${what.join(", ")}`);
     removed++;
   }
+  });
   if (removed === 0) out("Nothing to clean.");
 }
 

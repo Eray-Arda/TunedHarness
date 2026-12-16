@@ -1,7 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { JobManager, readJob, type Job } from "../src/jobs.js";
+import { listMessages } from "../src/messages.js";
 import { runVerification } from "../src/verify.js";
 
 let dirs: string[] = [];
@@ -112,5 +117,147 @@ describe("runVerification", () => {
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
     expect(Date.now() - start).toBeLessThan(4000);
+  });
+});
+
+describe("runner with verify: messages and stopping", { timeout: 45_000 }, () => {
+  const ROOT = resolve(import.meta.dirname, "..");
+  const RUNNER = join(ROOT, "dist", "runner.js");
+  const FAKE = join(ROOT, "tests", "fixtures", "fake-claude.mjs");
+  const ENV_KEYS = [
+    "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_SIDE_DIR",
+    "FAKE_MODE", "FAKE_SLEEP_SEC", "HARNESS_NO_TICK",
+  ];
+  const saved: Record<string, string | undefined> = {};
+  const cleanupDirs: string[] = [];
+  const managers: JobManager[] = [];
+  const sleep = (ms: number) => new Promise<void>((resolvePromise) => setTimeout(resolvePromise, ms));
+  const alive = (pid: number): boolean => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+  const until = async (cond: () => boolean, ms = 8000): Promise<boolean> => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (cond()) return true;
+      await sleep(25);
+    }
+    return cond();
+  };
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  function makeRepo(): string {
+    const d = mkdtempSync(join(tmpdir(), "th-verify-runner-"));
+    cleanupDirs.push(d);
+    const repo = join(d, "repo");
+    mkdirSync(repo);
+    const r = realpathSync(repo);
+    git(r, "init", "-q", "-b", "main");
+    git(r, "config", "user.name", "T");
+    git(r, "config", "user.email", "t@example.com");
+    git(r, "config", "commit.gpgsign", "false");
+    writeFileSync(join(r, ".gitignore"), ".harness/\n");
+    writeFileSync(join(r, "a.txt"), "base\n");
+    git(r, "add", "-A");
+    git(r, "commit", "-q", "-m", "init");
+    mkdirSync(join(r, ".harness"), { recursive: true });
+    return r;
+  }
+  function writeConfig(repo: string, verifyCommand: string): void {
+    writeFileSync(
+      join(repo, ".harness", "config.yaml"),
+      `maxParallel: 3
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+verify:
+  command: ${JSON.stringify(verifyCommand)}
+  timeoutMinutes: 1
+  preMerge: false
+  postMerge: false
+  cache: false
+`,
+    );
+  }
+
+  beforeEach(() => {
+    for (const k of ENV_KEYS) saved[k] = process.env[k];
+    const home = mkdtempSync(join(tmpdir(), "th-verify-runner-home-"));
+    cleanupDirs.push(home);
+    process.env.HARNESS_HOME = home;
+    process.env.HARNESS_CLAUDE_BIN = FAKE;
+    process.env.OPENCODE_API_KEY = "sk-dummy-token-VALUE-12345";
+    process.env.FAKE_SIDE_DIR = join(home, "side");
+    process.env.FAKE_MODE = "ok";
+    process.env.HARNESS_NO_TICK = "1";
+  });
+
+  afterEach(async () => {
+    const pids: number[] = [];
+    for (const m of managers) {
+      try {
+        for (const j of m.status()) {
+          if (j.pid !== undefined) pids.push(j.pid);
+          if (j.helperPid !== undefined) pids.push(j.helperPid);
+        }
+      } catch { /* ignore */ }
+    }
+    for (const pid of pids) {
+      try { process.kill(-pid, "SIGKILL"); } catch {
+        try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      }
+    }
+    await until(() => pids.every((p) => !alive(p)), 3000);
+    managers.length = 0;
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    while (cleanupDirs.length) rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+  });
+
+  it("requeues instead of done when a message arrives during verify", async () => {
+    const repo = makeRepo();
+    writeConfig(repo, "touch verify-started && sleep 2");
+    const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 50 });
+    managers.push(m);
+    const { jobId } = await m.dispatch({ role: "coder", task: "first task" });
+    const dir = join(repo, ".harness", "jobs", jobId);
+    const worktree = join(repo, ".harness", "worktrees", jobId);
+    expect(await until(() => existsSync(join(worktree, "verify-started")), 10_000)).toBe(true);
+    const sent = await m.message(jobId, "user", "also check the other file");
+    expect(sent).toMatchObject({ ok: true, delivery: "queued" });
+    let sawDoneBeforeSecondRun = false;
+    let final: Job | undefined;
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const j = readJob(dir);
+      if (j.state === "done" && (j.runCount ?? 1) < 2) sawDoneBeforeSecondRun = true;
+      final = j;
+      if (j.state === "done" && (j.runCount ?? 1) >= 2) break;
+      if (j.state === "failed") break;
+      await sleep(25);
+    }
+    expect(sawDoneBeforeSecondRun).toBe(false);
+    expect(final?.state).toBe("done");
+    expect(final?.runCount).toBe(2);
+    expect(listMessages(dir)[0]?.state).toBe("delivered");
+  });
+
+  it("stopping during verify kills the verify command", async () => {
+    const repo = makeRepo();
+    writeConfig(repo, "touch verify-started; echo $$ > verify.pid; sleep 30");
+    const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 50 });
+    managers.push(m);
+    const { jobId } = await m.dispatch({ role: "coder", task: "long verify" });
+    const dir = join(repo, ".harness", "jobs", jobId);
+    const worktree = join(repo, ".harness", "worktrees", jobId);
+    expect(await until(() => existsSync(join(worktree, "verify.pid")), 10_000)).toBe(true);
+    const pid = Number(readFileSync(join(worktree, "verify.pid"), "utf8").trim());
+    expect(Number.isInteger(pid) && pid > 0).toBe(true);
+    expect(alive(pid)).toBe(true);
+    m.cancel(jobId);
+    expect(await until(() => !alive(pid), 6000)).toBe(true);
+    expect(readJob(dir).state).toBe("cancelled");
   });
 });
