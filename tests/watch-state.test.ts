@@ -10,19 +10,12 @@ import {
 
 const ctx = { ids: ["job-a", "job-b", "job-c"], pageSize: 3 };
 
-function viewState(over: Partial<WatchState> = {}): WatchState {
-  return {
-    screen: "view",
-    selected: "job-a",
-    scroll: 0,
-    expanded: false,
-    input: "",
-    ...over,
-  };
+function st(over: Partial<WatchState> = {}): WatchState {
+  return { ...initialState(), selected: "job-a", ...over };
 }
 
 describe("parseKeys", () => {
-  it("parses arrows, paging, enter, backspace, esc and ctrl keys", () => {
+  it("parses arrows, paging, enter, backspace, esc, tab and ctrl keys", () => {
     expect(parseKeys("\x1b[A\x1b[B\x1b[5~\x1b[6~")).toEqual([
       { name: "up" },
       { name: "down" },
@@ -37,6 +30,21 @@ describe("parseKeys", () => {
       { name: "ctrl-o" },
       { name: "ctrl-x" },
     ]);
+  });
+
+  it("parses tab and shift-tab", () => {
+    expect(parseKeys("\t")).toEqual([{ name: "tab" }]);
+    expect(parseKeys("\x1b[Z")).toEqual([{ name: "shift-tab" }]);
+    expect(parseKeys("\t\x1b[Z")).toEqual([{ name: "tab" }, { name: "shift-tab" }]);
+  });
+
+  it("keeps tab and shift-tab split across chunks", () => {
+    const feed = createKeyParser();
+    expect(feed("\x1b[")).toEqual([]);
+    expect(feed("Z")).toEqual([{ name: "shift-tab" }]);
+    expect(feed("\x1b")).toEqual([{ name: "escape" }]);
+    expect(feed("\t")).toEqual([{ name: "tab" }]);
+    expect(feed("\x1b[Z")).toEqual([{ name: "shift-tab" }]);
   });
 
   it("consumes unrecognised escape sequences whole without producing chars", () => {
@@ -82,141 +90,142 @@ describe("parseKeys", () => {
   });
 });
 
-describe("reduce list screen", () => {
-  it("moves selection clamped with up and down", () => {
-    let s = initialState();
-    let r = reduce(s, { name: "down" }, ctx);
-    expect(r.state.selected).toBe("job-a");
-    r = reduce(r.state, { name: "down" }, ctx);
-    r = reduce(r.state, { name: "down" }, ctx);
-    expect(r.state.selected).toBe("job-c");
-    r = reduce(r.state, { name: "down" }, ctx);
-    expect(r.state.selected).toBe("job-c");
-    r = reduce(r.state, { name: "up" }, ctx);
-    expect(r.state.selected).toBe("job-b");
+describe("reduce one-screen helpers", () => {
+  it("starts with no selection, no drafts and scroll at zero", () => {
+    expect(initialState()).toEqual({ scroll: 0, expanded: false, drafts: {} });
   });
 
-  it("opens the selected job on enter", () => {
-    const s: WatchState = { ...initialState(), selected: "job-b" };
-    const r = reduce(s, { name: "enter" }, ctx);
-    expect(r.state.screen).toBe("view");
+  it("cycles helpers with tab and shift-tab, wrapping around", () => {
+    let s = st();
+    let r = reduce(s, { name: "tab" }, ctx);
+    expect(r.state.selected).toBe("job-b");
+    r = reduce(r.state, { name: "tab" }, ctx);
+    expect(r.state.selected).toBe("job-c");
+    r = reduce(r.state, { name: "tab" }, ctx);
+    expect(r.state.selected).toBe("job-a");
+    r = reduce(r.state, { name: "shift-tab" }, ctx);
+    expect(r.state.selected).toBe("job-c");
+    s = st({ selected: "job-b" });
+    expect(reduce(s, { name: "shift-tab" }, ctx).state.selected).toBe("job-a");
+    expect(reduce(st({ selected: undefined }), { name: "tab" }, ctx).state.selected).toBe("job-a");
+    expect(reduce(st({ selected: undefined }), { name: "shift-tab" }, ctx).state.selected).toBe("job-c");
+  });
+
+  it("resets the scroll when switching helpers", () => {
+    const r = reduce(st({ scroll: 7 }), { name: "tab" }, ctx);
     expect(r.state.selected).toBe("job-b");
     expect(r.state.scroll).toBe(0);
-    expect(r.state.input).toBe("");
-    expect(r.effects).toEqual([]);
   });
 
-  it("x twice stops; x, down, x does not", () => {
-    const s: WatchState = { ...initialState(), selected: "job-a" };
-    const first = reduce(s, { name: "char", ch: "x" }, ctx);
-    expect(first.state.confirmStop).toBe("job-a");
-    expect(first.effects).toEqual([]);
-    const second = reduce(first.state, { name: "char", ch: "x" }, ctx);
-    expect(second.effects).toEqual([{ type: "stop", jobId: "job-a" }]);
-    expect(second.state.confirmStop).toBeUndefined();
+  it("keeps a draft per helper, so a send always goes to the helper whose draft is shown", () => {
+    let s = st();
+    for (const ch of "one") s = reduce(s, { name: "char", ch }, ctx).state;
+    s = reduce(s, { name: "tab" }, ctx).state;
+    for (const ch of "two") s = reduce(s, { name: "char", ch }, ctx).state;
+    expect(s.drafts).toEqual({ "job-a": "one", "job-b": "two" });
 
-    const again = reduce(s, { name: "char", ch: "x" }, ctx);
-    const moved = reduce(again.state, { name: "down" }, ctx);
-    expect(moved.state.confirmStop).toBeUndefined();
-    expect(moved.state.selected).toBe("job-b");
-    const xAgain = reduce(moved.state, { name: "char", ch: "x" }, ctx);
-    expect(xAgain.effects).toEqual([]);
-    expect(xAgain.state.confirmStop).toBe("job-b");
+    const sentB = reduce(s, { name: "enter" }, ctx);
+    expect(sentB.effects).toEqual([{ type: "send", jobId: "job-b", text: "two" }]);
+    expect(sentB.state.drafts["job-b"]).toBeUndefined();
+    expect(sentB.state.drafts["job-a"]).toBe("one");
+
+    const back = reduce(sentB.state, { name: "shift-tab" }, ctx).state;
+    expect(back.selected).toBe("job-a");
+    const sentA = reduce(back, { name: "enter" }, ctx);
+    expect(sentA.effects).toEqual([{ type: "send", jobId: "job-a", text: "one" }]);
+    expect(sentA.state.drafts).toEqual({});
   });
 
-  it("any other key cancels the stop confirmation", () => {
-    const s: WatchState = { ...initialState(), selected: "job-a" };
-    const first = reduce(s, { name: "char", ch: "x" }, ctx);
-    const cancelled = reduce(first.state, { name: "up" }, ctx);
-    expect(cancelled.state.confirmStop).toBeUndefined();
-    const second = reduce(cancelled.state, { name: "char", ch: "x" }, ctx);
-    expect(second.effects).toEqual([]);
-  });
-
-  it("q and ctrl-c quit; ctrl-c is interrupted", () => {
-    const s = initialState();
-    expect(reduce(s, { name: "char", ch: "q" }, ctx).effects).toEqual([
-      { type: "quit", interrupted: false },
-    ]);
-    expect(reduce(s, { name: "ctrl-c" }, ctx).effects).toEqual([
-      { type: "quit", interrupted: true },
-    ]);
-  });
-});
-
-describe("reduce view screen", () => {
-  it("q and x are typing in the view", () => {
-    let s = viewState();
-    for (const ch of ["q", "x"]) {
+  it("q, x and typing edit the selected helper's draft without quitting", () => {
+    let s = st();
+    for (const ch of "qx") {
       const r = reduce(s, { name: "char", ch }, ctx);
       expect(r.effects).toEqual([]);
-      expect(r.state.input).toBe(s.input + ch);
       s = r.state;
     }
-    expect(s.input).toBe("qx");
-    expect(s.screen).toBe("view");
+    expect(s.drafts["job-a"]).toBe("qx");
+    expect(s.selected).toBe("job-a");
   });
 
   it("a paste then enter sends one message with both lines", () => {
     const feed = createKeyParser();
-    let s = viewState();
+    let s = st();
     for (const key of [...feed("\x1b[200~a\r\nb"), ...feed("\x1b[201~")]) {
       const r = reduce(s, key, ctx);
       expect(r.effects).toEqual([]);
       s = r.state;
     }
-    expect(s.input).toBe("a\nb");
+    expect(s.drafts["job-a"]).toBe("a\nb");
     const sent = reduce(s, { name: "enter" }, ctx);
     expect(sent.effects).toEqual([{ type: "send", jobId: "job-a", text: "a\nb" }]);
-    expect(sent.state.input).toBe("");
+    expect(sent.state.drafts["job-a"]).toBeUndefined();
   });
 
   it("enter does not send a blank input", () => {
-    const r = reduce(viewState({ input: "   " }), { name: "enter" }, ctx);
+    const r = reduce(st({ drafts: { "job-a": "   " } }), { name: "enter" }, ctx);
     expect(r.effects).toEqual([]);
-    expect(r.state.input).toBe("   ");
+    expect(r.state.drafts["job-a"]).toBe("   ");
   });
 
-  it("backspace removes the last character", () => {
-    let r = reduce(viewState({ input: "ab" }), { name: "backspace" }, ctx);
-    expect(r.state.input).toBe("a");
-    r = reduce(viewState({ input: "" }), { name: "backspace" }, ctx);
-    expect(r.state.input).toBe("");
+  it("backspace removes the last character of the selected draft", () => {
+    let r = reduce(st({ drafts: { "job-a": "ab" } }), { name: "backspace" }, ctx);
+    expect(r.state.drafts["job-a"]).toBe("a");
+    r = reduce(st(), { name: "backspace" }, ctx);
+    expect(r.state.drafts).toEqual({});
   });
 
-  it("ctrl-x twice stops; anything else cancels", () => {
-    const s = viewState();
+  it("ctrl-x twice stops the selected helper; anything else cancels", () => {
+    const s = st();
     const first = reduce(s, { name: "ctrl-x" }, ctx);
     expect(first.state.confirmStop).toBe("job-a");
     expect(first.effects).toEqual([]);
     const second = reduce(first.state, { name: "ctrl-x" }, ctx);
     expect(second.effects).toEqual([{ type: "stop", jobId: "job-a" }]);
+    expect(second.state.confirmStop).toBeUndefined();
 
     const typed = reduce(first.state, { name: "char", ch: "a" }, ctx);
     expect(typed.state.confirmStop).toBeUndefined();
-    const third = reduce(typed.state, { name: "ctrl-x" }, ctx);
-    expect(third.effects).toEqual([]);
+    expect(reduce(typed.state, { name: "ctrl-x" }, ctx).effects).toEqual([]);
+
+    const switched = reduce(first.state, { name: "tab" }, ctx);
+    expect(switched.state.confirmStop).toBeUndefined();
+    const xAgain = reduce(switched.state, { name: "ctrl-x" }, ctx);
+    expect(xAgain.effects).toEqual([]);
+    expect(xAgain.state.confirmStop).toBe("job-b");
   });
 
   it("ctrl-o toggles expanded", () => {
-    let r = reduce(viewState(), { name: "ctrl-o" }, ctx);
+    let r = reduce(st(), { name: "ctrl-o" }, ctx);
     expect(r.state.expanded).toBe(true);
     r = reduce(r.state, { name: "ctrl-o" }, ctx);
     expect(r.state.expanded).toBe(false);
   });
 
-  it("escape returns to the list and clears the input", () => {
-    const s = viewState({ input: "draft", expanded: true, scroll: 4 });
-    const r = reduce(s, { name: "escape" }, ctx);
-    expect(r.state.screen).toBe("list");
-    expect(r.state.selected).toBe("job-a");
-    expect(r.state.input).toBe("");
-    expect(r.state.scroll).toBe(0);
-    expect(r.state.expanded).toBe(false);
+  it("escape cancels a pending stop first, then clears the shown draft, then quits", () => {
+    const pending = reduce(st(), { name: "ctrl-x" }, ctx).state;
+    const cancelled = reduce(pending, { name: "escape" }, ctx);
+    expect(cancelled.effects).toEqual([]);
+    expect(cancelled.state.confirmStop).toBeUndefined();
+    expect(cancelled.state.selected).toBe("job-a");
+
+    const withDraft = st({ drafts: { "job-a": "draft", "job-b": "other" } });
+    const cleared = reduce(withDraft, { name: "escape" }, ctx);
+    expect(cleared.effects).toEqual([]);
+    expect(cleared.state.drafts["job-a"]).toBeUndefined();
+    expect(cleared.state.drafts["job-b"]).toBe("other");
+
+    const quit = reduce(cleared.state, { name: "escape" }, ctx);
+    expect(quit.effects).toEqual([{ type: "quit", interrupted: false }]);
+
+    const otherDraftOnly = st({ drafts: { "job-b": "other" } });
+    expect(reduce(otherDraftOnly, { name: "escape" }, ctx).effects).toEqual([
+      { type: "quit", interrupted: false },
+    ]);
+    expect(reduce(st({ confirmStop: "job-a" }), { name: "escape" }, ctx).effects).toEqual([]);
   });
 
   it("scrolls up and down with arrows and paging, clamped at zero", () => {
-    let r = reduce(viewState(), { name: "up" }, ctx);
+    let r = reduce(st(), { name: "up" }, ctx);
     expect(r.state.scroll).toBe(1);
     r = reduce(r.state, { name: "pageup" }, ctx);
     expect(r.state.scroll).toBe(4);
@@ -226,44 +235,46 @@ describe("reduce view screen", () => {
     expect(r.state.scroll).toBe(0);
     r = reduce(r.state, { name: "down" }, ctx);
     expect(r.state.scroll).toBe(0);
-    r = reduce(viewState({ scroll: 1 }), { name: "pagedown" }, ctx);
+    r = reduce(st({ scroll: 1 }), { name: "pagedown" }, ctx);
     expect(r.state.scroll).toBe(0);
   });
 
-  it("ctrl-c quits from the view", () => {
-    const r = reduce(viewState(), { name: "ctrl-c" }, ctx);
+  it("ctrl-c quits interrupted", () => {
+    const r = reduce(st({ drafts: { "job-a": "draft" } }), { name: "ctrl-c" }, ctx);
     expect(r.effects).toEqual([{ type: "quit", interrupted: true }]);
   });
 });
 
 describe("syncSelection", () => {
-  it("moves selection to a neighbour when the selected job leaves the list", () => {
-    const s: WatchState = { ...initialState(), selected: "b" };
-    const next = syncSelection(s, ["a", "c"], ["a", "b", "c"]);
-    expect(next.selected).toBe("c");
+  it("keeps the selection while the job record exists, even when it is not shown", () => {
+    const s = st({ selected: "b" });
+    expect(syncSelection(s, ["a", "c"], ["a", "b", "c"], ["a", "b", "c"]).selected).toBe("b");
+    expect(syncSelection(s, [], ["a", "b"], ["a", "b"]).selected).toBe("b");
   });
 
-  it("keeps the selection when it is still present", () => {
-    const s: WatchState = { ...initialState(), selected: "b" };
-    expect(syncSelection(s, ["a", "b"], ["a", "b"]).selected).toBe("b");
+  it("moves selection to a neighbour when the selected job record is gone", () => {
+    const s = st({ selected: "b" });
+    expect(syncSelection(s, ["a", "c"], ["a", "b", "c"], ["a", "c"]).selected).toBe("c");
+    const a = st({ selected: "a" });
+    expect(syncSelection(a, ["b", "c"], ["a", "b", "c"], ["b", "c"]).selected).toBe("b");
+    const c = st({ selected: "c" });
+    expect(syncSelection(c, ["a", "b"], ["a", "b", "c"], ["a", "b"]).selected).toBe("b");
   });
 
-  it("selects a neighbour at either end and clears when the list empties", () => {
-    const s: WatchState = { ...initialState(), selected: "a" };
-    expect(syncSelection(s, ["b", "c"], ["a", "b", "c"]).selected).toBe("b");
-    const last: WatchState = { ...initialState(), selected: "c" };
-    expect(syncSelection(last, ["a", "b"], ["a", "b", "c"]).selected).toBe("b");
-    expect(syncSelection(s, [], ["a"]).selected).toBeUndefined();
+  it("clears the selection when every job record is gone", () => {
+    const s = st({ selected: "b" });
+    expect(syncSelection(s, [], ["a", "b"], []).selected).toBeUndefined();
   });
 
-  it("does not change the selection while the opened view is active", () => {
-    const s = viewState({ selected: "b" });
-    expect(syncSelection(s, ["a", "c"], ["a", "b", "c"]).selected).toBe("b");
-    expect(syncSelection(s, [], ["a", "b", "c"]).selected).toBe("b");
-  });
-
-  it("selects the first job when nothing was selected", () => {
+  it("first selection is the first running job, else the first shown", () => {
     const s = initialState();
-    expect(syncSelection(s, ["a", "b"], []).selected).toBe("a");
+    expect(syncSelection(s, ["a", "b"], [], ["a", "b"], "b").selected).toBe("b");
+    expect(syncSelection(s, ["a", "b"], [], ["a", "b"]).selected).toBe("a");
+    expect(syncSelection(s, ["a", "b"], [], ["a", "b"], "zzz").selected).toBe("a");
+  });
+
+  it("does not change a selection that is still present", () => {
+    const s = st({ selected: "a" });
+    expect(syncSelection(s, ["a", "b"], ["a", "b"], ["a", "b"], "b")).toBe(s);
   });
 });

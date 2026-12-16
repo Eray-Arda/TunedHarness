@@ -1,39 +1,81 @@
-import type { Job, JobState } from "./jobs.js";
+import { stallReferenceTime, type Job, type JobState } from "./jobs.js";
 import type { JobMessage } from "./messages.js";
-import { formatEntry, type Entry } from "./transcript.js";
-import { cleanText, displayWidth, stripAnsi, truncate, wrap } from "./text.js";
+import type { Entry } from "./transcript.js";
+import { changesLabel, type Changes } from "./watch-changes.js";
+import {
+  renderLine,
+  safeText,
+  transcriptLines,
+  type Line,
+  type Span,
+  type Style,
+} from "./watch-format.js";
+import { displayWidth, padRight, truncate } from "./text.js";
+
+export interface HelperRow {
+  job: Job;
+  /** Present-tense phrase from the last tool call (`activityPhrase`); "" when none. */
+  activity: string;
+  filesRead: number;
+  changes?: Changes;
+  /** Ids of unmet dependencies for a queued job. */
+  blocked?: string[];
+}
 
 export interface ViewInput {
-  job: Job;
+  /** Helper rows in display order (visibleJobs order). */
+  rows: HelperRow[];
+  selected?: string;
+  /** Selected helper's transcript entries and messages. */
   entries: Entry[];
   messages: JobMessage[];
   truncated: boolean;
-  width: number;
-  height: number;
-  scroll: number;
   expanded: boolean;
+  scroll: number;
   input: string;
   notice?: string;
   color: boolean;
+  width: number;
+  height: number;
   now: number;
+  stallMs: number;
 }
 
-const HINT = "↑↓ scroll · ctrl+o expand · ctrl+x ctrl+x stop · esc back";
-const RESET = "\x1b[0m";
-const DIM = "\x1b[2m";
-const CYAN = "\x1b[36m";
+const HINT = "tab next helper  ↑↓ scroll  ^o expand  ^x^x stop  esc quit";
+const ROLE_WIDTH = 8;
 
-const STATE_COLORS: Record<JobState, string> = {
-  running: CYAN,
-  queued: "\x1b[33m",
-  done: "\x1b[32m",
-  failed: "\x1b[31m",
-  merged: "\x1b[35m",
-  cancelled: "\x1b[90m",
+const GLYPHS: Record<JobState, string> = {
+  running: "●",
+  queued: "○",
+  done: "✓",
+  failed: "✗",
+  merged: "✓",
+  cancelled: "✗",
 };
 
-function paint(s: string, code: string, color: boolean): string {
-  return color && code ? `${code}${s}${RESET}` : s;
+const STATE_STYLES: Record<JobState, Style> = {
+  running: "accent",
+  queued: "warn",
+  done: "ok",
+  failed: "err",
+  merged: "you",
+  cancelled: "dim",
+};
+
+const STATE_ORDER: JobState[] = ["running", "queued", "done", "failed", "merged", "cancelled"];
+
+function span(text: string, style?: Style): Span {
+  return style === undefined ? { text } : { text, style };
+}
+
+function widthOf(spans: Line): number {
+  let w = 0;
+  for (const sp of spans) w += displayWidth(sp.text);
+  return w;
+}
+
+function shortId(id: string): string {
+  return id.slice(-4);
 }
 
 function parseMs(iso: string | undefined): number | undefined {
@@ -60,120 +102,368 @@ function elapsedText(job: Job, now: number): string {
   return formatDuration(Math.max(0, end - start));
 }
 
-function safeLine(s: string, width: number): string {
-  return truncate(stripAnsi(s).replace(/\n/g, " "), width);
+function ageText(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return `${s}s`;
+  if (s < 5400) return `${Math.round(s / 60)}m`;
+  if (s < 129600) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
 }
 
-function taskLines(job: Job, width: number): string[] {
-  const raw = stripAnsi(job.taskHistory?.[0] ?? job.task);
-  if (raw.trim().length === 0) return [];
-  const budget = Math.max(1, width - 2);
-  const wrapped = wrap(raw, budget);
-  return wrapped.map((line, i) => safeLine((i === 0 ? "> " : "  ") + line, width));
+function idleMs(job: Job, now: number): number | undefined {
+  const ref = stallReferenceTime(job);
+  return ref === undefined ? undefined : Math.max(0, now - ref);
 }
 
-function bodyLines(input: ViewInput, width: number): string[] {
-  const lines: string[] = [];
-  if (input.truncated) lines.push(safeLine("(earlier output not shown)", width));
+function taskOf(job: Job): string {
+  return job.taskHistory?.[0] ?? job.task;
+}
 
-  const fmtOpts = { width, expanded: input.expanded, jobState: input.job.state };
-  const seen = new Set<string>();
-  for (const entry of input.entries) {
-    if (entry.kind === "message") seen.add(entry.id);
-    for (const line of formatEntry(entry, input.messages, fmtOpts)) {
-      lines.push(safeLine(line, width));
+function firstLine(s: string): string {
+  return safeText(s.split(/\r\n|\r|\n/)[0] ?? "");
+}
+
+function formatTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) {
+    const m = Math.round(n / 100_000) / 10;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}m`;
+  }
+  if (n >= 100_000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) {
+    const k = Math.round(n / 100) / 10;
+    return `${Number.isInteger(k) ? k : k.toFixed(1)}k`;
+  }
+  return String(Math.round(n));
+}
+
+function factsOf(row: HelperRow): string {
+  const job = row.job;
+  if (row.changes && row.changes.files > 0) return safeText(changesLabel(row.changes));
+  if (job.state === "running") return `${row.filesRead} files read`;
+  if (job.state === "done" || job.state === "failed" || job.state === "merged" || job.state === "cancelled") {
+    const t = job.tokens;
+    if (t && Number.isFinite(t.input + t.output)) return `${formatTokens(t.input + t.output)} tok`;
+  }
+  return "";
+}
+
+function buildRow(
+  row: HelperRow,
+  o: { selected: boolean; pos?: string; width: number; now: number; stallMs: number },
+): Line {
+  const job = row.job;
+  const width = o.width;
+
+  let idle: number | undefined;
+  let warn = false;
+  if (job.state === "running") {
+    idle = idleMs(job, o.now);
+    warn = idle !== undefined && o.stallMs > 0 && idle >= o.stallMs / 2;
+  }
+  const glyph = warn ? "⚠" : GLYPHS[job.state];
+  const glyphStyle: Style = warn ? "warn" : STATE_STYLES[job.state];
+
+  let doing = "";
+  let doingStyle: Style | undefined = o.selected ? "bold" : undefined;
+  if (job.state === "running") {
+    const phrase = safeText(row.activity).trim();
+    doing = phrase || firstLine(taskOf(job));
+    if (idle !== undefined && idle >= 60_000) {
+      const quiet = `quiet ${ageText(idle)}`;
+      doing = doing ? `${doing}  ${quiet}` : quiet;
+    }
+    if (warn) doingStyle = "warn";
+  } else if (job.state === "queued") {
+    const blocked = row.blocked ?? [];
+    doing = blocked.length > 0
+      ? `queued (blocked: ${blocked.map((id) => safeText(shortId(id))).join(", ")})`
+      : "queued";
+    doingStyle = "warn";
+  } else if (job.state === "failed") {
+    doing = job.error ? firstLine(job.error) : firstLine(taskOf(job));
+    doingStyle = "err";
+  } else {
+    doing = firstLine(taskOf(job));
+  }
+
+  const elapsed = elapsedText(job, o.now);
+  const roleRaw = safeText(job.role);
+  const roleCell = padRight(truncate(roleRaw, ROLE_WIDTH), ROLE_WIDTH);
+  const textStyle: Style | undefined = o.selected ? "bold" : undefined;
+
+  const left = (withRole: boolean): Line => {
+    const out: Line = [];
+    out.push(span(o.selected ? "▌" : " ", o.selected ? "accent" : undefined));
+    out.push(span(glyph, glyphStyle));
+    out.push(span(" "));
+    out.push(span(safeText(shortId(job.id)), textStyle));
+    if (withRole && roleRaw.length > 0) {
+      out.push(span(" "));
+      out.push(span(roleCell, textStyle));
+    }
+    if (elapsed) {
+      out.push(span("  "));
+      out.push(span(elapsed, textStyle));
+    }
+    if (doing) {
+      out.push(span("  "));
+      out.push(span(doing, doingStyle));
+    }
+    return out;
+  };
+
+  const facts = factsOf(row);
+  const statusWord =
+    job.state === "merged" || job.state === "failed" || job.state === "cancelled" ? job.state : "";
+  const factsText = statusWord ? (facts ? `${statusWord} · ${facts}` : statusWord) : facts;
+
+  const right = (includeFacts: boolean): Line => {
+    const parts: Line = [];
+    if (includeFacts && factsText) parts.push(span(factsText, "dim"));
+    if (o.pos) {
+      if (parts.length > 0) parts.push(span("  "));
+      parts.push(span(o.pos, "dim"));
+    }
+    return parts;
+  };
+
+  const tryFit = (l: Line, r: Line): Line | undefined => {
+    const lw = widthOf(l);
+    const rw = widthOf(r);
+    if (rw === 0) return lw <= width ? l : undefined;
+    if (lw + 2 + rw <= width) return [...l, span(" ".repeat(width - lw - rw)), ...r];
+    return undefined;
+  };
+
+  const full = tryFit(left(true), right(true));
+  if (full) return full;
+  if (factsText) {
+    const withoutFacts = tryFit(left(true), right(false));
+    if (withoutFacts) return withoutFacts;
+  }
+  const withoutRole = tryFit(left(false), right(false));
+  if (withoutRole) return withoutRole;
+  return left(false);
+}
+
+function windowIndices(n: number, selIdx: number, max: number): { start: number; end: number } {
+  if (n <= max) return { start: 0, end: n };
+  const count = (s: number, e: number): number => (e - s) + (s > 0 ? 1 : 0) + (e < n ? 1 : 0);
+  let start = 0;
+  let end = n;
+  while (end - start > 1 && count(start, end) > max) {
+    if (selIdx <= start) end--;
+    else if (selIdx >= end - 1) start++;
+    else if (selIdx - start > end - 1 - selIdx) start++;
+    else end--;
+  }
+  return { start, end };
+}
+
+function helperLinesForTierA(
+  input: ViewInput,
+  selIdx: number,
+  max: number,
+  width: number,
+): Line[] {
+  const rows = input.rows;
+  const { start, end } = windowIndices(rows.length, selIdx, max);
+  const out: Line[] = [];
+  if (start > 0) out.push([span(`+${start} more`, "dim")]);
+  for (let i = start; i < end; i++) {
+    out.push(buildRow(rows[i], {
+      selected: rows[i].job.id === input.selected,
+      width,
+      now: input.now,
+      stallMs: input.stallMs,
+    }));
+  }
+  if (end < rows.length) out.push([span(`+${rows.length - end} more`, "dim")]);
+  return out;
+}
+
+function headerLine(input: ViewInput, width: number): Line {
+  const counts = STATE_ORDER
+    .map((state) => [state, input.rows.filter((r) => r.job.state === state).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([state, n]) => `${n} ${state}`);
+  const left: Line = [span("harness", "bold")];
+  if (counts.length > 0) left.push(span(`  ${counts.join(" · ")}`));
+  let selectedRow = input.rows.find((r) => r.job.id === input.selected);
+  if (!selectedRow) selectedRow = input.rows[0];
+  const model = selectedRow ? safeText(selectedRow.job.model ?? "").trim() : "";
+  if (model) {
+    const lw = widthOf(left);
+    const mw = displayWidth(model);
+    if (lw + 2 + mw <= width) {
+      return [...left, span(" ".repeat(width - lw - mw)), span(model, "dim")];
     }
   }
-  for (const m of input.messages) {
-    if (m.state === "delivered" || seen.has(m.id)) continue;
-    const entry: Entry = { kind: "message", id: m.id, end: 0 };
-    for (const line of formatEntry(entry, input.messages, fmtOpts)) {
-      lines.push(safeLine(line, width));
-    }
-  }
-  return lines;
+  return left;
 }
 
-interface Layout {
+function taskRuleLine(input: ViewInput, width: number): Line {
+  const selectedRow = input.rows.find((r) => r.job.id === input.selected) ?? input.rows[0];
+  if (!selectedRow) return [span("─".repeat(Math.max(1, width)), "dim")];
+  const tail = safeText(shortId(selectedRow.job.id));
+  const task = firstLine(taskOf(selectedRow.job));
+  const head = `── ${tail} · ${task} `;
+  const headW = displayWidth(head);
+  if (headW >= width) return [span(head, "dim")];
+  return [span(head + "─".repeat(width - headW), "dim")];
+}
+
+function inputLine(raw: string, tail: string | undefined, width: number): Line {
+  if (width <= 0) return [];
+  const prefix = "› ";
+  const empty = raw.length === 0;
+  let shown = empty ? (tail ? `message ${tail}` : "message") : safeText(raw.replace(/\r\n|\r|\n/g, "⏎"));
+  const prefixW = displayWidth(prefix);
+  const available = width - prefixW;
+  if (available <= 0) return [span("…")];
+  if (displayWidth(shown) > available) {
+    if (available === 1) {
+      shown = "…";
+    } else {
+      const chars = Array.from(shown);
+      let kept = "";
+      let w = 0;
+      for (let i = chars.length - 1; i >= 0; i--) {
+        const cw = displayWidth(chars[i]);
+        if (w + cw > available - 1) break;
+        kept = chars[i] + kept;
+        w += cw;
+      }
+      shown = "…" + kept;
+    }
+  }
+  return [span(prefix, "accent"), span(shown, empty ? "dim" : undefined)];
+}
+
+type Tier = "A" | "B" | "C" | "empty";
+
+interface Computed {
   width: number;
   height: number;
-  task: string[];
-  body: string[];
-  bodyHeight: number;
-  showRule: boolean;
-  showHint: boolean;
+  tier: Tier;
+  selIdx: number;
+  selectedRow?: HelperRow;
+  transcript: Line[];
+  transcriptRows: number;
+  helperLines: Line[];
+  header?: Line;
+  taskRule?: Line;
+  bottomRule: boolean;
   showInput: boolean;
+  showNotice: boolean;
+  showHint: boolean;
+  notice?: string;
 }
 
-function computeLayout(input: ViewInput): Layout {
-  const width = Number.isFinite(input.width) && input.width > 0 ? Math.floor(input.width) : 80;
-  const height = Number.isFinite(input.height) ? Math.max(0, Math.floor(input.height)) : 24;
-  const allTask = taskLines(input.job, width);
-  const body = bodyLines(input, width);
+function normalizeWidth(w: number): number {
+  return Number.isFinite(w) && w > 0 ? Math.floor(w) : 80;
+}
 
-  if (height >= 6) {
-    const cap = Math.min(2, allTask.length, Math.max(0, height - 5));
-    const task = allTask.slice(0, cap);
-    const fixed = 1 + task.length + 1 + 1 + 1;
-    return {
-      width,
-      height,
-      task,
-      body,
-      bodyHeight: Math.max(0, height - fixed),
-      showRule: true,
-      showHint: true,
-      showInput: true,
-    };
-  }
-  if (height >= 4) {
-    const notice = input.notice !== undefined;
-    return {
-      width,
-      height,
-      task: [],
-      body,
-      bodyHeight: notice ? height - 3 : height - 2,
-      showRule: false,
-      showHint: notice,
-      showInput: true,
-    };
-  }
-  if (height === 3) {
-    const notice = input.notice !== undefined;
-    return {
-      width,
-      height,
-      task: [],
-      body,
-      bodyHeight: notice ? 0 : 1,
-      showRule: false,
-      showHint: notice,
-      showInput: true,
-    };
-  }
-  if (height === 2) {
-    const notice = input.notice !== undefined;
-    return {
-      width,
-      height,
-      task: [],
-      body,
-      bodyHeight: notice ? 0 : 1,
-      showRule: false,
-      showHint: notice,
-      showInput: false,
-    };
-  }
-  return {
+function normalizeHeight(h: number): number {
+  return Number.isFinite(h) ? Math.max(0, Math.floor(h)) : 24;
+}
+
+function compute(input: ViewInput): Computed {
+  const width = normalizeWidth(input.width);
+  const height = normalizeHeight(input.height);
+  const base: Computed = {
     width,
     height,
-    task: [],
-    body,
-    bodyHeight: 0,
-    showRule: false,
-    showHint: false,
+    tier: "empty",
+    selIdx: 0,
+    transcript: [],
+    transcriptRows: 0,
+    helperLines: [],
+    bottomRule: false,
     showInput: false,
+    showNotice: false,
+    showHint: false,
+  };
+  if (height <= 0 || input.rows.length === 0) return base;
+
+  let selIdx = input.rows.findIndex((r) => r.job.id === input.selected);
+  if (selIdx < 0) selIdx = 0;
+  const selectedRow = input.rows[selIdx];
+  const transcript = transcriptLines({
+    entries: input.entries,
+    messages: input.messages,
+    width,
+    expanded: input.expanded,
+    jobState: selectedRow.job.state,
+    worktree: selectedRow.job.worktree,
+    truncated: input.truncated,
+  });
+  const notice = input.notice !== undefined ? safeText(input.notice) : undefined;
+  const hasNotice = notice !== undefined && notice.length > 0;
+
+  if (height >= 12) {
+    const maxHelpers = Math.min(6, Math.floor(height / 4));
+    const helperLines = helperLinesForTierA(input, selIdx, maxHelpers, width);
+    const transcriptRows = Math.max(0, height - 5 - helperLines.length);
+    return {
+      ...base,
+      tier: "A",
+      selIdx,
+      selectedRow,
+      transcript,
+      transcriptRows,
+      helperLines,
+      header: headerLine(input, width),
+      taskRule: taskRuleLine(input, width),
+      bottomRule: true,
+      showInput: true,
+      showHint: true,
+      notice: hasNotice ? notice : undefined,
+    };
+  }
+  if (height >= 6) {
+    const pos = `${selIdx + 1}/${input.rows.length}`;
+    const helperLines = [buildRow(selectedRow, {
+      selected: true,
+      pos,
+      width,
+      now: input.now,
+      stallMs: input.stallMs,
+    })];
+    return {
+      ...base,
+      tier: "B",
+      selIdx,
+      selectedRow,
+      transcript,
+      transcriptRows: Math.max(0, height - 3),
+      helperLines,
+      showInput: true,
+      showHint: true,
+      notice: hasNotice ? notice : undefined,
+    };
+  }
+  const showInput = height >= 2;
+  const showNotice = hasNotice && height >= 3;
+  const transcriptRows = Math.max(0, height - 1 - (showInput ? 1 : 0) - (showNotice ? 1 : 0));
+  const helperLines = [buildRow(selectedRow, {
+    selected: true,
+    width,
+    now: input.now,
+    stallMs: input.stallMs,
+  })];
+  return {
+    ...base,
+    tier: "C",
+    selIdx,
+    selectedRow,
+    transcript,
+    transcriptRows,
+    helperLines,
+    showInput,
+    showNotice,
+    notice: hasNotice ? notice : undefined,
   };
 }
 
@@ -182,75 +472,61 @@ function clampScroll(scroll: number, max: number): number {
   return Math.min(Math.max(0, Math.trunc(scroll)), max);
 }
 
-function inputLine(raw: string, width: number): string {
-  if (width <= 0) return "";
-  const prefix = "› ";
-  const placeholder = "type a message";
-  let shown = stripAnsi(raw).replace(/\n/g, "⏎");
-  const empty = raw.length === 0;
-  if (empty) shown = placeholder;
-  const available = width - displayWidth(prefix);
-  if (available <= 0) return truncate(prefix + shown, width);
-  if (displayWidth(shown) > available) {
-    if (available === 1) {
-      shown = "…";
-    } else {
-      const chars = Array.from(shown);
-      let tail = "";
-      let w = 0;
-      for (let i = chars.length - 1; i >= 0; i--) {
-        const cw = displayWidth(chars[i]);
-        if (w + cw > available - 1) break;
-        tail = chars[i] + tail;
-        w += cw;
-      }
-      shown = "…" + tail;
+/**
+ * Pure renderer for the interactive watch screen: helper rows on top, the selected helper's
+ * transcript below. Returns at most `height` lines, each at most `width` columns wide, painted
+ * only when `color` is true.
+ */
+export function renderView(input: ViewInput): string[] {
+  const c = compute(input);
+  if (c.height <= 0) return [];
+  const color = input.color === true;
+
+  if (c.tier === "empty") {
+    const lines = [renderLine([span("Waiting for jobs…", "dim")], c.width, color)];
+    while (lines.length < c.height) lines.push("");
+    return lines.slice(0, c.height);
+  }
+
+  const lines: Line[] = [];
+  const maxScroll = Math.max(0, c.transcript.length - c.transcriptRows);
+  const scroll = clampScroll(input.scroll, maxScroll);
+  const start = Math.max(0, c.transcript.length - c.transcriptRows - scroll);
+  const body: Line[] = c.transcriptRows > 0 ? c.transcript.slice(start, start + c.transcriptRows) : [];
+  while (body.length < c.transcriptRows) body.push([]);
+
+  if (c.tier === "A") {
+    if (c.header) lines.push(c.header);
+    lines.push(...c.helperLines);
+    if (c.taskRule) lines.push(c.taskRule);
+    lines.push(...body);
+    lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
+    const selected = c.selectedRow;
+    lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : [span(HINT, "dim")]);
+  } else if (c.tier === "B") {
+    lines.push(...c.helperLines);
+    lines.push(...body);
+    const selected = c.selectedRow;
+    lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : [span(HINT, "dim")]);
+  } else {
+    lines.push(...c.helperLines);
+    lines.push(...body);
+    if (c.showNotice && c.notice !== undefined) lines.push([span(c.notice, "warn")]);
+    if (c.showInput) {
+      const selected = c.selectedRow;
+      lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
     }
   }
-  return truncate(prefix + shown, width);
-}
 
-export function renderView(input: ViewInput): string[] {
-  const layout = computeLayout(input);
-  if (layout.height <= 0) return [];
-  const { width, height } = layout;
-
-  const headerPlain = safeLine(
-    `← ${input.job.id.slice(-4)}  ${cleanText(stripAnsi(input.job.role))} · ${input.job.state}${
-      elapsedText(input.job, input.now) ? ` ${elapsedText(input.job, input.now)}` : ""
-    }`,
-    width,
-  );
-  const lines: string[] = [paint(headerPlain, STATE_COLORS[input.job.state], input.color)];
-  for (const t of layout.task) lines.push(paint(t, DIM, input.color));
-
-  const maxScroll = Math.max(0, layout.body.length - layout.bodyHeight);
-  const scroll = clampScroll(input.scroll, maxScroll);
-  if (layout.bodyHeight > 0) {
-    const start = Math.max(0, layout.body.length - layout.bodyHeight - scroll);
-    const window = layout.body.slice(start, start + layout.bodyHeight);
-    while (window.length < layout.bodyHeight) window.push("");
-    for (const line of window) lines.push(line);
-  }
-
-  if (layout.showRule) lines.push(paint(truncate("─".repeat(Math.max(1, width)), width), DIM, input.color));
-  if (layout.showInput) {
-    lines.push(paint(inputLine(input.input, width), CYAN, input.color));
-  }
-  if (layout.showHint) {
-    const hintPlain = input.notice !== undefined
-      ? safeLine(cleanText(stripAnsi(input.notice)), width)
-      : safeLine(HINT, width);
-    lines.push(paint(hintPlain, DIM, input.color));
-  }
-
-  // Guarantee the exact requested number of rows even for odd heights.
-  while (lines.length < height) lines.push("");
-  return lines.slice(0, height);
+  const painted = lines.map((line) => renderLine(line, c.width, color));
+  while (painted.length < c.height) painted.push("");
+  return painted.slice(0, c.height);
 }
 
 export function viewMaxScroll(input: ViewInput): number {
-  const layout = computeLayout(input);
-  if (layout.bodyHeight <= 0) return 0;
-  return Math.max(0, layout.body.length - layout.bodyHeight);
+  const c = compute(input);
+  if (c.tier === "empty") return 0;
+  return Math.max(0, c.transcript.length - c.transcriptRows);
 }

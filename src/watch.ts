@@ -28,8 +28,6 @@ const CLEAR_BELOW = "\x1b[J";
 const HIDE_CURSOR = "\x1b[?25l";
 const SHOW_CURSOR = "\x1b[?25h";
 
-const INTERACTIVE_HINT = "↑↓ select · enter open · x stop · q quit";
-
 const GLYPHS: Record<JobState, string> = {
   running: "●",
   queued: "○",
@@ -59,14 +57,6 @@ export interface WatchInput {
   width: number;
   all: boolean;
   color: boolean;
-  /** Id of the job marked with `▸ ` in interactive mode and kept visible when height-limited. */
-  selected?: string;
-  /** Maximum number of lines to render, including the footer. */
-  height?: number;
-  /** Prefix each header with `▸ `/spaces and show the interactive key hint. */
-  interactive?: boolean;
-  /** Replaces the interactive hint when set. */
-  notice?: string;
 }
 
 export interface WatchOptions {
@@ -163,7 +153,7 @@ function idleMs(job: Job, now: number): number | undefined {
   return ref === undefined ? undefined : Math.max(0, now - ref);
 }
 
-function unmetDependencies(job: Job, jobs: Job[]): string[] {
+export function unmetDependencies(job: Job, jobs: Job[]): string[] {
   if (job.state !== "queued" || job.followUp === true) return [];
   const deps = job.dependsOn ?? [];
   if (deps.length === 0) return [];
@@ -239,15 +229,15 @@ function renderJob(job: Job, input: WatchInput): RenderedJob {
   return { id: job.id, glyph, role, task, state: job.state, elapsed, extra, tail, actions, colorCode };
 }
 
-function headerLines(r: RenderedJob, marker: string, width: number): string[] {
-  const oneLine = `${marker}${r.glyph} ${shortId(r.id)}  ${padRight(r.role, ROLE_WIDTH)}  ${padRight(r.task, TASK_WIDTH)}  ${r.tail}`.trimEnd();
+function headerLines(r: RenderedJob, width: number): string[] {
+  const oneLine = `${r.glyph} ${shortId(r.id)}  ${padRight(r.role, ROLE_WIDTH)}  ${padRight(r.task, TASK_WIDTH)}  ${r.tail}`.trimEnd();
   if (displayWidth(oneLine) <= width) return [truncate(oneLine, width)];
   const rolePad = padRight(truncate(r.role, ROLE_WIDTH), ROLE_WIDTH);
   const suffix = r.elapsed || r.state;
-  const withRole = `${marker}${r.glyph} ${shortId(r.id)}  ${rolePad}  ${suffix}`.trimEnd();
+  const withRole = `${r.glyph} ${shortId(r.id)}  ${rolePad}  ${suffix}`.trimEnd();
   const first = displayWidth(withRole) <= width
     ? withRole
-    : `${marker}${r.glyph} ${shortId(r.id)}  ${suffix}`;
+    : `${r.glyph} ${shortId(r.id)}  ${suffix}`;
   const second = `    ${r.task}`;
   const third = r.extra ? `    ${r.extra}` : "";
   const lines = [truncate(first, width), truncate(second, width)];
@@ -278,103 +268,18 @@ interface StyledLine {
   code: string;
 }
 
-interface JobBlock {
-  jobId: string;
-  header: StyledLine[];
-  actions: StyledLine[];
-}
-
-function fitHeight(
-  blocks: JobBlock[],
-  selectedId: string | undefined,
-  footer: StyledLine[],
-  limit: number,
-  width: number,
-): StyledLine[] {
-  if (limit <= 0) return [];
-  if (limit < footer.length) return footer.slice(0, limit);
-  const budget = limit - footer.length;
-  const selectedIndex = blocks.findIndex((b) => b.jobId === selectedId);
-  const contentCount = (): number =>
-    blocks.reduce((n, b) => n + b.header.length + b.actions.length, 0);
-  const flatten = (): StyledLine[] => blocks.flatMap((b) => [...b.header, ...b.actions]);
-
-  if (contentCount() <= budget) return [...flatten(), ...footer];
-
-  // Drop action lines of unselected jobs first.
-  for (let i = 0; i < blocks.length; i++) {
-    if (i !== selectedIndex) blocks[i].actions = [];
-  }
-  if (contentCount() <= budget) return [...flatten(), ...footer];
-
-  // Then the selected job's actions, oldest first.
-  if (selectedIndex >= 0) {
-    const sel = blocks[selectedIndex];
-    while (sel.actions.length > 0 && contentCount() > budget) sel.actions.shift();
-  }
-  if (contentCount() <= budget) return [...flatten(), ...footer];
-
-  // Finally keep a window of jobs containing the selected one, marking hidden ones.
-  const markerLine = (hidden: number): StyledLine => ({
-    text: truncate(`+${hidden} more`, width),
-    code: DIM,
-  });
-  const windowLines = (start: number, end: number): StyledLine[] => {
-    const lines: StyledLine[] = [];
-    if (start > 0) lines.push(markerLine(start));
-    for (let i = start; i < end; i++) lines.push(...blocks[i].header, ...blocks[i].actions);
-    if (end < blocks.length) lines.push(markerLine(blocks.length - end));
-    return lines;
-  };
-  const blocksOnly = (start: number, end: number): StyledLine[] => {
-    const lines: StyledLine[] = [];
-    for (let i = start; i < end; i++) lines.push(...blocks[i].header, ...blocks[i].actions);
-    return lines;
-  };
-  let start = 0;
-  let end = blocks.length;
-  while (end - start > 1) {
-    if (windowLines(start, end).length <= budget) break;
-    const anchor = selectedIndex >= start && selectedIndex < end ? selectedIndex : start;
-    if (anchor === start) {
-      end--;
-    } else if (anchor === end - 1) {
-      start++;
-    } else if (anchor - start > end - 1 - anchor) {
-      start++;
-    } else {
-      end--;
-    }
-  }
-  let content = windowLines(start, end);
-  if (content.length > budget) {
-    content = blocksOnly(start, end);
-    if (content.length > budget) content = content.slice(0, budget);
-  }
-  return [...content, ...footer];
-}
-
 /**
  * Pure frame renderer for `harness watch`. Returns the lines for one frame, already truncated to
  * `width` and painted only when `color` is true. No I/O, no clock access.
  */
 export function renderFrame(input: WatchInput): string[] {
   const width = Number.isFinite(input.width) && input.width > 0 ? Math.floor(input.width) : 80;
-  const rawHeight = input.height;
-  const limit = typeof rawHeight === "number" && Number.isFinite(rawHeight)
-    ? Math.max(0, Math.floor(rawHeight))
-    : undefined;
   const shown = visibleJobs(input.jobs, input.now, input.all);
-  if (shown.length === 0) {
-    if (limit !== undefined && limit <= 0) return [];
-    return [truncate("Waiting for jobs…", width)];
-  }
+  if (shown.length === 0) return [truncate("Waiting for jobs…", width)];
 
-  const interactive = input.interactive === true;
-  const blocks: JobBlock[] = shown.map((job) => {
+  const blocks: StyledLine[][] = shown.map((job) => {
     const rendered = renderJob(job, input);
-    const marker = interactive ? (job.id === input.selected ? "▸ " : "  ") : "";
-    const header = headerLines(rendered, marker, width).map((text) => ({
+    const header = headerLines(rendered, width).map((text) => ({
       text,
       code: rendered.colorCode,
     }));
@@ -382,20 +287,15 @@ export function renderFrame(input: WatchInput): string[] {
       text: truncate(`    ${action}`, width),
       code: DIM,
     }));
-    return { jobId: job.id, header, actions };
+    return [...header, ...actions];
   });
 
-  const hint = interactive
-    ? (input.notice !== undefined ? input.notice : INTERACTIVE_HINT)
-    : "Ctrl-C to quit";
   const footer: StyledLine[] = [
     { text: truncate(footerText(shown), width), code: DIM },
-    { text: truncate(hint, width), code: DIM },
+    { text: truncate("Ctrl-C to quit", width), code: DIM },
   ];
 
-  const lines = limit !== undefined
-    ? fitHeight(blocks, input.selected, footer, limit, width)
-    : [...blocks.flatMap((b) => [...b.header, ...b.actions]), ...footer];
+  const lines = [...blocks.flat(), ...footer];
   return lines.map((line) => paint(line.text, line.code, input.color));
 }
 

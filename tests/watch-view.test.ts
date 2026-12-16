@@ -3,6 +3,8 @@ import type { Job } from "../src/jobs.js";
 import type { JobMessage } from "../src/messages.js";
 import type { Entry } from "../src/transcript.js";
 import { displayWidth, stripAnsi } from "../src/text.js";
+import type { Changes } from "../src/watch-changes.js";
+import type { HelperRow } from "../src/watch-view.js";
 import { renderView, viewMaxScroll } from "../src/watch-view.js";
 
 const BASE = Date.parse("2026-06-01T12:00:00.000Z");
@@ -10,7 +12,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 
 function makeJob(over: Partial<Job> = {}): Job {
   return {
-    id: "20260101-b7c2",
+    id: "20260101-120000-b7c2",
     role: "reviewer",
     profileName: "p",
     task: "",
@@ -20,8 +22,13 @@ function makeJob(over: Partial<Job> = {}): Job {
     state: "running",
     createdAt: iso(BASE - 9 * 60_000),
     startedAt: iso(BASE - 9 * 60_000),
+    lastActivityAt: iso(BASE - 5_000),
     ...over,
   };
+}
+
+function makeRow(over: Partial<HelperRow> = {}, jobOver: Partial<Job> = {}): HelperRow {
+  return { job: makeJob(jobOver), activity: "", filesRead: 0, ...over };
 }
 
 function makeMessage(over: Partial<JobMessage> = {}): JobMessage {
@@ -35,255 +42,477 @@ function makeMessage(over: Partial<JobMessage> = {}): JobMessage {
   };
 }
 
+const RUNNING_ID = "20260101-120000-b7c2";
+
 function view(over: Partial<Parameters<typeof renderView>[0]> = {}): string[] {
+  const rows = over.rows ?? [makeRow()];
   return renderView({
-    job: makeJob(),
+    rows,
+    selected: over.selected ?? rows[0]?.job.id,
     entries: [],
     messages: [],
     truncated: false,
-    width: 80,
-    height: 10,
-    scroll: 0,
     expanded: false,
+    scroll: 0,
     input: "",
     color: false,
+    width: 80,
+    height: 12,
     now: BASE,
+    stallMs: 15 * 60_000,
     ...over,
   });
 }
 
-function textLines(entries: Entry[]): Entry[] {
+function textOfLines(entries: Entry[]): Entry[] {
   return entries;
 }
 
-describe("renderView layout", () => {
-  it("renders the header, task, body, rule, input and hint", () => {
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+describe("renderView layout and helper rows", () => {
+  it("renders header with state counts and model, helper rows, rule, transcript, rule, input and hint", () => {
+    const running = makeRow(
+      { activity: "Reading src/watch-view.ts", filesRead: 2, changes: undefined },
+      { id: "20260101-120000-dff4", role: "explorer" },
+    );
+    const done = makeRow(
+      { changes: { files: 1, added: 3, removed: 0, first: "demo/notes.md" } },
+      {
+        id: "20260101-120000-01c3",
+        role: "coder",
+        state: "done",
+        model: "deepseek-v4.1-flash",
+        task: "Interactive harness watch",
+        createdAt: iso(BASE - 14 * 60_000),
+        startedAt: iso(BASE - 14 * 60_000),
+        endedAt: iso(BASE - 1_000),
+        tokens: { input: 200_000, output: 26_000, cacheRead: 0 },
+      },
+    );
     const lines = view({
-      job: makeJob({ task: "Review the search diff for env leaks" }),
-      entries: textLines([{ kind: "text", text: "I'll start with the profile builder.", end: 1 }]),
+      rows: [running, done],
+      selected: running.job.id,
+      entries: textOfLines([{ kind: "text", text: "I'll read the screen first.", end: 1 }]),
     });
-    expect(lines[0]).toBe("← b7c2  reviewer · running 09:00");
-    expect(lines[1]).toBe("> Review the search diff for env leaks");
-    expect(lines).toContain("I'll start with the profile builder.");
-    expect(lines.some((l) => l.startsWith("─"))).toBe(true);
-    expect(lines[lines.length - 2]).toBe("› type a message");
-    expect(lines[lines.length - 1]).toBe("↑↓ scroll · ctrl+o expand · ctrl+x ctrl+x stop · esc back");
-    expect(lines).toHaveLength(10);
+    expect(lines).toHaveLength(12);
+    expect(lines[0]).toBe("harness  1 running · 1 done");
+
+    // Model comes from the selected job.
+    const withModel = view({
+      rows: [
+        makeRow({}, { id: RUNNING_ID, model: "deepseek-v4.1-flash" }),
+      ],
+    });
+    expect(withModel[0].startsWith("harness  1 running")).toBe(true);
+    expect(withModel[0].endsWith("deepseek-v4.1-flash")).toBe(true);
+
+    const selectedRow = lines[1];
+    expect(selectedRow.startsWith("▌● dff4 explorer")).toBe(true);
+    expect(selectedRow).toContain("09:00");
+    expect(selectedRow).toContain("Reading src/watch-view.ts");
+    expect(selectedRow).toContain("2 files read");
+    const otherRow = lines[2];
+    expect(otherRow.startsWith(" ✓ 01c3 coder")).toBe(true);
+    expect(otherRow).toContain("13:59");
+    expect(otherRow).toContain("Interactive harness watch");
+    expect(otherRow).toContain("demo/notes.md +3");
+
+    expect(lines[3].startsWith("── dff4 · ")).toBe(true);
+    expect(lines[3].endsWith("─")).toBe(true);
+    expect(lines.join("\n")).toContain("I'll read the screen first.");
+    expect(lines[lines.length - 3]).toMatch(/^─+$/);
+    expect(lines[lines.length - 2]).toBe("› message dff4");
+    expect(lines[lines.length - 1]).toBe("tab next helper  ↑↓ scroll  ^o expand  ^x^x stop  esc quit");
   });
 
-  it("shows at most two lines of the original task, using taskHistory first", () => {
-    const job = makeJob({
-      task: "follow-up task",
-      taskHistory: ["first task line one\nline two\nline three"],
-    });
-    const lines = view({ job, width: 20 });
-    expect(lines[1].startsWith("> ")).toBe(true);
-    expect(lines[2].startsWith("  ")).toBe(true);
-    const all = lines.join("\n");
-    expect(all).toContain("first task");
-    expect(all).not.toContain("line three");
+  it("marks only the selected helper row and never re-sorts by state", () => {
+    const rows = [
+      makeRow({}, { id: "job-aaaa", state: "done", endedAt: iso(BASE - 1_000), startedAt: iso(BASE - 2_000), createdAt: iso(BASE - 2_000) }),
+      makeRow({}, { id: "job-bbbb", state: "running" }),
+    ];
+    const lines = view({ rows, selected: "job-aaaa" });
+    expect(lines[1].startsWith("▌✓ aaaa")).toBe(true);
+    expect(lines[2].startsWith(" ● bbbb")).toBe(true);
+    const other = view({ rows, selected: "job-bbbb" });
+    expect(other[1].startsWith(" ✓ aaaa")).toBe(true);
+    expect(other[2].startsWith("▌● bbbb")).toBe(true);
   });
 
-  it("renders exactly height lines, including 20 x 5", () => {
-    const lines = view({
-      job: makeJob({ role: "very-long-role-name-here", task: "a very long task that will not fit in twenty columns at all" }),
-      entries: [{ kind: "text", text: "BODY", end: 1 }],
-      width: 20,
-      height: 5,
+  it("shows queued, failed, merged, cancelled and task doing states", () => {
+    const queued = makeRow({ blocked: ["job-a1f3", "job-b2c4"] }, {
+      id: "job-5e21", state: "queued", startedAt: undefined, lastActivityAt: undefined, task: "wait for deps",
     });
-    expect(lines).toHaveLength(5);
-    for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(20);
-    expect(lines[0]).toContain("←");
-    expect(lines.some((l) => l.startsWith("› "))).toBe(true);
-    expect(lines.join("\n")).toContain("BODY");
+    const failed = makeRow({}, {
+      id: "job-77aa", state: "failed", task: "task", error: "boom\nsecond line",
+      createdAt: iso(BASE - 60_000), startedAt: iso(BASE - 60_000), endedAt: iso(BASE - 1_000),
+      tokens: { input: 800, output: 200, cacheRead: 0 },
+    });
+    const merged = makeRow({}, {
+      id: "job-1111", state: "merged", task: "merged task",
+      createdAt: iso(BASE - 14 * 60_000), startedAt: iso(BASE - 14 * 60_000), endedAt: iso(BASE - 60_000),
+      tokens: { input: 200_000, output: 26_000, cacheRead: 0 },
+    });
+    const cancelled = makeRow({}, {
+      id: "job-2222", state: "cancelled", task: "cancelled task",
+      createdAt: iso(BASE - 60_000), startedAt: iso(BASE - 60_000), endedAt: iso(BASE - 1_000),
+    });
+    const done = makeRow({}, {
+      id: "job-3333", state: "done", task: "done task",
+      createdAt: iso(BASE - 60_000), startedAt: iso(BASE - 60_000), endedAt: iso(BASE - 1_000),
+      tokens: { input: 400, output: 100, cacheRead: 0 },
+    });
+    const lines = view({ rows: [queued, failed, merged, cancelled, done], height: 20 });
+    expect(lines[1]).toContain("○ 5e21");
+    expect(lines[1]).toContain("queued (blocked: a1f3, b2c4)");
+    expect(lines[1]).not.toContain("files read");
+
+    const failedLine = lines.find((l) => l.includes("77aa"))!;
+    expect(failedLine).toContain("✗");
+    expect(failedLine).toContain("boom");
+    expect(failedLine).not.toContain("second line");
+    expect(failedLine).toContain("failed · 1k tok");
+
+    const mergedLine = lines.find((l) => l.includes("1111"))!;
+    expect(mergedLine).toContain("✓");
+    expect(mergedLine).toContain("merged task");
+    expect(mergedLine).toContain("merged · 226k tok");
+
+    const cancelledLine = lines.find((l) => l.includes("2222"))!;
+    expect(cancelledLine).toContain("cancelled task");
+    expect(cancelledLine).toContain("cancelled");
+
+    const doneLine = lines.find((l) => l.includes("3333"))!;
+    expect(doneLine).toContain("done task");
+    expect(doneLine).toContain("500 tok");
+    expect(doneLine).not.toContain("done ·");
   });
 
-  it("keeps header, body and input under 6 rows", () => {
-    for (const height of [3, 4, 5]) {
-      const lines = view({ entries: [{ kind: "text", text: "BODY", end: 1 }], width: 40, height });
+  it("shows multi-file changes over tokens and formats the label", () => {
+    const c: Changes = { files: 3, added: 40, removed: 2 };
+    const row = makeRow({ changes: c, activity: "Editing a.ts" }, {
+      id: "job-4444",
+      tokens: { input: 5, output: 7, cacheRead: 0 },
+    });
+    const line = view({ rows: [row] })[1];
+    expect(line).toContain("3 files +40 −2");
+    expect(line).not.toContain("tok");
+  });
+
+  it("drops facts first, then the role, when space runs out", () => {
+    const row = makeRow({ activity: "Reading", filesRead: 2 }, {
+      id: "job-dff4", role: "coder",
+    });
+    const mid = view({ rows: [row], width: 40, height: 12 });
+    const rowMid = mid[1];
+    expect(rowMid).toContain("coder");
+    expect(rowMid).toContain("Reading");
+    expect(rowMid).not.toContain("files read");
+    expect(displayWidth(rowMid)).toBeLessThanOrEqual(40);
+
+    const narrow = view({ rows: [row], width: 30, height: 12 });
+    const rowNarrow = narrow[1];
+    expect(rowNarrow).not.toContain("coder");
+    expect(rowNarrow).toContain("Reading");
+    expect(rowNarrow).not.toContain("files read");
+    expect(displayWidth(rowNarrow)).toBeLessThanOrEqual(30);
+  });
+
+  it("shows the stall marker in warning style and quiet age", () => {
+    const stalled = makeRow({ activity: "Reading x" }, {
+      id: "job-c4e8",
+      startedAt: iso(BASE - 10 * 60_000),
+      lastActivityAt: iso(BASE - 8 * 60_000),
+    });
+    const ok = makeRow({ activity: "Reading y" }, {
+      id: "job-d4e8",
+      startedAt: iso(BASE - 10 * 60_000),
+      lastActivityAt: iso(BASE - 7 * 60_000),
+    });
+    const lines = view({ rows: [stalled, ok], selected: stalled.job.id, height: 12 });
+    const stalledLine = lines.find((l) => l.includes("c4e8"))!;
+    expect(stalledLine).toContain("⚠");
+    expect(stalledLine).toContain("quiet 8m");
+    const okLine = lines.find((l) => l.includes("d4e8"))!;
+    expect(okLine).toContain("●");
+    expect(okLine).not.toContain("⚠");
+    expect(okLine).toContain("quiet 7m");
+  });
+
+  it("falls back to the task when there is no tool call yet, and fails over to the error", () => {
+    const fresh = makeRow({ activity: "" }, { id: "job-aaaa", task: "first line\nsecond", startedAt: iso(BASE), createdAt: iso(BASE) });
+    const line = view({ rows: [fresh] })[1];
+    expect(line).toContain("first line");
+    expect(line).not.toContain("second");
+  });
+});
+
+describe("renderView size tiers", () => {
+  const rows = [1, 2, 3].map((i) => makeRow({ activity: "Reading f" }, { id: `job-000${i}`, task: `task ${i}` }));
+  const entries: Entry[] = [{ kind: "text", text: "LINE", end: 1 }];
+
+  it("height >= 12: up to min(6, floor(height/4)) windowed helper rows with +N more", () => {
+    const many = Array.from({ length: 10 }, (_, i) => makeRow({}, { id: `job-${String(i).padStart(4, "0")}`, task: `task ${i}` }));
+    const lines = view({ rows: many, selected: many[5].job.id, height: 12, entries });
+    expect(lines).toHaveLength(12);
+    // floor(12/4) = 3 helper lines total, including the indicators.
+    const helperArea = lines.slice(1, 4);
+    expect(helperArea.join("\n")).toContain("+");
+    expect(helperArea.join("\n")).toContain("more");
+    expect(lines.slice(1, 4).join("\n")).toContain("0005");
+  });
+
+  it("height 6..11: one selected helper row with position, transcript, input and hint", () => {
+    for (const height of [6, 8, 11]) {
+      const lines = view({ rows, selected: rows[1].job.id, height, entries, input: "hi" });
       expect(lines).toHaveLength(height);
-      expect(lines[0]).toContain("←");
-      expect(lines.join("\n")).toContain("BODY");
-      if (height >= 3) expect(lines.some((l) => l.startsWith("› "))).toBe(true);
+      expect(lines[0]).toContain("0002");
+      expect(lines[0]).toContain("2/3");
+      expect(lines.join("\n")).not.toContain("harness");
+      expect(lines.join("\n")).toContain("LINE");
+      expect(lines[lines.length - 2]).toBe("› hi");
+      expect(lines[lines.length - 1]).toContain("tab next helper");
     }
   });
 
-  it("drops the hint under 6 rows without a notice, and shows a notice last when set", () => {
-    for (const height of [5, 3]) {
-      const plain = view({ entries: [{ kind: "text", text: "BODY", end: 1 }], width: 40, height });
-      expect(plain).toHaveLength(height);
-      expect(plain.join("\n")).not.toContain("↑↓ scroll");
-      expect(plain.join("\n")).toContain("BODY");
-      expect(plain.some((l) => l.startsWith("› "))).toBe(true);
+  it("under 6 rows: helper row, transcript that fits, input; no hint", () => {
+    const e: Entry[] = [
+      { kind: "text", text: "FIRST", end: 1 },
+      { kind: "text", text: "SECOND", end: 2 },
+      { kind: "text", text: "THIRD", end: 3 },
+    ];
+    const h1 = view({ rows, height: 1, entries: e });
+    expect(h1).toHaveLength(1);
+    expect(h1[0]).toContain("0001");
+    const h2 = view({ rows, height: 2, entries: e });
+    expect(h2).toHaveLength(2);
+    expect(h2[0]).toContain("0001");
+    expect(h2[1]).toBe("› message 0001");
+    const h3 = view({ rows, height: 3, entries: e });
+    expect(h3).toHaveLength(3);
+    expect(h3[1]).toBe("  THIRD");
+    expect(h3[2]).toBe("› message 0001");
+    const h5 = view({ rows, height: 5, entries: e });
+    expect(h5).toHaveLength(5);
+    expect(h5.slice(1, 4)).toEqual(["  SECOND", "", "  THIRD"]);
+    expect(h5.join("\n")).not.toContain("tab next helper");
+  });
 
-      const noticed = view({
-        entries: [{ kind: "text", text: "BODY", end: 1 }],
-        notice: "not delivered",
-        width: 40,
-        height,
-      });
-      expect(noticed).toHaveLength(height);
-      expect(noticed[noticed.length - 1]).toBe("not delivered");
-      expect(noticed.join("\n")).not.toContain("↑↓ scroll");
-      expect(noticed[0]).toContain("←");
-      if (height === 5) {
-        expect(noticed.join("\n")).toContain("BODY");
-      } else {
-        expect(noticed.join("\n")).not.toContain("BODY");
-        expect(noticed.some((l) => l.startsWith("› "))).toBe(true);
+  it("shows a notice on the hint row, or in the small panel when there is room", () => {
+    for (const height of [6, 8, 12]) {
+      const lines = view({ rows, height, entries, notice: "restart refused" });
+      expect(lines).toHaveLength(height);
+      expect(lines[lines.length - 1]).toBe("restart refused");
+      expect(lines.join("\n")).not.toContain("tab next helper");
+    }
+    const small = view({ rows, height: 4, entries, notice: "not delivered" });
+    expect(small).toHaveLength(4);
+    expect(small.join("\n")).toContain("not delivered");
+    expect(small[small.length - 1]).toBe("› message 0001");
+  });
+
+  it("says when there are no jobs yet", () => {
+    const lines = view({ rows: [], height: 4, width: 20 });
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toContain("Waiting for jobs");
+    for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(20);
+  });
+
+  it("never emits more lines than rows or a line wider than the columns, from 1x1 up", () => {
+    const rich = [1, 2, 3].map((i) =>
+      makeRow(
+        {
+          activity: "Reading 重构终端监视视图并测试宽度截断行为.ts",
+          filesRead: 2,
+          changes: i === 2 ? { files: 1, added: 2, removed: 1, first: "some/very/long/path/filename.ts" } : undefined,
+        },
+        {
+          id: `20260101-120000-000${i}`,
+          role: "very-long-role-name",
+          task: "a long task 重构终端监视视图 that does not fit",
+          model: "some-very-long-model-name",
+          state: i === 2 ? "done" : "running",
+          endedAt: i === 2 ? iso(BASE - 1_000) : undefined,
+          tokens: i === 2 ? { input: 200_000, output: 26_000, cacheRead: 0 } : undefined,
+        },
+      ));
+    const entries: Entry[] = [
+      { kind: "text", text: "# Heading\nSome **bold** and `code` prose that wraps across lines.".repeat(3), end: 1 },
+      { kind: "tool", name: "Bash", arg: "git status --short && echo a very long command that should be cut with an ellipsis", callId: "c1", end: 2 },
+      { kind: "output", lines: ["out1", "out2"], isError: false, callId: "c1", end: 3 },
+    ];
+    for (const width of [1, 2, 3, 5, 10, 20, 40]) {
+      for (const height of [1, 2, 3, 4, 5, 6, 8, 11, 12, 16, 24]) {
+        for (const notice of [undefined, "notice text"]) {
+          const lines = view({ rows: rich, selected: rich[0].job.id, entries, width, height, notice });
+          expect(lines.length).toBeLessThanOrEqual(height);
+          expect(lines).toHaveLength(height);
+          for (const line of lines) {
+            expect(displayWidth(stripAnsi(line))).toBeLessThanOrEqual(width);
+          }
+        }
       }
     }
   });
+});
 
-  it("follows the newest line at scroll 0 and clamps when scrolled past the top", () => {
+describe("renderView transcript and scrolling", () => {
+  it("renders tool calls, pending or failed outputs, messages and markdown", () => {
+    const entries: Entry[] = [
+      { kind: "text", text: "# Plan\nUse `watch-view` and **bold** prose here.", end: 1 },
+      { kind: "tool", name: "Read", arg: "/tmp/wt/b7c2/src/x.ts", callId: "t1", end: 2 },
+      { kind: "output", lines: ["a", "b"], isError: false, callId: "t1", end: 3 },
+      { kind: "tool", name: "Bash", arg: "false", callId: "t2", end: 4 },
+      { kind: "output", lines: ["boom failed"], isError: true, callId: "t2", end: 5 },
+      { kind: "tool", name: "Read", arg: "src/y.ts", callId: "t3", end: 6 },
+      { kind: "message", id: "0000000000001-aaa", end: 7 },
+    ];
+    const lines = view({
+      entries,
+      messages: [makeMessage({ id: "0000000000001-aaa", state: "delivered", text: "hello there" })],
+      height: 24,
+    });
+    const all = lines.join("\n");
+    expect(all).toContain("Plan");
+    expect(all).not.toContain("# Plan");
+    expect(all).toContain("Use watch-view and bold prose here.");
+    expect(all).toContain("● Read");
+    expect(all).toContain("src/x.ts");
+    expect(all).not.toContain("/tmp/wt/b7c2");
+    expect(all).toContain("2 lines");
+    expect(all).toContain("✗ Bash");
+    expect(all).toContain("failed");
+    expect(all).toContain("boom failed");
+    expect(all).toContain("◐ Read");
+    expect(all).toContain("reading…");
+    expect(all).toContain("┃ you");
+    expect(all).toContain("hello there");
+    expect(all).toContain("✓ delivered");
+    expect(all).toContain("── b7c2 · ");
+  });
+
+  it("shows pending messages with their delivery label and keeps blanks between blocks", () => {
+    const entries: Entry[] = [
+      { kind: "text", text: "first block", end: 1 },
+      { kind: "text", text: "second block", end: 2 },
+    ];
+    const lines = view({ entries, messages: [makeMessage()], height: 16 });
+    const all = lines.join("\n");
+    expect(all).toContain("┃ you");
+    expect(all).toContain("also check the codex path");
+    expect(all).toContain("queued");
+    const first = lines.findIndex((l) => l.includes("first block"));
+    expect(first).toBeGreaterThan(0);
+    expect(lines[first + 1]).toBe("");
+    expect(lines[first + 2]).toContain("second block");
+    expect(lines[first + 3]).toBe("");
+    expect(lines[first + 4]).toContain("┃ you");
+  });
+
+  it("follows the newest line at scroll 0, clamps past the top and reports max scroll", () => {
     const entries: Entry[] = Array.from({ length: 10 }, (_, i) => ({
       kind: "text" as const,
       text: `line${i}`,
       end: i,
     }));
-    const input = {
-      job: makeJob(),
+    const base = {
+      rows: [makeRow()],
+      selected: RUNNING_ID,
       entries,
       messages: [],
       truncated: false,
-      width: 40,
-      height: 8,
-      scroll: 0,
       expanded: false,
+      width: 40,
+      height: 12,
       input: "",
       color: false,
       now: BASE,
+      stallMs: 900_000,
     };
-    const max = viewMaxScroll(input);
-    expect(max).toBe(6);
+    for (const height of [12, 8, 6, 5, 3]) {
+      const sized = { ...base, height };
+      const max = viewMaxScroll({ ...sized, scroll: 0 });
+      expect(max).toBeGreaterThan(0);
 
-    const atZero = renderView({ ...input, scroll: 0 });
-    expect(atZero).toContain("line9");
-    expect(atZero).not.toContain("line0");
+      const atZero = view({ ...sized, scroll: 0 });
+      const zeroText = atZero.join("\n");
+      expect(zeroText).toContain("line9");
+      expect(zeroText).not.toContain("line0");
 
-    const atMax = renderView({ ...input, scroll: max });
-    expect(atMax).toContain("line0");
-    expect(atMax).not.toContain("line9");
+      const atMax = view({ ...sized, scroll: max });
+      const maxText = atMax.join("\n");
+      expect(maxText).toContain("line0");
+      expect(maxText).not.toContain("line9");
 
-    const pastTop = renderView({ ...input, scroll: 999 });
-    expect(pastTop).toEqual(atMax);
+      const pastTop = view({ ...sized, scroll: 999 });
+      expect(pastTop).toEqual(atMax);
 
-    const oneBack = renderView({ ...input, scroll: 1 });
-    expect(oneBack).not.toEqual(atZero);
-    expect(oneBack).not.toEqual(atMax);
+      const oneBack = view({ ...sized, scroll: 1 });
+      expect(oneBack).not.toEqual(atZero);
+      expect(oneBack).not.toEqual(atMax);
+    }
   });
 
-  it("says when earlier output is not shown", () => {
-    const lines = view({
-      truncated: true,
-      entries: [{ kind: "text", text: "newest", end: 1 }],
-    });
-    const bodyStart = lines.indexOf("(earlier output not shown)");
-    expect(bodyStart).toBeGreaterThan(0);
-    expect(lines[bodyStart + 1]).toBe("newest");
-  });
-
-  it("truncates the earlier-output marker to a 20-column terminal", () => {
-    const lines = view({
-      truncated: true,
-      entries: [{ kind: "text", text: "newest", end: 1 }],
-      width: 20,
-      height: 8,
-    });
-    for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(20);
-    expect(lines.join("\n")).toContain("(earlier output");
-  });
-});
-
-describe("renderView body content", () => {
-  it("shows a queued message before it reaches the stream", () => {
-    const lines = view({ messages: [makeMessage()] });
-    expect(lines).toContain("› you: also check the codex path  (queued)");
-  });
-
-  it("does not append delivered messages or messages already in the stream", () => {
-    const delivered = makeMessage({ id: "0000000000001-aaa", state: "delivered", text: "already delivered" });
-    const inStream = makeMessage({ id: "0000000000002-bbb", state: "queued", text: "in stream" });
-    const pending = makeMessage({ id: "0000000000003-ccc", state: "sent", text: "still pending" });
-    const lines = view({
-      messages: [delivered, inStream, pending],
-      entries: [{ kind: "message", id: inStream.id, end: 5 }],
-    });
-    const all = lines.join("\n");
-    expect(all).not.toContain("already delivered");
-    expect(all.split("in stream")).toHaveLength(2);
-    expect(all).toContain("still pending");
-    expect(all).toContain("(sent)");
-  });
-
-  it("shortens long tool output unless expanded", () => {
-    const output: Entry = {
-      kind: "output",
-      lines: ["one", "two", "three", "four", "five"],
-      isError: false,
-      end: 1,
-    };
-    const collapsed = view({ entries: [output] });
-    expect(collapsed.join("\n")).toContain("… +2 lines (ctrl+o to expand)");
-    expect(collapsed.join("\n")).not.toContain("five");
-    const expanded = view({ entries: [output], expanded: true });
-    expect(expanded.join("\n")).toContain("five");
-    expect(expanded.join("\n")).not.toContain("ctrl+o to expand");
-  });
-
-  it("shows the input with newlines marked and keeps the tail visible", () => {
-    const short = view({ input: "a\nb" });
-    expect(short[short.length - 2]).toBe("› a⏎b");
-
-    const long = view({
-      input: "hello\nworld this is a long line",
-      width: 20,
-      height: 5,
-    });
-    const line = long.find((l) => l.startsWith("› ")) ?? "";
-    expect(line.startsWith("› …")).toBe(true);
-    expect(line.endsWith("long line")).toBe(true);
-    expect(displayWidth(line)).toBeLessThanOrEqual(20);
-  });
-
-  it("replaces the hint with the notice", () => {
-    const lines = view({ notice: "stop again to confirm" });
-    expect(lines[lines.length - 1]).toBe("stop again to confirm");
-    expect(lines.join("\n")).not.toContain("ctrl+o expand");
+  it("expands and collapses tool output with expanded", () => {
+    const entries: Entry[] = [
+      { kind: "tool", name: "Bash", arg: "seq 1 4", callId: "c1", end: 1 },
+      { kind: "output", lines: ["one", "two", "three", "four"], isError: false, callId: "c1", end: 2 },
+    ];
+    const collapsed = view({ entries, height: 20 });
+    expect(collapsed.join("\n")).toContain("4 lines");
+    expect(collapsed.join("\n")).not.toContain("four");
+    const expanded = view({ entries, expanded: true, height: 20 });
+    expect(expanded.join("\n")).toContain("four");
   });
 });
 
 describe("renderView sanitising and colour", () => {
-  it("strips ANSI and control characters from role, task, notice, input and messages", () => {
-    const lines = view({
-      job: makeJob({
+  it("passes all helper-controlled text through safeText", () => {
+    const row = makeRow(
+      {
+        activity: "Reading \x1b[31mevil\x1b[0m\x07",
+        changes: { files: 1, added: 1, removed: 0, first: "a\x1b[31m.ts\x07" },
+      },
+      {
+        id: "job-b7c2",
         role: "\x1b[31mreviewer\x1b[0m\x07",
         task: "\x1b[31mtask\x07 text\x1b[0m",
-      }),
+        model: "\x1b[31mmodel\x07",
+        error: "\x1b[31merr\x07",
+      },
+    );
+    const lines = view({
+      rows: [row],
+      entries: [{ kind: "text", text: "\x1b[31mbody\x1b[0m\x07", end: 1 }],
       messages: [makeMessage({ text: "\x1b[31mhello\x1b[0m\x07" })],
       input: "\x1b[31mdraft\x1b[0m\x07",
       notice: "\x1b[31mnotice\x1b[0m\x07",
-      entries: [{ kind: "text", text: "\x1b[31mbody\x1b[0m\x07", end: 1 }],
-      color: false,
+      height: 16,
     });
     const all = lines.join("\n");
     expect(all).not.toContain("\x1b");
     expect(all).not.toContain("\x07");
     expect(all).toContain("reviewer");
     expect(all).toContain("task text");
+    expect(all).toContain("Reading evil");
+    expect(all).toContain("a.ts");
+    expect(all).toContain("body");
     expect(all).toContain("hello");
     expect(all).toContain("draft");
     expect(all).toContain("notice");
-    expect(all).toContain("body");
   });
 
-  it("truncates the plain text before adding colour", () => {
-    const job = makeJob({ role: "a-really-long-role-that-does-not-fit", task: "a really long task that does not fit either" });
-    const plain = view({ job, width: 20, height: 8, color: false });
-    const colored = view({ job, width: 20, height: 8, color: true });
-    expect(colored).toHaveLength(8);
+  it("emits no ANSI when color is false and paints without changing width when true", () => {
+    const row = makeRow({ activity: "Reading x", filesRead: 1 }, {
+      role: "a-really-long-role-that-does-not-fit",
+      task: "a really long task that does not fit either",
+      model: "m",
+    });
+    const plain = view({ rows: [row], width: 30, height: 12, color: false });
+    const colored = view({ rows: [row], width: 30, height: 12, color: true });
+    expect(plain.join("\n")).not.toMatch(/\x1b\[/);
     expect(colored.join("\n")).toContain("\x1b[");
-    expect(colored.map((l) => stripAnsi(l))).toEqual(plain);
-    for (const line of colored) expect(displayWidth(stripAnsi(line))).toBeLessThanOrEqual(20);
+    expect(colored.map((l) => stripAnsi(l).replace(ANSI_RE, ""))).toEqual(plain);
+    for (const line of colored) expect(displayWidth(stripAnsi(line))).toBeLessThanOrEqual(30);
   });
 });

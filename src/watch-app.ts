@@ -1,6 +1,5 @@
 import { StringDecoder } from "node:string_decoder";
 import { join } from "node:path";
-import { readCurrentActivity } from "./activity.js";
 import { loadConfig } from "./config.js";
 import {
   DEFAULT_STALL_MINUTES, JobManager, jobsDir, stallTimeoutMs, type Job,
@@ -8,11 +7,13 @@ import {
 import { listMessages, type JobMessage } from "./messages.js";
 import { readTranscript, type Entry } from "./transcript.js";
 import { cleanText, stripAnsi } from "./text.js";
-import { renderView, viewMaxScroll, type ViewInput } from "./watch-view.js";
+import { createChangesReader } from "./watch-changes.js";
+import { activityPhrase, filesRead } from "./watch-format.js";
+import { renderView, viewMaxScroll, type HelperRow, type ViewInput } from "./watch-view.js";
 import {
   createKeyParser, initialState, reduce, syncSelection, type Effect, type Key, type WatchState,
 } from "./watch-state.js";
-import { renderFrame, visibleJobs, type WatchIO, type WatchInputStream } from "./watch.js";
+import { unmetDependencies, visibleJobs, type WatchIO, type WatchInputStream } from "./watch.js";
 
 export type { WatchInputStream };
 
@@ -48,11 +49,16 @@ function dependentCount(jobs: Job[], id: string): number {
 function noticeText(jobs: Job[], state: WatchState): string | undefined {
   if (state.confirmStop !== undefined) {
     const id = state.confirmStop;
-    const key = state.screen === "view" ? "ctrl+x" : "x";
     const n = dependentCount(jobs, id);
-    return `press ${key} again to stop ${shortId(id)}${n > 0 ? ` (${n} waiting jobs will fail)` : ""}`;
+    return `press ctrl+x again to stop ${shortId(id)}${n > 0 ? ` (${n} waiting jobs will fail)` : ""}`;
   }
   return state.notice;
+}
+
+interface CachedTranscript {
+  entries: Entry[];
+  end: number;
+  truncated: boolean;
 }
 
 export async function runWatchApp(
@@ -67,17 +73,19 @@ export async function runWatchApp(
   const all = o.all === true;
   const color = o.color === true;
   const intervalMs = Number.isFinite(o.intervalMs) ? Math.max(10, Math.floor(o.intervalMs)) : 1000;
+  const changesReader = createChangesReader();
 
   let state: WatchState = initialState();
   let lastJobs: Job[] = [];
-  let lastIds: string[] = [];
   let lastNow = Date.now();
-  let viewJob: Job | undefined;
-  let viewEntries: Entry[] = [];
-  let viewMessages: JobMessage[] = [];
-  let viewEnd = 0;
-  let viewTruncated = false;
-  let viewJobId: string | undefined;
+  let lastAllIds: string[] = [];
+  let lastRowIds: string[] = [];
+  let rowsData: HelperRow[] = [];
+  let selectedEntries: Entry[] = [];
+  let selectedMessages: JobMessage[] = [];
+  let selectedTruncated = false;
+  let stallMs = DEFAULT_STALL_MINUTES * 60_000;
+  const transcripts = new Map<string, CachedTranscript>();
   const retryStart = new Set<string>();
 
   let quitting = false;
@@ -132,50 +140,46 @@ export async function runWatchApp(
     return { columns, rows };
   };
 
-  const loadView = (job: Job): void => {
+  /** Read a job's transcript once, then only bytes appended after the last complete line. */
+  const loadEntries = (job: Job): Entry[] => {
     const dir = join(jobsDir(root), job.id);
-    const fresh = viewJobId !== job.id;
-    if (fresh) {
-      viewJobId = job.id;
-      viewEntries = [];
-      viewEnd = 0;
-      viewTruncated = false;
+    const cached = transcripts.get(job.id);
+    if (!cached) {
+      const read = readTranscript(dir);
+      transcripts.set(job.id, { entries: read.entries, end: read.end, truncated: read.truncated });
+      return read.entries;
     }
-    const read = fresh ? readTranscript(dir) : readTranscript(dir, { from: viewEnd });
-    if (fresh) {
-      viewEntries = read.entries;
-      viewEnd = read.end;
-      viewTruncated = read.truncated;
-    } else {
-      if (read.entries.length > 0) viewEntries = [...viewEntries, ...read.entries];
-      if (read.end > viewEnd) viewEnd = read.end;
-      if (read.truncated) viewTruncated = true;
-    }
-    viewMessages = listMessages(dir);
+    const read = readTranscript(dir, { from: cached.end });
+    if (read.entries.length > 0) cached.entries = [...cached.entries, ...read.entries];
+    if (read.end > cached.end) cached.end = read.end;
+    if (read.truncated) cached.truncated = true;
+    return cached.entries;
   };
 
-  const buildViewInput = (size: { columns: number; rows: number }): ViewInput | undefined => {
-    if (!viewJob) return undefined;
-    return {
-      job: viewJob,
-      entries: viewEntries,
-      messages: viewMessages,
-      truncated: viewTruncated,
-      width: size.columns,
-      height: size.rows,
-      scroll: state.scroll,
-      expanded: state.expanded,
-      input: state.input,
-      notice: noticeText(lastJobs, state),
-      color,
-      now: lastNow,
-    };
-  };
+  const buildViewInput = (size: { columns: number; rows: number }): ViewInput => ({
+    rows: rowsData,
+    selected: state.selected,
+    entries: selectedEntries,
+    messages: selectedMessages,
+    truncated: selectedTruncated,
+    expanded: state.expanded,
+    scroll: state.scroll,
+    input: state.selected !== undefined ? state.drafts[state.selected] ?? "" : "",
+    notice: noticeText(lastJobs, state),
+    color,
+    width: size.columns,
+    height: size.rows,
+    now: lastNow,
+    stallMs,
+  });
 
   const clampScroll = (): void => {
-    if (state.screen !== "view" || !viewJob) return;
+    if (rowsData.length === 0) {
+      if (state.scroll !== 0) state = { ...state, scroll: 0 };
+      return;
+    }
     const size = sizeNow();
-    const max = viewMaxScroll(buildViewInput(size)!);
+    const max = viewMaxScroll(buildViewInput(size));
     const raw = Number.isFinite(state.scroll) ? Math.trunc(state.scroll) : 0;
     const next = Math.min(Math.max(0, raw), max);
     if (next !== state.scroll) state = { ...state, scroll: next };
@@ -191,63 +195,65 @@ export async function runWatchApp(
     }
     lastJobs = jobs;
 
-    if (state.screen === "view" && state.selected !== undefined) {
-      const job = jobs.find((j) => j.id === state.selected);
-      if (!job) {
-        state = {
-          ...state,
-          screen: "list",
-          scroll: 0,
-          expanded: false,
-          input: "",
-          confirmStop: undefined,
-        };
-        viewJob = undefined;
-        viewJobId = undefined;
-        viewEntries = [];
-        viewMessages = [];
-        viewEnd = 0;
-        viewTruncated = false;
-      } else {
-        viewJob = job;
-        loadView(job);
-      }
-    } else {
-      viewJob = undefined;
+    const visible = visibleJobs(jobs, lastNow, all);
+    const visibleSet = new Set(visible.map((j) => j.id));
+    const allIds = jobs.map((j) => j.id);
+    const firstRunning = visible.find((j) => j.state === "running");
+    state = syncSelection(
+      state,
+      visible.map((j) => j.id),
+      lastAllIds,
+      allIds,
+      firstRunning?.id,
+    );
+    lastAllIds = allIds;
+
+    // Rows keep the job list order; the selected job stays shown even after it ages out.
+    const rowJobs = jobs.filter((j) => visibleSet.has(j.id) || j.id === state.selected);
+    lastRowIds = rowJobs.map((j) => j.id);
+
+    const loaded = new Map<string, Entry[]>();
+    for (const job of rowJobs) {
+      if (job.state === "running") loaded.set(job.id, loadEntries(job));
+    }
+    const selectedJob = state.selected !== undefined
+      ? jobs.find((j) => j.id === state.selected)
+      : undefined;
+    if (selectedJob && !loaded.has(selectedJob.id)) {
+      loaded.set(selectedJob.id, loadEntries(selectedJob));
     }
 
-    const shown = visibleJobs(jobs, lastNow, all);
-    const ids = shown.map((j) => j.id);
-    state = syncSelection(state, ids, lastIds);
-    lastIds = ids;
-    clampScroll();
-  };
-
-  const renderList = (size: { columns: number; rows: number }): string[] => {
-    const activity = new Map<string, string[]>();
-    for (const job of lastJobs) {
-      if (job.state !== "running") continue;
-      const actions = readCurrentActivity(join(jobsDir(root), job.id), job.streamStartOffset);
-      if (actions !== undefined) activity.set(job.id, actions);
-    }
-    let stallMs = DEFAULT_STALL_MINUTES * 60_000;
     try {
       stallMs = stallTimeoutMs(loadConfig(root));
-    } catch { /* keep default */ }
-    const notice = noticeText(lastJobs, state);
-    return renderFrame({
-      jobs: lastJobs,
-      activity,
-      now: lastNow,
-      stallMs,
-      width: size.columns,
-      height: size.rows,
-      all,
-      color,
-      selected: state.selected,
-      interactive: true,
-      ...(notice !== undefined ? { notice: cleanText(stripAnsi(notice)) } : {}),
+    } catch { /* keep the default stall threshold */ }
+
+    rowsData = rowJobs.map((job) => {
+      const entries = loaded.get(job.id) ?? [];
+      const row: HelperRow = {
+        job,
+        activity: job.state === "running" ? activityPhrase(entries, job.worktree) : "",
+        filesRead: job.state === "running" ? filesRead(entries) : 0,
+        changes: changesReader(job, lastNow),
+      };
+      if (job.state === "queued") {
+        const blocked = unmetDependencies(job, jobs);
+        if (blocked.length > 0) row.blocked = blocked;
+      }
+      return row;
     });
+
+    if (selectedJob) {
+      const cached = transcripts.get(selectedJob.id);
+      selectedEntries = cached ? cached.entries : [];
+      selectedTruncated = cached ? cached.truncated : false;
+      selectedMessages = listMessages(join(jobsDir(root), selectedJob.id));
+    } else {
+      selectedEntries = [];
+      selectedTruncated = false;
+      selectedMessages = [];
+    }
+
+    clampScroll();
   };
 
   const paint = (lines: string[], rows: number): void => {
@@ -257,13 +263,7 @@ export async function runWatchApp(
 
   const renderCurrent = (): void => {
     const size = sizeNow();
-    let lines: string[];
-    if (state.screen === "view" && viewJob) {
-      lines = renderView(buildViewInput(size)!);
-    } else {
-      lines = renderList(size);
-    }
-    paint(lines, size.rows);
+    paint(renderView(buildViewInput(size)), size.rows);
   };
 
   const redraw = (): void => {
@@ -385,7 +385,7 @@ export async function runWatchApp(
       refresh();
       state = { ...state, notice: undefined };
       const pageSize = Math.max(1, sizeNow().rows - 6);
-      const result = reduce(state, key, { ids: lastIds, pageSize });
+      const result = reduce(state, key, { ids: lastRowIds, pageSize });
       state = result.state;
       runEffects(result.effects);
       if (quitting) break;
