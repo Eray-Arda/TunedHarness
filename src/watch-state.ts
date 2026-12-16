@@ -48,12 +48,12 @@ function parseAvailable(s: string, final: boolean): { keys: Key[]; rest: string 
       }
       if (rest.startsWith("\x1b[5~")) {
         keys.push({ name: "pageup" });
-        i += 5;
+        i += 4;
         continue;
       }
       if (rest.startsWith("\x1b[6~")) {
         keys.push({ name: "pagedown" });
-        i += 5;
+        i += 4;
         continue;
       }
       if (!final && rest.length >= 2) {

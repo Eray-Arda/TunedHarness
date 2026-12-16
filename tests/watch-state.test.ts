@@ -39,6 +39,10 @@ describe("parseKeys", () => {
     ]);
   });
 
+  it("consumes unrecognised escape sequences whole without producing chars", () => {
+    expect(parseKeys("\x1b[1;5A\x1b[3~x")).toEqual([{ name: "char", ch: "x" }]);
+  });
+
   it("parses a multi-line bracketed paste as one paste key", () => {
     expect(parseKeys("\x1b[200~a\r\nb\x1b[201~")).toEqual([{ name: "paste", text: "a\nb" }]);
   });
