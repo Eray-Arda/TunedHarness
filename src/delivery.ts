@@ -29,7 +29,13 @@ function replayContent(ev: Record<string, unknown>): string {
     .join("\n");
 }
 
-export function createDelivery(o: { jobDir: string; stdin: NodeJS.WritableStream; graceMs?: number }): Delivery {
+export function createDelivery(o: {
+  jobDir: string;
+  stdin: NodeJS.WritableStream;
+  graceMs?: number;
+  /** False once the job has been stopped: its waiting messages belong to the restarted run. */
+  active?: () => boolean;
+}): Delivery {
   const { jobDir, stdin } = o;
   const graceMs = o.graceMs ?? 60_000;
   let closedFlag = false;
@@ -91,7 +97,11 @@ export function createDelivery(o: { jobDir: string; stdin: NodeJS.WritableStream
 
   const sendPending = (): void => {
     if (closedFlag) return;
-    for (const m of pendingMessages(jobDir)) {
+    const pending = pendingMessages(jobDir);
+    // Checked after listing: a message written after a stop can only be listed once the job no longer
+    // reads as running, so it is never handed to the dying helper.
+    if (pending.length === 0 || (o.active && !o.active())) return;
+    for (const m of pending) {
       if (!writeText(wrapMessage(m))) break;
       setMessageState(jobDir, m.id, "sent");
     }

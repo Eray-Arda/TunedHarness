@@ -198,7 +198,10 @@ async function main(): Promise<void> {
     if (child.pid !== undefined) {
       patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid } : null));
     }
-    const delivery = createDelivery({ jobDir, stdin: child.stdin! });
+    const delivery = createDelivery({
+      jobDir, stdin: child.stdin!,
+      active: () => readJob(jobDir).state === "running",
+    });
     try {
       delivery.start(launch.prompt);
     } catch { /* delivery trouble must never fail the job */ }

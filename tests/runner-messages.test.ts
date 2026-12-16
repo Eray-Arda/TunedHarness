@@ -131,6 +131,22 @@ afterEach(async () => {
 });
 
 describe("runner messages", { timeout: 30_000 }, () => {
+  it("gives a message sent right after a stop to the restarted run, not the dying helper", async () => {
+    process.env.FAKE_MODE = "ignore-term";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "slow task" });
+    const job = () => m.status(jobId)[0];
+    expect(await until(() => job().sessionId !== undefined && job().lastActivity !== "helper started")).toBe(true);
+    m.cancel(jobId);
+    process.env.FAKE_MODE = "ok";
+    const r = await m.message(jobId, "user", "change of plan");
+    expect(r.ok).toBe(true);
+    expect(await until(() => job().state === "done", 15_000)).toBe(true);
+    expect(readFileSync(side(job(), "prompt.txt"), "utf8")).toContain("change of plan");
+    expect(listMessages(jobDir(repo, jobId)).map((x) => x.state)).toEqual(["delivered"]);
+  });
+
   it("delivers a message sent while running", async () => {
     process.env.FAKE_MODE = "chat";
     const repo = makeRepo();

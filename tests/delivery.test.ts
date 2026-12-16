@@ -69,6 +69,37 @@ describe("delivery", () => {
     expect(d.closed).toBe(false);
   });
 
+  it("leaves messages queued once the job is no longer running", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin, active: () => false });
+    addMessage(dir, "user", "for the next run");
+    d.poll();
+    await tick();
+    expect(lines).toEqual([]);
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["queued"]);
+  });
+
+  it("checks the job is running after listing, so a later message waits for the next look", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    let added = false;
+    const d = createDelivery({
+      jobDir: dir,
+      stdin,
+      active: () => {
+        if (!added) addMessage(dir, "user", "second");
+        added = true;
+        return true;
+      },
+    });
+    addMessage(dir, "user", "first");
+    d.poll();
+    await tick();
+    expect(lines).toHaveLength(1);
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["sent", "queued"]);
+  });
+
   it("marks a message in the start prompt as sent", async () => {
     const stdin = new PassThrough();
     const lines = collect(stdin);
