@@ -91,6 +91,8 @@ export function relPath(s: string, worktree: string): string {
   // Longest first so `/private/var/x/` is replaced before `/var/x/` could match inside it.
   for (const root of [...roots].sort((a, b) => b.length - a.length)) {
     out = out.split(root + "/").join("");
+    const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`${escaped}(?=$|[\\s"';&|)])`, "g"), ".");
   }
   return out;
 }
@@ -230,8 +232,20 @@ function proseBlock(text: string, width: number): Line[] {
   const rawLines = text.split(/\r\n|\r|\n/);
   const budget = Math.max(1, width - 2);
   const lines: Line[] = [];
+  let fenced = false;
   for (const raw of rawLines) {
     const clean = safeText(raw);
+    if (/^\s{0,3}```/.test(clean)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) {
+      // Code is shown as written: no markdown inside it.
+      const code = wrapSpans([{ text: clean }], Math.max(1, width - 4));
+      if (code.length === 0) lines.push([{ text: "    " }]);
+      for (const wl of code) lines.push([{ text: "    " }, ...wl]);
+      continue;
+    }
     if (clean.trim().length === 0) {
       lines.push([]);
       continue;
@@ -268,13 +282,9 @@ function waitedDuration(command: string): string | undefined {
     const sec = Number(sleep[1]);
     if (Number.isFinite(sec) && sec >= 0) return formatSeconds(sec);
   }
-  if (/^node\s+(?:-e|--eval)\b/.test(cmd)) {
-    const timer = /setTimeout\s*\([\s\S]*?,\s*(\d+(?:\.\d+)?)\s*\)/.exec(cmd);
-    if (timer) {
-      const ms = Number(timer[1]);
-      if (Number.isFinite(ms) && ms >= 0) return formatSeconds(ms / 1000);
-    }
-  }
+  // Only a script that is nothing but an empty timer: anything else has output or effects to show.
+  const timer = /^node\s+(?:-e|--eval)\s+(['"])\s*setTimeout\(\s*(?:\(\)\s*=>\s*\{\s*\}|function\s*\(\)\s*\{\s*\})\s*,\s*(\d+)\s*\)\s*;?\s*\1$/.exec(cmd);
+  if (timer) return formatSeconds(Number(timer[2]) / 1000);
   return undefined;
 }
 
@@ -350,7 +360,10 @@ function toolHeader(
   return [line];
 }
 
-function renderTool(item: ToolItem, o: { width: number; expanded: boolean; worktree: string }): Line[] {
+function renderTool(
+  item: ToolItem,
+  o: { width: number; expanded: boolean; worktree: string; live: boolean },
+): Line[] {
   const { tool, output } = item;
   const name = safeText(tool.name).trim();
   const rawArg = safeText(tool.arg).trim();
@@ -360,17 +373,17 @@ function renderTool(item: ToolItem, o: { width: number; expanded: boolean; workt
   if (lower === "bash") {
     const waited = waitedDuration(rawArg);
     if (waited !== undefined && (output === undefined || !output.isError)) {
-      const text = output === undefined ? `◌ waiting ${waited}…` : `◌ waited ${waited}`;
+      const text = output !== undefined ? `◌ waited ${waited}` : o.live ? `◌ waiting ${waited}…` : "◌ wait interrupted";
       return [[{ text, style: "dim" }]];
     }
   }
 
-  const glyph = output === undefined ? "◐" : output.isError ? "✗" : "●";
-  const glyphStyle: Style = output === undefined ? "accent" : output.isError ? "err" : "ok";
+  const glyph = output === undefined ? (o.live ? "◐" : "◌") : output.isError ? "✗" : "●";
+  const glyphStyle: Style = output === undefined ? (o.live ? "accent" : "dim") : output.isError ? "err" : "ok";
   let summary: string;
   let summaryStyle: Style = "dim";
   if (output === undefined) {
-    summary = lower === "read" ? "reading…" : "running…";
+    summary = !o.live ? "no result" : lower === "read" ? "reading…" : "running…";
   } else if (output.isError) {
     summary = "failed";
     summaryStyle = "err";
@@ -447,7 +460,7 @@ export function transcriptLines(input: {
   jobState: JobState; worktree: string; truncated: boolean;
 }): Line[] {
   const width = Number.isFinite(input.width) && input.width > 0 ? Math.floor(input.width) : 1;
-  const opts = { width, expanded: input.expanded, worktree: input.worktree };
+  const opts = { width, expanded: input.expanded, worktree: input.worktree, live: input.jobState === "running" };
 
   type Item =
     | { kind: "text"; text: string }
