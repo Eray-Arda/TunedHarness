@@ -10,6 +10,7 @@ import { HarnessError } from "./errors.js";
 import { readCurrentActivity } from "./activity.js";
 import { repoRootOf } from "./git.js";
 import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
+import { listMessages, MESSAGE_PREVIEW_CHARS, messageLabel, type MessageFrom } from "./messages.js";
 import { getMode } from "./state.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -17,7 +18,10 @@ type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean
 const TASK_PREVIEW_CHARS = 80;
 
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
-const LOADED_MODULES = ["mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js"];
+const LOADED_MODULES = [
+  "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
+  "messages.js", "transcript.js", "text.js",
+];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
 function codeFingerprint(dir: string): string {
@@ -34,6 +38,7 @@ export function compactJob(
   blockedBy: string[] = [],
   queuePosition?: number,
   currentActivity?: string[],
+  messages?: { from: MessageFrom; label: string; text: string }[],
 ) {
   return {
     id: job.id,
@@ -53,6 +58,7 @@ export function compactJob(
     queuePosition,
     reverted: job.revertedAt ? true : undefined,
     task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
+    ...(messages && messages.length > 0 ? { messages } : {}),
   };
 }
 
@@ -93,11 +99,20 @@ export function createServer(
       return reply({ message: e instanceof Error ? e.message : String(e) }, true);
     }
   };
-  const view = (job: Job, queue?: Map<string, number>, withActivity = false) => {
+  const messageViews = (job: Job) =>
+    listMessages(join(jobsDir(repoRoot), job.id)).map((m) => ({
+      from: m.from,
+      label: messageLabel(m, job.state),
+      text: m.text.length > MESSAGE_PREVIEW_CHARS ? m.text.slice(0, MESSAGE_PREVIEW_CHARS) : m.text,
+    }));
+  const view = (job: Job, queue?: Map<string, number>, withActivity = false, withMessages = false) => {
     const currentActivity = withActivity && job.state === "running"
       ? readCurrentActivity(join(jobsDir(repoRoot), job.id), job.streamStartOffset)
       : undefined;
-    return compactJob(job, jobs.blockedBy(job), queue?.get(job.id), currentActivity);
+    return compactJob(
+      job, jobs.blockedBy(job), queue?.get(job.id), currentActivity,
+      withMessages ? messageViews(job) : undefined,
+    );
   };
   const runWith = <A>(fn: (a: A) => object | Promise<object>) => (a: A) => run(() => fn(a))();
 
@@ -154,6 +169,48 @@ export function createServer(
   );
 
   server.registerTool(
+    "peek",
+    {
+      description:
+        "Read inside a helper's transcript, read-only: its text, tool calls, shortened tool results and the messages it " +
+        "was sent, oldest first, with a `cursor` marker. Does not start, tick or change any job. " +
+        "Returns `text`, `cursor` and `pending` (messages not yet read by the helper; each text cut to 200 chars). " +
+        "Without `since` it returns the newest page that fits and `earlier` (how many older entries were left out); " +
+        "pass the returned `cursor` back as `since`: when `since` is passed back, peek returns only new entries without " +
+        "skipping any, and `remaining` says how many newer entries did not fit. Use it to check a long or quiet helper " +
+        "before cancelling it; `message` redirects it without losing the work in progress.",
+      inputSchema: {
+        jobId: z.string().describe("Job id."),
+        since: z.string().optional().describe(
+          "Cursor returned by a previous `peek`; returns only entries after it (non-negative integer string).",
+        ),
+        maxChars: z.number().int().min(1).optional().describe("Maximum characters returned. Default 8000."),
+      },
+    },
+    runWith(async (a: { jobId: string; since?: string; maxChars?: number }) =>
+      jobs.peek(a.jobId, { since: a.since, maxChars: a.maxChars })),
+  );
+
+  server.registerTool(
+    "message",
+    {
+      description:
+        "Send a message from the orchestrator to a helper. It is saved in the job's inbox and delivered to the helper's " +
+        "input: a running helper reads it after its current tool call returns; a queued helper receives it after its task " +
+        "starts; a finished (done/failed) or stopped helper is restarted in the same session and worktree with the message. " +
+        "Returns `ok:true` with the `messageId`, the job `state` and `delivery` (queued, restarted, waiting_for_slot, " +
+        "waiting_for_keys, with_task). A refusal (e.g. merged, cleaned up, never started, wrong worktree) is a normal result " +
+        "with `ok:false` and a `reason`/`hint`, not a tool error. Blank or oversized text fails with code BAD_MESSAGE. " +
+        "Recipients can be any job; the user can also message helpers from `harness watch`.",
+      inputSchema: {
+        jobId: z.string().describe("Job id."),
+        text: z.string().describe("Message text for the helper (non-blank, at most 20000 characters)."),
+      },
+    },
+    runWith(async (a: { jobId: string; text: string }) => jobs.message(a.jobId, "orchestrator", a.text)),
+  );
+
+  server.registerTool(
     "status",
     {
       description:
@@ -165,6 +222,7 @@ export function createServer(
         "and/or limit to the `limit` newest jobs by createdAt, newest first (1-200). " +
         "When filtering or limiting hides jobs the response also carries `total` (jobs before filtering) and `shown` (jobs listed). " +
         "Both are ignored when jobId is given. " +
+        "Each job also carries `messages` ([{from, label, text}], text cut to 200 chars) when messages were sent to it. " +
         "Returns immediately; use `wait` to block until jobs finish.",
       inputSchema: {
         jobId: z.string().optional().describe("A single job id; omit for all jobs."),
@@ -190,7 +248,7 @@ export function createServer(
       const queue = jobs.queuePositions();
       const hidden = a.jobId === undefined && list.length < all.length;
       return {
-        jobs: list.map((j) => view(j, queue, true)),
+        jobs: list.map((j) => view(j, queue, true, true)),
         totals: jobTotals(list),
         ...(hidden ? { total: all.length, shown: list.length } : {}),
       };
@@ -207,6 +265,7 @@ export function createServer(
         "Set `returnOnProblem: true` to return as soon as any watched job has failed or looks stalled instead of waiting for all jobs: " +
         "the response then carries `earlyReturn` ('failed' or 'stalled', also 'failed' when every watched job is already final and one failed) and timedOut is false; with the default false the wait blocks until all jobs are final or timeout. " +
         "Each running job also carries `currentActivity` (last up to 5 helper tool actions, oldest first; omitted when unavailable). " +
+        "Each job also carries `messages` ([{from, label, text}], text cut to 200 chars) when messages were sent to it. " +
         "Each job carries `lastActivityAt`; on a running job that is far in the past, the helper is probably stalled: `cancel` it and `followUp` or re-dispatch. " +
         "After they finish, call `result` for each job.",
       inputSchema: {
@@ -221,7 +280,7 @@ export function createServer(
       const r = await jobs.wait(a.jobIds, a.timeoutSec, { returnOnProblem: a.returnOnProblem === true });
       const queue = jobs.queuePositions();
       return {
-        jobs: r.jobs.map((j) => view(j, queue, true)),
+        jobs: r.jobs.map((j) => view(j, queue, true, true)),
         timedOut: r.timedOut,
         anyFailed: r.anyFailed,
         stalled: r.stalled,
@@ -240,10 +299,15 @@ export function createServer(
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
         "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`; a branch that has since merged newer main history is measured from the merge-base, so it shows only its own work. " +
         "For a findings-enabled role (read-only roles by default) it also returns top-level `findings` ({verdict, items: [{severity, title, file?, line?, detail, suggestion?}], truncated?}) or `findingsError` when the helper's final message had no parseable findings block; a read-only role returns `readOnly: true` and a `note` (no commits expected). " +
-        "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here.",
+        "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here. " +
+        "When messages were sent to the job, `job.messages` lists them ([{from, label, text}], text cut to 200 chars).",
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
-    runWith(async (a: { jobId: string }) => jobs.result(a.jobId)),
+    runWith(async (a: { jobId: string }) => {
+      const r = jobs.result(a.jobId);
+      const messages = messageViews(r.job);
+      return messages.length > 0 ? { ...r, job: { ...r.job, messages } } : r;
+    }),
   );
 
   server.registerTool(
@@ -280,7 +344,8 @@ export function createServer(
         "reason DIRTY means the main working tree has uncommitted changes (commit or stash them, then retry); " +
         "WORKTREE_DIRTY means the helper left uncommitted changes in its worktree; " +
         "CONFLICT means the branch conflicts with the current tree (the conflicting files are listed; the tree is left clean, so resolve by dispatching a follow-up task or merging by hand); " +
-        "NOT_DONE means the job has not finished successfully. " +
+        "NOT_DONE means the job has not finished successfully; " +
+        "UNDELIVERED_MESSAGE means the job has a waiting message the helper has not received yet (followUp delivers it). " +
         "On success returns `merged:true` and the merge commit. When `verify` is configured (verify.preMerge, default true) a real merge first runs the verify command on the predicted merge result in a throwaway worktree, so the call can take up to verify.timeoutMinutes. " +
         "If it fails the merge is REFUSED with reason VERIFY_FAILED (plus `verification` and a `hint`): nothing was merged, the job stays done, fix it with followUp. If it passes the merge proceeds and `verified:true`. " +
         "With verify.preMerge false the command runs on the merged result after merging instead (verify.postMerge); `verified:false` then means the merge is still in place (ok stays true): the job is merged, so followUp is unavailable; dispatch a new job to fix forward or call `revert`. " +
