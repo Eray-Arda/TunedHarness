@@ -231,7 +231,7 @@ describe("transcriptLines tool calls", () => {
     });
     const idTexts = textLines(byId);
     expect(idTexts.some((t) => /^● Read {2}a +no output$/.test(t))).toBe(true);
-    expect(idTexts.some((t) => /^● Read {2}b +1 lines$/.test(t))).toBe(true);
+    expect(idTexts.some((t) => /^● Read {2}b +1 line$/.test(t))).toBe(true);
 
     const ordered = transcript({
       entries: [
@@ -241,7 +241,7 @@ describe("transcriptLines tool calls", () => {
       ],
     });
     const orderedTexts = textLines(ordered);
-    expect(orderedTexts.some((t) => /^● Read {2}a +1 lines$/.test(t))).toBe(true);
+    expect(orderedTexts.some((t) => /^● Read {2}a +1 line$/.test(t))).toBe(true);
     expect(orderedTexts.some((t) => /^◐ Read {2}b +reading…$/.test(t))).toBe(true);
   });
 

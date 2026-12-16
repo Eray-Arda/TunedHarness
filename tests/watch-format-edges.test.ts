@@ -14,7 +14,7 @@ describe("watch format edges", () => {
     expect(render([bash("node -e 'setTimeout(()=>{},45000)'"), output("")])).toBe("◌ waited 45s");
     const real = render([bash("node -e 'deploy(); setTimeout(()=>{},10)'"), output("deployed")]);
     expect(real).toContain("deploy()");
-    expect(real).toContain("1 lines");
+    expect(real).toContain("1 line");
   });
 
   it("does not claim an unanswered call is still running once the job has stopped", () => {

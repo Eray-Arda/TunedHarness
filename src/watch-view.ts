@@ -41,8 +41,20 @@ export interface ViewInput {
   stallMs: number;
 }
 
-const HINT = "tab next helper  ↑↓ scroll  ^o expand  ^x^x stop  esc quit";
+// Longest first: a narrow panel must still say how to quit.
+const HINTS = [
+  "tab next helper  ↑↓ scroll  ^o expand  ^x^x stop  esc quit",
+  "tab next  ↑↓ scroll  ^x^x stop  esc quit",
+  "tab next  esc quit",
+  "esc quit",
+];
 const ROLE_WIDTH = 8;
+/** A row's activity or task keeps at least this many columns before facts or the role are dropped. */
+const MIN_DOING = 12;
+
+function hintLine(width: number): Line {
+  return [span(HINTS.find((h) => displayWidth(h) <= width) ?? HINTS[HINTS.length - 1], "dim")];
+}
 
 const GLYPHS: Record<JobState, string> = {
   running: "●",
@@ -165,14 +177,12 @@ function buildRow(
   const glyphStyle: Style = warn ? "warn" : STATE_STYLES[job.state];
 
   let doing = "";
+  let note = ""; // never cut: it is the warning
   let doingStyle: Style | undefined = o.selected ? "bold" : undefined;
   if (job.state === "running") {
     const phrase = safeText(row.activity).trim();
     doing = phrase || firstLine(taskOf(job));
-    if (idle !== undefined && idle >= 60_000) {
-      const quiet = `quiet ${ageText(idle)}`;
-      doing = doing ? `${doing}  ${quiet}` : quiet;
-    }
+    if (idle !== undefined && idle >= 60_000) note = `quiet ${ageText(idle)}`;
     if (warn) doingStyle = "warn";
   } else if (job.state === "queued") {
     const blocked = row.blocked ?? [];
@@ -192,7 +202,7 @@ function buildRow(
   const roleCell = padRight(truncate(roleRaw, ROLE_WIDTH), ROLE_WIDTH);
   const textStyle: Style | undefined = o.selected ? "bold" : undefined;
 
-  const left = (withRole: boolean): Line => {
+  const left = (withRole: boolean, shown: string): Line => {
     const out: Line = [];
     out.push(span(o.selected ? "▌" : " ", o.selected ? "accent" : undefined));
     out.push(span(glyph, glyphStyle));
@@ -206,9 +216,9 @@ function buildRow(
       out.push(span("  "));
       out.push(span(elapsed, textStyle));
     }
-    if (doing) {
+    if (shown) {
       out.push(span("  "));
-      out.push(span(doing, doingStyle));
+      out.push(span(shown, doingStyle));
     }
     return out;
   };
@@ -228,23 +238,27 @@ function buildRow(
     return parts;
   };
 
-  const tryFit = (l: Line, r: Line): Line | undefined => {
-    const lw = widthOf(l);
+  const whole = note ? (doing ? `${doing}  ${note}` : note) : doing;
+  /** The row with the task or activity cut to the space left, or undefined when too little is left. */
+  const tryFit = (withRole: boolean, r: Line): Line | undefined => {
     const rw = widthOf(r);
-    if (rw === 0) return lw <= width ? l : undefined;
-    if (lw + 2 + rw <= width) return [...l, span(" ".repeat(width - lw - rw)), ...r];
-    return undefined;
+    const room = width - widthOf(left(withRole, "")) - (rw > 0 ? rw + 2 : 0) - (whole ? 2 : 0);
+    let shown = whole;
+    if (displayWidth(whole) > room) {
+      const noteW = note ? displayWidth(note) + 2 : 0;
+      if (room - noteW < MIN_DOING) return undefined;
+      shown = truncate(doing, room - noteW) + (note ? `  ${note}` : "");
+    } else if (room < 0) {
+      return undefined;
+    }
+    const l = left(withRole, shown);
+    return rw > 0 ? [...l, span(" ".repeat(width - widthOf(l) - rw)), ...r] : l;
   };
 
-  const full = tryFit(left(true), right(true));
-  if (full) return full;
-  if (factsText) {
-    const withoutFacts = tryFit(left(true), right(false));
-    if (withoutFacts) return withoutFacts;
-  }
-  const withoutRole = tryFit(left(false), right(false));
-  if (withoutRole) return withoutRole;
-  return left(false);
+  return tryFit(true, right(true))
+    ?? tryFit(true, right(false))
+    ?? tryFit(false, right(false))
+    ?? left(false, whole);
 }
 
 function windowIndices(n: number, selIdx: number, max: number): { start: number; end: number } {
@@ -483,7 +497,7 @@ export function renderView(input: ViewInput): string[] {
   const color = input.color === true;
 
   if (c.tier === "empty") {
-    const lines = [renderLine([span("Waiting for jobs…", "dim")], c.width, color)];
+    const lines = [renderLine([span("Waiting for jobs…  esc quit", "dim")], c.width, color)];
     while (lines.length < c.height) lines.push("");
     return lines.slice(0, c.height);
   }
@@ -503,13 +517,13 @@ export function renderView(input: ViewInput): string[] {
     lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : [span(HINT, "dim")]);
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width));
   } else if (c.tier === "B") {
     lines.push(...c.helperLines);
     lines.push(...body);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : [span(HINT, "dim")]);
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width));
   } else {
     lines.push(...c.helperLines);
     lines.push(...body);

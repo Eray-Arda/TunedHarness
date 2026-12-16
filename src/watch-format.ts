@@ -257,11 +257,14 @@ function proseBlock(text: string, width: number): Line[] {
       content = heading[1] ?? "";
       base = "bold";
     }
-    const spans = parseInline(content, base);
-    const wrapped = wrapSpans(spans, budget);
-    for (const wl of wrapped) {
-      lines.push([{ text: "  " }, ...wl]);
-    }
+    // A wrapped list item continues under its text, not under its bullet.
+    const marker = heading ? "" : /^\s*(?:[-*+]|\d{1,3}[.)])\s+/.exec(content)?.[0] ?? "";
+    const hang = budget - marker.length >= 10 ? marker.length : 0;
+    const spans = parseInline(content.slice(hang ? marker.length : 0), base);
+    wrapSpans(spans, budget - hang).forEach((wl, i) => {
+      const indent: Span[] = hang === 0 ? [] : [{ text: i === 0 ? marker : " ".repeat(hang) }];
+      lines.push([{ text: "  " }, ...indent, ...wl]);
+    });
   }
   while (lines.length > 0 && lines[0].length === 0) lines.shift();
   while (lines.length > 0 && lines[lines.length - 1].length === 0) lines.pop();
@@ -390,7 +393,7 @@ function renderTool(
   } else if (!hasOutput(output.lines)) {
     summary = "no output";
   } else {
-    summary = `${output.lines.length} lines`;
+    summary = `${output.lines.length} ${output.lines.length === 1 ? "line" : "lines"}`;
   }
 
   const lines: Line[] = toolHeader(glyph, glyphStyle, name, arg, summary, summaryStyle, o.width, o.expanded);
