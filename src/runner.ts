@@ -5,7 +5,9 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
 import { headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
+import { createDelivery } from "./delivery.js";
 import { JobManager, patchJob, readJob, type Job } from "./jobs.js";
+import { markUnconfirmed, pendingMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { buildHelperLaunch } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
@@ -150,9 +152,16 @@ async function main(): Promise<void> {
         }
       }
     }
+    if (resumed) markUnconfirmed(jobDir);
+    const wrappedPending = pendingMessages(jobDir).map(wrapMessage);
+    // First run: task then any messages queued before it started. Resumed run: waiting messages first,
+    // then the follow-up instruction.
+    const promptBody = resumed
+      ? [...wrappedPending, job.task].join("\n\n")
+      : [job.task, ...wrappedPending].join("\n\n");
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
-      profileName, profile, worktree: job.worktree, prompt: job.task, env: process.env,
+      profileName, profile, worktree: job.worktree, prompt: promptBody, env: process.env,
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
       findings: roleFindings(cfg.roles[job.role]),
       roleInstructions: cfg.roles[job.role].instructions,
@@ -171,6 +180,16 @@ async function main(): Promise<void> {
     // The stream is appended across runs: record where this run's output starts so live activity
     // never shows the previous run's actions, and replace any stale follow-up queue text right away.
     const streamStartOffset = statSync(streamFile).size;
+    if (resumed) {
+      const marker = JSON.stringify({
+        type: "harness",
+        subtype: "run",
+        run: job.runCount ?? 2,
+        instruction: job.task,
+      }) + "\n";
+      const existing = readFileSync(streamFile, "utf8");
+      appendFileSync(streamFile, (existing !== "" && !existing.endsWith("\n") ? "\n" : "") + marker);
+    }
     const runStartedAt = new Date().toISOString();
     patchJob(jobDir, (j) => (j.state === "running"
       ? { streamStartOffset, lastActivity: "helper started", lastActivityAt: runStartedAt }
@@ -179,12 +198,20 @@ async function main(): Promise<void> {
     const child = spawn(launch.bin, launch.args, {
       cwd: job.worktree,
       env: launch.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
     if (child.pid !== undefined) {
       patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid } : null));
     }
+    const delivery = createDelivery({ jobDir, stdin: child.stdin! });
+    try {
+      delivery.start(launch.prompt);
+    } catch { /* delivery trouble must never fail the job */ }
+    const pollTimer = setInterval(() => {
+      try { delivery.poll(); } catch { /* delivery trouble must never fail the job */ }
+    }, 500);
+    pollTimer.unref();
     const killHelper = (sig: NodeJS.Signals) => {
       if (child.pid === undefined) return;
       try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* already gone */ } }
@@ -215,6 +242,11 @@ async function main(): Promise<void> {
     let timedOut = false;
     let wrongMode: string | undefined;
     let permissionDenials = 0;
+    let usageInput = 0;
+    let usageOutput = 0;
+    let usageCacheRead = 0;
+    let usageSeen = false;
+    let lastModelUsage: Job["tokens"] | undefined;
 
     const timeoutMs = cfg.helper.timeoutMinutes * 60_000;
     let killTimer: NodeJS.Timeout | undefined;
@@ -257,6 +289,7 @@ async function main(): Promise<void> {
       if (!line.trim()) return;
       let ev: any;
       try { ev = JSON.parse(line); } catch { return; }
+      try { delivery.handle(ev); } catch { /* delivery trouble must never fail the job */ }
       const act = describeEvent(ev);
       if (act) lastActivity = act;
       if (typeof ev.session_id === "string" && ev.session_id && ev.session_id !== sessionId) {
@@ -270,19 +303,32 @@ async function main(): Promise<void> {
         killHelper("SIGTERM");
       }
       if (ev.type === "result") {
-        if (Array.isArray(ev.permission_denials)) permissionDenials = ev.permission_denials.length;
+        // Per-turn fields add up across turns; session running totals (cost, modelUsage) come from the last result.
+        if (Array.isArray(ev.permission_denials)) permissionDenials += ev.permission_denials.length;
+        summary = typeof ev.result === "string" ? ev.result : undefined;
         if (typeof ev.result === "string") {
-          summary = ev.result;
           resultText = ev.result;
         } else if (Array.isArray(ev.errors) && ev.errors.length > 0) {
           resultText = ev.errors.map(String).join("; ");
+        } else {
+          resultText = undefined;
         }
-        if (ev.structured_output !== undefined) structuredOutput = ev.structured_output;
-        if (typeof ev.subtype === "string") resultSubtype = ev.subtype;
-        if (ev.is_error === true) resultIsError = true;
-        if (typeof ev.num_turns === "number" && Number.isFinite(ev.num_turns)) numTurns = ev.num_turns;
-        if (typeof ev.duration_ms === "number" && Number.isFinite(ev.duration_ms)) durationMs = ev.duration_ms;
+        structuredOutput = ev.structured_output;
+        resultSubtype = typeof ev.subtype === "string" ? ev.subtype : undefined;
+        resultIsError = ev.is_error === true;
+        if (typeof ev.num_turns === "number" && Number.isFinite(ev.num_turns)) {
+          numTurns = (numTurns ?? 0) + ev.num_turns;
+        }
+        if (typeof ev.duration_ms === "number" && Number.isFinite(ev.duration_ms)) {
+          durationMs = (durationMs ?? 0) + ev.duration_ms;
+        }
         const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+        if (ev.usage && typeof ev.usage === "object") {
+          usageSeen = true;
+          usageInput += num(ev.usage.input_tokens);
+          usageOutput += num(ev.usage.output_tokens);
+          usageCacheRead += num(ev.usage.cache_read_input_tokens);
+        }
         let fromModelUsage: Job["tokens"];
         if (ev.modelUsage && typeof ev.modelUsage === "object") {
           let input = 0, output = 0, cacheRead = 0, seen = false;
@@ -298,19 +344,16 @@ async function main(): Promise<void> {
           }
           if (seen) fromModelUsage = { input, output, cacheRead };
         }
-        if (fromModelUsage) {
-          tokens = fromModelUsage;
-        } else if (ev.usage && typeof ev.usage === "object") {
-          tokens = {
-            input: num(ev.usage.input_tokens),
-            output: num(ev.usage.output_tokens),
-            cacheRead: num(ev.usage.cache_read_input_tokens),
-          };
-        }
+        if (fromModelUsage) lastModelUsage = fromModelUsage;
+        tokens = lastModelUsage ?? (usageSeen
+          ? { input: usageInput, output: usageOutput, cacheRead: usageCacheRead }
+          : undefined);
         if (hasUnknownCost(ev)) {
           costUsd = undefined;
         } else if (typeof ev.total_cost_usd === "number") {
           costUsd = ev.total_cost_usd;
+        } else {
+          costUsd = undefined;
         }
       }
       if (lastActivity !== flushedActivity && Date.now() - lastFlush > 500) {
@@ -343,7 +386,10 @@ async function main(): Promise<void> {
     } finally {
       clearTimeout(timeoutTimer);
       clearInterval(stallTimer);
+      clearInterval(pollTimer);
       if (killTimer !== undefined) clearTimeout(killTimer);
+      // The delivery grace timer is not unref'ed and would keep this runner alive after the helper exits.
+      try { delivery.close(); } catch { /* helper already gone */ }
     }
     handleLine(buf);
 
