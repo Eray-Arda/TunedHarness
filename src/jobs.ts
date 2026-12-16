@@ -848,8 +848,7 @@ export class JobManager {
   startIfFree(id: string): boolean {
     if (!isValidJobId(id)) return false;
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
-    let started = false;
-    withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
+    return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
       let max = 3;
       let cfg: ReturnType<typeof loadConfig> | undefined;
       try { cfg = loadConfig(this.repoRoot); max = cfg.maxParallel; } catch { /* keep default */ }
@@ -865,12 +864,11 @@ export class JobManager {
           target = job;
         }
       }
-      if (!target || running >= max) return;
-      if (this.missingEnvFor(target, cfg).length > 0) return;
-      if (this.waitsOnDependencies(target) && this.blockedBy(target).length > 0) return;
-      started = this.start(target, { noTick: true });
+      if (!target || running >= max) return false;
+      if (this.missingEnvFor(target, cfg).length > 0) return false;
+      if (this.waitsOnDependencies(target) && this.blockedBy(target).length > 0) return false;
+      return this.start(target, { noTick: true });
     });
-    return started;
   }
 
   /** Permanent reasons a finished job cannot be restarted (checked before anything is stored). */
@@ -938,17 +936,16 @@ export class JobManager {
     o: { instruction?: string; message?: { from: MessageFrom; text: string }; validate?: (job: Job) => void },
   ): Promise<RestartOutcome> {
     const jobsLock = join(jobsDir(this.repoRoot), ".lock");
-    let job: Job | undefined;
-    let messageId: string | undefined;
-    let failure: RestartFailure | undefined;
-    let activeState: JobState | undefined;
-    withLockSync(jobsLock, () => {
+    type Checked =
+      | { kind: "active"; jobState: JobState; messageId: string }
+      | { kind: "refused"; failure: RestartFailure }
+      | { kind: "ok"; job: Job; messageId?: string };
+    const checked = withLockSync(jobsLock, (): Checked => {
       const j = this.get(id);
       if (o.message && (j.state === "queued" || j.state === "running")) {
         // A concurrent restart requeued or started it before we got the lock: treat as an active job.
-        messageId = addMessage(this.dir(id), o.message.from, o.message.text).id;
-        activeState = j.state;
-        return;
+        const m = addMessage(this.dir(id), o.message.from, o.message.text);
+        return { kind: "active", jobState: j.state, messageId: m.id };
       }
       if (!o.message && j.state !== "done" && j.state !== "failed" && j.state !== "cancelled" && j.state !== "merged") {
         throw new HarnessError(
@@ -956,14 +953,15 @@ export class JobManager {
           `Job '${id}' is ${j.state}; only done, failed or cancelled jobs can be followed up.`,
         );
       }
-      failure = this.permanentRestartRefusal(j);
-      if (failure) return;
+      const failure = this.permanentRestartRefusal(j);
+      if (failure) return { kind: "refused", failure };
       o.validate?.(j);
-      if (o.message) messageId = addMessage(this.dir(id), o.message.from, o.message.text).id;
-      job = j;
+      const messageId = o.message ? addMessage(this.dir(id), o.message.from, o.message.text).id : undefined;
+      return { kind: "ok", job: j, ...(messageId !== undefined ? { messageId } : {}) };
     });
-    if (activeState !== undefined) return { kind: "active", jobState: activeState, messageId: messageId! };
-    if (failure || !job) return { kind: "refused", failure: failure! };
+    if (checked.kind !== "ok") return checked;
+    const job = checked.job;
+    const messageId = checked.messageId;
 
     if (await this.waitForOldProcesses(job)) {
       return {
@@ -1026,12 +1024,11 @@ export class JobManager {
     }
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     const jobsLock = join(jobsDir(this.repoRoot), ".lock");
-    let active: { messageId: string; wasQueued: boolean } | undefined;
-    withLockSync(jobsLock, () => {
+    const active = withLockSync(jobsLock, () => {
       const job = this.get(id);
-      if (job.state !== "queued" && job.state !== "running") return;
+      if (job.state !== "queued" && job.state !== "running") return undefined;
       const m = addMessage(this.dir(id), from, text);
-      active = { messageId: m.id, wasQueued: job.state === "queued" };
+      return { messageId: m.id, wasQueued: job.state === "queued" };
     });
     if (active) {
       const { messageId, wasQueued } = active;
