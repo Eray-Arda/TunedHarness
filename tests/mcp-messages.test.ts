@@ -221,6 +221,18 @@ describe("peek and message MCP tools", { timeout: 30_000 }, () => {
     expect(s.data.jobs[0].messages[0]).toEqual({ from: "user", label: "not delivered", text: "check the edge case" });
   });
 
+  it("peek cuts pending message text to 200 characters", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const d = await call(client, "dispatch", { role: "coder", task: "make a file" });
+    const jobId = d.data.jobId as string;
+    await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    addMessage(join(repo, ".harness", "jobs", jobId), "user", "z".repeat(250));
+    const p = await call(client, "peek", { jobId });
+    expect(p.isError).toBeFalsy();
+    expect(p.data.pending).toEqual([{ from: "user", text: "z".repeat(200), label: "not delivered" }]);
+  });
+
   it("describes peek cursors, message restarts and merge's UNDELIVERED_MESSAGE", async () => {
     const client = await connect(makeRepo());
     const tools = (await client.listTools()).tools;

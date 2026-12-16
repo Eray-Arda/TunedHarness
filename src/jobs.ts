@@ -16,7 +16,9 @@ import {
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
 } from "./lock.js";
-import { addMessage, listMessages, MAX_MESSAGE_CHARS, messageLabel, pendingMessages, type MessageFrom } from "./messages.js";
+import {
+  addMessage, listMessages, MAX_MESSAGE_CHARS, MESSAGE_PREVIEW_CHARS, messageLabel, pendingMessages, type MessageFrom,
+} from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
 import { peekPage } from "./transcript.js";
@@ -1116,7 +1118,7 @@ export class JobManager {
       .filter((m) => m.state !== "delivered")
       .map((m) => ({
         from: m.from,
-        text: m.text,
+        text: m.text.length > MESSAGE_PREVIEW_CHARS ? m.text.slice(0, MESSAGE_PREVIEW_CHARS) : m.text,
         label: messageLabel(m, job.state),
       }));
     return {

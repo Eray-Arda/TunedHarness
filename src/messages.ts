@@ -18,6 +18,8 @@ export interface JobMessage {
 }
 
 export const MAX_MESSAGE_CHARS = 20_000;
+/** Longest message text shown in job listings and peek's pending list. */
+export const MESSAGE_PREVIEW_CHARS = 200;
 
 const TERMINAL_JOB_STATES: JobState[] = ["done", "failed", "cancelled", "merged"];
 

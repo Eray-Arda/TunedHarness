@@ -10,13 +10,12 @@ import { HarnessError } from "./errors.js";
 import { readCurrentActivity } from "./activity.js";
 import { repoRootOf } from "./git.js";
 import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
-import { listMessages, messageLabel, type MessageFrom } from "./messages.js";
+import { listMessages, MESSAGE_PREVIEW_CHARS, messageLabel, type MessageFrom } from "./messages.js";
 import { getMode } from "./state.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 const TASK_PREVIEW_CHARS = 80;
-const MESSAGE_PREVIEW_CHARS = 200;
 
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
 const LOADED_MODULES = [
@@ -175,7 +174,7 @@ export function createServer(
       description:
         "Read inside a helper's transcript, read-only: its text, tool calls, shortened tool results and the messages it " +
         "was sent, oldest first, with a `cursor` marker. Does not start, tick or change any job. " +
-        "Returns `text`, `cursor` and `pending` (messages not yet read by the helper). " +
+        "Returns `text`, `cursor` and `pending` (messages not yet read by the helper; each text cut to 200 chars). " +
         "Without `since` it returns the newest page that fits and `earlier` (how many older entries were left out); " +
         "pass the returned `cursor` back as `since`: when `since` is passed back, peek returns only new entries without " +
         "skipping any, and `remaining` says how many newer entries did not fit. Use it to check a long or quiet helper " +
