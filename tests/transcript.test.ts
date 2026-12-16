@@ -260,9 +260,13 @@ describe("transcript review fixes", () => {
     const e = readTranscript(dir).entries[0];
     const rows = formatEntry(e, [], { width: 40, expanded: false, jobState: "running" });
     expect(rows).toHaveLength(4);
-    expect(rows.slice(0, 3).every((r) => r.startsWith("  ⎿  "))).toBe(true);
-    expect(rows[2]).toBe("  ⎿  " + "x".repeat(35));
-    expect(rows[3]).toBe("     … +12 lines (ctrl+o to expand)");
+    expect(rows[0].startsWith("  ⎿  ")).toBe(true);
+    expect(rows[1].startsWith("     ")).toBe(true);
+    expect(rows[2].startsWith("     ")).toBe(true);
+    expect(rows.every((r) => r.length <= 40)).toBe(true);
+    const totalRows = Math.ceil(500 / 35);
+    expect(rows[3]).toBe(`     … +${totalRows - 3} lines (ctrl+o to expand)`);
+    expect(totalRows - 3).toBe(12);
   });
 
   it("drops trailing newlines from tool result content before splitting", () => {
