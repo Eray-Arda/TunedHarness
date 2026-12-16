@@ -127,7 +127,7 @@ function entriesFromEvent(ev: unknown, end: number): Entry[] {
       const b = block as { type?: unknown; content?: unknown; is_error?: unknown };
       if (b.type !== "tool_result") continue;
       const text = stripAnsi(toolResultText(b.content));
-      out.push({ kind: "output", lines: text.split("\n"), isError: b.is_error === true, end });
+      out.push({ kind: "output", lines: text.replace(/\n+$/, "").split("\n"), isError: b.is_error === true, end });
     }
     return out;
   }
@@ -258,17 +258,14 @@ export function formatEntry(
     if (e.isError) {
       content = content.length > 0 ? [`Error: ${content[0]}`, ...content.slice(1)] : ["Error: "];
     }
-    const shown = o.expanded ? content : content.slice(0, 3);
-    const out: string[] = [];
+    const rows: string[] = [];
     const first = "  ⎿  ";
     const cont = "     ";
-    for (const line of shown) {
-      out.push(...wrapPrefixed(first, cont, line, width));
+    for (const line of content) {
+      rows.push(...wrapPrefixed(first, cont, line, width));
     }
-    if (!o.expanded && content.length > 3) {
-      out.push(`     … +${content.length - 3} lines (ctrl+o to expand)`);
-    }
-    return out;
+    if (o.expanded || rows.length <= 3) return rows;
+    return [...rows.slice(0, 3), `     … +${rows.length - 3} lines (ctrl+o to expand)`];
   }
   if (e.kind === "message") {
     const m = messages.find((x) => x.id === e.id);
@@ -310,14 +307,19 @@ export function peekPage(
     let total = 0;
     let lastEnd = since;
     let count = 0;
-    for (let i = 0; i < entries.length; i++) {
-      const t = texts[i];
-      const add = t.length + (chosen.length > 0 ? 1 : 0);
+    let i = 0;
+    while (i < entries.length) {
+      // Entries from one log line share an `end` offset; take or leave the whole group.
+      let j = i + 1;
+      while (j < entries.length && entries[j].end === entries[i].end) j++;
+      const group = texts.slice(i, j);
+      const add = group.join("\n").length + (chosen.length > 0 ? 1 : 0);
       if (chosen.length > 0 && total + add > maxChars) break;
-      chosen.push(t);
+      chosen.push(...group);
       total += add;
       lastEnd = entries[i].end;
-      count += 1;
+      count += j - i;
+      i = j;
       if (total >= maxChars) break;
     }
     let text = chosen.join("\n");

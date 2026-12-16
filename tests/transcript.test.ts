@@ -230,3 +230,47 @@ describe("peekPage", () => {
     expect(p.earlier).toBe(0);
   });
 });
+
+describe("transcript review fixes", () => {
+  it("peekPage since never splits entries that share one line's end offset", () => {
+    const dir = tmp();
+    const line =
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "t1", content: "aaaa", is_error: false },
+            { type: "tool_result", tool_use_id: "t2", content: "bbbb", is_error: false },
+          ],
+        },
+      }) + "\n";
+    writeFileSync(join(dir, "stream.jsonl"), line);
+    const p = peekPage(dir, "running", { since: 0, maxChars: 12 });
+    expect(p.remaining).toBe(0);
+    expect(p.cursor).toBe(Buffer.byteLength(line));
+    const next = peekPage(dir, "running", { since: p.cursor, maxChars: 12 });
+    expect(next.text).toBe("");
+    expect(next.remaining).toBe(0);
+  });
+
+  it("limits wrapped output rows to 3 rows, counting hidden wrapped rows in the hint", () => {
+    const dir = tmp();
+    writeFileSync(join(dir, "stream.jsonl"), toolResult("t1", "x".repeat(500)));
+    const e = readTranscript(dir).entries[0];
+    const rows = formatEntry(e, [], { width: 40, expanded: false, jobState: "running" });
+    expect(rows).toHaveLength(4);
+    expect(rows.slice(0, 3).every((r) => r.startsWith("  ⎿  "))).toBe(true);
+    expect(rows[2]).toBe("  ⎿  " + "x".repeat(35));
+    expect(rows[3]).toBe("     … +12 lines (ctrl+o to expand)");
+  });
+
+  it("drops trailing newlines from tool result content before splitting", () => {
+    const dir = tmp();
+    writeFileSync(join(dir, "stream.jsonl"), toolResult("t1", "a\nb\nc\n"));
+    const e = readTranscript(dir).entries[0];
+    expect(e).toMatchObject({ kind: "output", lines: ["a", "b", "c"] });
+    const rows = formatEntry(e, [], { width: 120, expanded: false, jobState: "running" });
+    expect(rows).toEqual(["  ⎿  a", "  ⎿  b", "  ⎿  c"]);
+  });
+});
