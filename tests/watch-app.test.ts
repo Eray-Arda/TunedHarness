@@ -1,0 +1,490 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { JobManager, jobsDir, type Job, type MessageResult } from "../src/jobs.js";
+import { listMessages } from "../src/messages.js";
+import { displayWidth } from "../src/text.js";
+import { runWatchApp } from "../src/watch-app.js";
+import { watchCmd, type WatchIO, type WatchInputStream } from "../src/watch.js";
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function makeRepo(): string {
+  const d = mkdtempSync(join(tmpdir(), "th-watch-app-"));
+  dirs.push(d);
+  const repo = join(d, "repo");
+  mkdirSync(repo);
+  const r = realpathSync(repo);
+  git(r, "init", "-q", "-b", "main");
+  git(r, "config", "user.name", "T");
+  git(r, "config", "user.email", "t@example.com");
+  git(r, "config", "commit.gpgsign", "false");
+  writeFileSync(join(r, ".gitignore"), ".harness/\n");
+  writeFileSync(join(r, "a.txt"), "base\n");
+  git(r, "add", "-A");
+  git(r, "commit", "-q", "-m", "init");
+  mkdirSync(join(r, ".harness"), { recursive: true });
+  writeFileSync(
+    join(r, ".harness", "config.yaml"),
+    `maxParallel: 3
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`,
+  );
+  return r;
+}
+
+function makeJob(repo: string, tail: string, over: Partial<Job> = {}): Job {
+  const id = `20260601-120000-${tail}`;
+  const now = new Date().toISOString();
+  return {
+    id,
+    role: "coder",
+    profileName: "go",
+    task: `task ${tail}`,
+    baseRef: "HEAD",
+    branch: `harness/${id}`,
+    worktree: join(repo, ".harness", "worktrees", id),
+    state: "running",
+    createdAt: now,
+    startedAt: now,
+    lastActivityAt: now,
+    ...over,
+  };
+}
+
+function writeJob(repo: string, job: Job, stream = ""): string {
+  const dir = join(jobsDir(repo), job.id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "job.json"), JSON.stringify(job, null, 2) + "\n");
+  if (stream) writeFileSync(join(dir, "stream.jsonl"), stream);
+  return dir;
+}
+
+function readJobState(repo: string, id: string): string {
+  return JSON.parse(readFileSync(join(jobsDir(repo), id, "job.json"), "utf8")).state as string;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(cond: () => boolean, ms = 1500): Promise<void> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return;
+    await sleep(5);
+  }
+  if (!cond()) throw new Error("waitFor timed out");
+}
+
+class FakeInput implements WatchInputStream {
+  isTTY: boolean;
+  raw: boolean[] = [];
+  resumed = 0;
+  paused = 0;
+  private listeners = new Set<(d: Buffer | string) => void>();
+  constructor(isTTY = true) {
+    this.isTTY = isTTY;
+  }
+  setRawMode(v: boolean): void {
+    this.raw.push(v);
+  }
+  on(e: "data", cb: (d: Buffer | string) => void): void {
+    if (e === "data") this.listeners.add(cb);
+  }
+  off(e: "data", cb: (d: Buffer | string) => void): void {
+    if (e === "data") this.listeners.delete(cb);
+  }
+  resume(): void {
+    this.resumed++;
+  }
+  pause(): void {
+    this.paused++;
+  }
+  emitData(d: Buffer | string): void {
+    for (const cb of [...this.listeners]) cb(d);
+  }
+  listenerCount(): number {
+    return this.listeners.size;
+  }
+}
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const visible = (s: string): string => s.replace(ANSI_RE, "");
+const CLEAR_LINE = "\x1b[K";
+const CLEAR_BELOW = "\x1b[J";
+
+/** Lines of the last painted frame chunk (a chunk starting with cursor home). */
+function frameLinesOf(chunk: string): string[] {
+  if (!chunk.startsWith("\x1b[H")) return [];
+  let body = chunk.slice(3);
+  if (body.endsWith(CLEAR_BELOW)) body = body.slice(0, -CLEAR_BELOW.length);
+  if (body.length === 0) return [];
+  return body.split("\r\n").map((l) => (l.endsWith(CLEAR_LINE) ? l.slice(0, -CLEAR_LINE.length) : l));
+}
+
+interface AppHandle {
+  input: FakeInput;
+  chunks: string[];
+  output(): string;
+  lastFrameText(): string;
+  resize(columns: number, rows: number): void;
+  done: boolean;
+  promise: Promise<void>;
+  quit(): Promise<void>;
+}
+
+const apps: AppHandle[] = [];
+
+afterEach(async () => {
+  for (const app of apps) {
+    if (!app.done) {
+      app.input.emitData("\x1b");
+      app.input.emitData("q");
+      try { await app.promise; } catch { /* ignore */ }
+    }
+  }
+  apps.length = 0;
+});
+
+function startApp(
+  repo: string,
+  mgr: JobManager,
+  opts: { size?: { columns: number; rows: number }; intervalMs?: number; color?: boolean } = {},
+): AppHandle {
+  const input = new FakeInput(true);
+  const chunks: string[] = [];
+  let resizeCb: (() => void) | undefined;
+  const dims = opts.size ?? { columns: 100, rows: 24 };
+  let dimState = { ...dims };
+  const io: WatchIO = {
+    write: (s: string) => { chunks.push(s); },
+    isTTY: true,
+    columns: dimState.columns,
+    input,
+    size: () => ({ columns: dimState.columns, rows: dimState.rows }),
+    onResize: (cb: () => void) => {
+      resizeCb = cb;
+      return () => { if (resizeCb === cb) resizeCb = undefined; };
+    },
+  };
+  const promise = runWatchApp(repo, mgr, io, {
+    all: false,
+    color: opts.color === true,
+    intervalMs: opts.intervalMs ?? 1000,
+  });
+  const handle: AppHandle = {
+    input,
+    chunks,
+    output: () => chunks.join(""),
+    lastFrameText: () => visible(frameLinesOf(chunks[chunks.length - 1] ?? "").join("\n")),
+    resize: (columns: number, rows: number) => {
+      dimState = { columns, rows };
+      resizeCb?.();
+    },
+    done: false,
+    promise,
+    quit: async () => {
+      input.emitData("\x1b");
+      input.emitData("q");
+      await promise;
+    },
+  };
+  void promise.then(() => { handle.done = true; }, () => { handle.done = true; });
+  apps.push(handle);
+  return handle;
+}
+
+describe("runWatchApp", () => {
+  it("opens the selected job on enter and returns on escape", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a1f3");
+    writeJob(
+      repo, job,
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "hello from helper" }] } }) + "\n",
+    );
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("a1f3");
+    expect(app.lastFrameText()).toContain("enter open");
+
+    app.input.emitData("\r");
+    const view = app.lastFrameText();
+    expect(view).toContain("← a1f3");
+    expect(view).toContain("hello from helper");
+
+    app.input.emitData("\x1b");
+    const list = app.lastFrameText();
+    expect(list).toContain("enter open");
+    expect(list).not.toContain("← a1f3");
+
+    await app.quit();
+  });
+
+  it("sends typed text as a user message", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "bb01");
+    const dir = writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r");
+    expect(app.lastFrameText()).toContain("← bb01");
+
+    app.input.emitData("hi");
+    app.input.emitData("\r");
+    await waitFor(() => listMessages(dir).length === 1);
+    const m = listMessages(dir)[0];
+    expect(m.from).toBe("user");
+    expect(m.text).toBe("hi");
+    expect(m.state).toBe("queued");
+
+    await app.quit();
+  });
+
+  it("keeps a multi-byte character split across input chunks", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "bb02");
+    const dir = writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r");
+    const bytes = Buffer.from("é", "utf8");
+    app.input.emitData(bytes.subarray(0, 1));
+    app.input.emitData(bytes.subarray(1));
+    app.input.emitData("\r");
+    await waitFor(() => listMessages(dir).length === 1);
+    expect(listMessages(dir)[0].text).toBe("é");
+    await app.quit();
+  });
+
+  it("stops a running job after x x and warns about dependents", async () => {
+    const repo = makeRepo();
+    const running = makeJob(repo, "aaaa");
+    const dependent = makeJob(repo, "bbbb", {
+      state: "queued",
+      startedAt: undefined,
+      lastActivityAt: undefined,
+      createdAt: new Date().toISOString(),
+      dependsOn: [running.id],
+    });
+    writeJob(repo, running);
+    writeJob(repo, dependent);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("aaaa");
+
+    app.input.emitData("x");
+    const confirm = app.lastFrameText();
+    expect(confirm).toContain("press x again to stop aaaa");
+    expect(confirm).toContain("(1 waiting jobs will fail)");
+    expect(readJobState(repo, running.id)).toBe("running");
+
+    app.input.emitData("x");
+    expect(readJobState(repo, running.id)).toBe("cancelled");
+    expect(readJobState(repo, dependent.id)).toBe("queued");
+    await app.quit();
+  });
+
+  it("say already finished when stopping a finished job", async () => {
+    const repo = makeRepo();
+    const done = makeJob(repo, "d001", {
+      state: "done",
+      createdAt: new Date().toISOString(),
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+    });
+    writeJob(repo, done);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("x");
+    app.input.emitData("x");
+    expect(app.lastFrameText()).toContain("already finished");
+    expect(readJobState(repo, done.id)).toBe("done");
+    await app.quit();
+  });
+
+  it("restores the terminal on quit", async () => {
+    const repo = makeRepo();
+    writeJob(repo, makeJob(repo, "c001"));
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.output()).toContain("\x1b[?1049h");
+    expect(app.output()).toContain("\x1b[?2004h");
+    expect(app.output()).toContain("\x1b[?25l");
+
+    app.input.emitData("q");
+    await app.promise;
+
+    const out = app.output();
+    expect(out).toContain("\x1b[?2004l");
+    expect(out).toContain("\x1b[?25h");
+    expect(out.endsWith("\x1b[?1049l")).toBe(true);
+    expect(app.input.raw).toEqual([true, false]);
+    expect(app.input.listenerCount()).toBe(0);
+    expect(app.input.paused).toBeGreaterThan(0);
+  });
+
+  it("redraws to the new size on resize", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "e001", { task: "a task long enough to wrap in a narrow terminal width" });
+    writeJob(
+      repo, job,
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "body text here" }] } }) + "\n",
+    );
+    const app = startApp(repo, new JobManager(repo), { size: { columns: 80, rows: 24 } });
+    app.input.emitData("\r");
+    expect(app.lastFrameText()).toContain("← e001");
+
+    app.resize(20, 5);
+    const lines = frameLinesOf(app.chunks[app.chunks.length - 1]);
+    expect(lines).toHaveLength(5);
+    for (const line of lines) {
+      expect(displayWidth(visible(line))).toBeLessThanOrEqual(20);
+    }
+    const text = lines.map(visible).join("\n");
+    expect(text).toContain("←");
+    expect(text).toContain("› ");
+    await app.quit();
+  });
+
+  it("never ticks: a queued job stays queued while watch runs", async () => {
+    const repo = makeRepo();
+    const queued = makeJob(repo, "cccc", {
+      state: "queued",
+      createdAt: new Date().toISOString(),
+      startedAt: undefined,
+      lastActivityAt: undefined,
+    });
+    writeJob(repo, queued);
+    const mgr = new JobManager(repo);
+    let ticked = false;
+    let statusCalled = false;
+    (mgr as unknown as Record<string, unknown>).tick = () => {
+      ticked = true;
+      throw new Error("tick must not be called");
+    };
+    (mgr as unknown as Record<string, unknown>).status = () => {
+      statusCalled = true;
+      throw new Error("status must not be called");
+    };
+    const app = startApp(repo, mgr, { intervalMs: 10 });
+    await sleep(60);
+    expect(readJobState(repo, queued.id)).toBe("queued");
+    expect(existsSync(queued.worktree)).toBe(false);
+    expect(ticked).toBe(false);
+    expect(statusCalled).toBe(false);
+    await app.quit();
+  });
+
+  it("keeps the opened view when the job ages out, returning only when the record is gone", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "f001");
+    writeJob(
+      repo, job,
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "still here" }] } }) + "\n",
+    );
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r");
+    expect(app.lastFrameText()).toContain("← f001");
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("← f001");
+    expect(app.lastFrameText()).toContain("still here");
+
+    rmSync(join(jobsDir(repo), job.id), { recursive: true, force: true });
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("Waiting for jobs");
+    await app.quit();
+  });
+
+  it("turns a send that throws into a notice instead of crashing", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "f002");
+    writeJob(repo, job);
+    const fakeMgr = {
+      listJobs: () => [job],
+      message: () => Promise.reject(new Error("restart refused")),
+      cancel: () => job,
+      startIfFree: () => false,
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const app = startApp(repo, fakeMgr);
+    app.input.emitData("\r");
+    app.input.emitData("hi");
+    app.input.emitData("\r");
+    await waitFor(() => app.lastFrameText().includes("restart refused"));
+    expect(app.lastFrameText()).toContain("restart refused");
+    await app.quit();
+  });
+
+  it("restores the terminal first, then waits for a pending send on quit", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "f003");
+    writeJob(repo, job);
+    let resolveMessage!: (r: MessageResult) => void;
+    const calls: { id: string; from: string; text: string }[] = [];
+    const fakeMgr = {
+      listJobs: () => [job],
+      message: (id: string, from: string, text: string) => {
+        calls.push({ id, from, text });
+        return new Promise<MessageResult>((resolve) => { resolveMessage = resolve; });
+      },
+      cancel: () => job,
+      startIfFree: () => false,
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const app = startApp(repo, fakeMgr);
+    app.input.emitData("\r");
+    app.input.emitData("hi");
+    app.input.emitData("\r");
+    expect(calls).toEqual([{ id: job.id, from: "user", text: "hi" }]);
+
+    app.input.emitData("\x1b");
+    app.input.emitData("q");
+    await sleep(20);
+    expect(app.done).toBe(false);
+    const restoredAt = app.output().lastIndexOf("\x1b[?1049l");
+    expect(restoredAt).toBeGreaterThanOrEqual(0);
+    const afterRestore = visible(app.output().slice(restoredAt + "\x1b[?1049l".length));
+    expect(afterRestore).toContain("waiting");
+    expect(afterRestore).toContain("pending");
+
+    resolveMessage({ ok: true, messageId: "m1", state: "running", delivery: "queued" });
+    await app.promise;
+    expect(app.done).toBe(true);
+  });
+});
+
+describe("watchCmd without interactive input", () => {
+  it("prints the plain frame", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a2f3");
+    writeJob(repo, job);
+    const chunks: string[] = [];
+    const io: WatchIO = {
+      write: (s: string) => { chunks.push(s); },
+      isTTY: false,
+      columns: 100,
+      input: new FakeInput(false),
+    };
+    await watchCmd(repo, { interval: 10 }, io);
+    expect(chunks).toHaveLength(1);
+    const output = chunks[0];
+    expect(output).toContain("a2f3");
+    expect(output).not.toMatch(/\x1b\[/);
+    expect(output.endsWith("\n")).toBe(true);
+  });
+});

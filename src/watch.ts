@@ -6,6 +6,7 @@ import {
   DEFAULT_STALL_MINUTES, JobManager, jobsDir, stallReferenceTime, stallTimeoutMs, type Job, type JobState,
 } from "./jobs.js";
 import { cleanText, displayWidth, padRight, truncate } from "./text.js";
+import { runWatchApp } from "./watch-app.js";
 
 const RECENT_FINISHED_MS = 10 * 60_000;
 const ROLE_WIDTH = 8;
@@ -74,11 +75,25 @@ export interface WatchOptions {
   once?: boolean;
 }
 
+export interface WatchInputStream {
+  isTTY?: boolean;
+  setRawMode(v: boolean): void;
+  on(e: "data", cb: (d: Buffer | string) => void): void;
+  off(e: "data", cb: (d: Buffer | string) => void): void;
+  resume(): void;
+  pause(): void;
+}
+
 export interface WatchIO {
   write(s: string): void;
   isTTY: boolean;
   columns: number;
   signal?: AbortSignal;
+  input?: WatchInputStream;
+  /** Current terminal size; read on every redraw when present. */
+  size?(): { columns: number; rows: number };
+  /** Subscribe to resize events; returns an unsubscribe function. */
+  onResize?(cb: () => void): () => void;
 }
 
 function parseMs(iso: string | undefined): number | undefined {
@@ -389,6 +404,15 @@ function defaultIO(): WatchIO {
     write: (s: string) => { process.stdout.write(s); },
     isTTY: Boolean(process.stdout.isTTY),
     columns: process.stdout.columns ?? 80,
+    input: process.stdin as unknown as WatchInputStream,
+    size: () => ({
+      columns: process.stdout.columns ?? 80,
+      rows: process.stdout.rows ?? 24,
+    }),
+    onResize: (cb: () => void) => {
+      process.stdout.on("resize", cb);
+      return () => { process.stdout.off("resize", cb); };
+    },
   };
 }
 
@@ -448,6 +472,11 @@ export async function watchCmd(
   const color = !process.env.NO_COLOR;
   const rawInterval = typeof opts.interval === "number" && Number.isFinite(opts.interval) ? opts.interval : 1000;
   const intervalMs = Math.max(10, Math.floor(rawInterval));
+
+  if (out.input?.isTTY && !once) {
+    await runWatchApp(root, mgr, out, { all, color, intervalMs });
+    return;
+  }
 
   let stopped = false;
   let interrupted = false;
