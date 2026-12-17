@@ -99,6 +99,8 @@ export function buildHelperLaunch(input: {
   roleInstructions?: string;
   /** Reasoning effort passed as --effort; unset leaves Claude Code's default. */
   effort?: Effort;
+  /** False disables thinking through CLAUDE_CODE_EXTRA_BODY; true or unset leaves the environment alone. */
+  thinking?: boolean;
   /** Resume this Claude Code session instead of starting a fresh one. */
   resumeSessionId?: string;
 }): HelperLaunch {
@@ -126,6 +128,19 @@ export function buildHelperLaunch(input: {
     env[k] = v;
   }
   env.HARNESS_WORKTREE = worktree;
+  if (input.thinking === false) {
+    let body: Record<string, unknown> = {};
+    const inherited = input.env.CLAUDE_CODE_EXTRA_BODY;
+    if (inherited !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(inherited);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      } catch { /* unset or non-JSON: start from just the thinking key */ }
+    }
+    env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify({ ...body, thinking: { type: "disabled" } });
+  }
 
   let baseUrl: string | undefined;
   if (profile.backend !== "anthropic") {

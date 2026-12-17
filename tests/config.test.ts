@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML } from "../src/config.js";
+import { loadConfig, resolveEffort, resolveRole, resolveThinking, EFFORT_LEVELS, DEFAULT_CONFIG_YAML } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 
 let repo: string;
@@ -97,6 +97,28 @@ describe("loadConfig", () => {
     expect(resolveEffort(undefined, { effort: "medium" })).toBe("medium");
     expect(resolveEffort({}, {})).toBeUndefined();
     expect(resolveEffort(undefined, undefined)).toBeUndefined();
+  });
+
+  it("parses thinking on profiles and roles and rejects non-booleans", () => {
+    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    thinking: false")
+      .replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, thinking: true }"));
+    const cfg = loadConfig(repo);
+    expect(cfg.profiles["go-deepseek"].thinking).toBe(false);
+    expect(cfg.roles.coder.thinking).toBe(true);
+    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    thinking: 'no'"));
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    write(DEFAULT_CONFIG_YAML.replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, thinking: 1 }"));
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    expect(DEFAULT_CONFIG_YAML).toContain("thinking");
+  });
+
+  it("resolveThinking prefers the role's thinking, then the profile's", () => {
+    expect(resolveThinking({ thinking: false }, { thinking: true })).toBe(false);
+    expect(resolveThinking({ thinking: true }, { thinking: false })).toBe(true);
+    expect(resolveThinking({}, { thinking: false })).toBe(false);
+    expect(resolveThinking(undefined, { thinking: true })).toBe(true);
+    expect(resolveThinking({}, {})).toBeUndefined();
+    expect(resolveThinking(undefined, undefined)).toBeUndefined();
   });
 
   it("role pointing to unknown profile", () => {

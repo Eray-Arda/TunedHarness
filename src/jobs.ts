@@ -5,7 +5,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { loadConfig, resolveEffort, resolveRole, roleFindings, type Effort } from "./config.js";
+import { loadConfig, resolveEffort, resolveRole, resolveThinking, roleFindings, type Effort } from "./config.js";
 import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
@@ -563,6 +563,7 @@ export class JobManager {
       findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
       effort,
+      thinking: resolveThinking(cfg.roles[i.role], profile),
     });
 
     const dependsOnMode = this.validateDependsOnMode(i.dependsOnMode, i.dependsOn);
@@ -640,6 +641,7 @@ export class JobManager {
             findings: roleFindings(cfg.roles[job.role]),
             roleInstructions: cfg.roles[job.role].instructions,
             effort: resolveEffort(cfg.roles[job.role], profile),
+            thinking: resolveThinking(cfg.roles[job.role], profile),
             resumeSessionId: job.sessionId,
           });
         },
