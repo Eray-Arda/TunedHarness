@@ -7,6 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
+import { stripFindingsBlock } from "./findings.js";
 import { readCurrentActivity } from "./activity.js";
 import { repoRootOf } from "./git.js";
 import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
@@ -16,6 +17,10 @@ import { getMode } from "./state.js";
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
 const TASK_PREVIEW_CHARS = 80;
+
+function taskPreview(task: string): string {
+  return task.length > TASK_PREVIEW_CHARS ? task.slice(0, TASK_PREVIEW_CHARS) : task;
+}
 
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
 const LOADED_MODULES = [
@@ -57,7 +62,7 @@ export function compactJob(
     blockedBy: blockedBy.length > 0 ? blockedBy : undefined,
     queuePosition,
     reverted: job.revertedAt ? true : undefined,
-    task: job.task.length > TASK_PREVIEW_CHARS ? job.task.slice(0, TASK_PREVIEW_CHARS) : job.task,
+    task: taskPreview(job.task),
     ...(messages && messages.length > 0 ? { messages } : {}),
   };
 }
@@ -299,6 +304,7 @@ export function createServer(
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
         "For a job with `dependsOn`, diffStat/commits/diffCommand cover only its own work and the dependencies' commits are listed as `inheritedCommits`; a branch that has since merged newer main history is measured from the merge-base, so it shows only its own work. " +
         "For a findings-enabled role (read-only roles by default) it also returns top-level `findings` ({verdict, items: [{severity, title, file?, line?, detail, suggestion?}], truncated?}) or `findingsError` when the helper's final message had no parseable findings block; a read-only role returns `readOnly: true` and a `note` (no commits expected). " +
+        "`job.task` is cut to the same short preview as `status`/`wait`, and when `findings` are returned `job.summary` omits the duplicated fenced json findings block. " +
         "READ the actual changes with `diff` before calling `merge`; never merge on the summary alone. A failed job reports its error here. " +
         "When messages were sent to the job, `job.messages` lists them ([{from, label, text}], text cut to 200 chars).",
       inputSchema: { jobId: z.string().describe("Job id.") },
@@ -306,7 +312,18 @@ export function createServer(
     runWith(async (a: { jobId: string }) => {
       const r = jobs.result(a.jobId);
       const messages = messageViews(r.job);
-      return messages.length > 0 ? { ...r, job: { ...r.job, messages } } : r;
+      const summary = r.findings !== undefined && r.job.summary !== undefined
+        ? stripFindingsBlock(r.job.summary)
+        : r.job.summary;
+      return {
+        ...r,
+        job: {
+          ...r.job,
+          task: taskPreview(r.job.task),
+          ...(summary !== undefined ? { summary } : {}),
+          ...(messages.length > 0 ? { messages } : {}),
+        },
+      };
     }),
   );
 

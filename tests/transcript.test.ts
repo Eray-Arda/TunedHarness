@@ -243,6 +243,38 @@ describe("peekPage", () => {
     expect(p.text).toBe("abcd");
     expect(p.earlier).toBe(0);
   });
+
+  it("keeps the end of the next older entry when enough budget remains", () => {
+    const dir = tmp();
+    const lines = Array.from({ length: 15 }, (_, i) => `line-${i}-` + "x".repeat(88));
+    lines[14] = "line-14-LAST-MARK";
+    const oldText = lines.join("\n");
+    const stream =
+      assistant([{ type: "text", text: "ancient entry" }]) +
+      assistant([{ type: "text", text: oldText }]) +
+      assistant([{ type: "text", text: "newest" }]);
+    writeFileSync(join(dir, "stream.jsonl"), stream);
+    const p = peekPage(dir, "running", { maxChars: 500 });
+    expect(p.text.startsWith("…(cut) ")).toBe(true);
+    expect(p.text.endsWith("\nnewest")).toBe(true);
+    expect(p.text).toContain("line-14-LAST-MARK");
+    expect(p.text).toHaveLength(500);
+    expect(p.earlier).toBe(1);
+    expect(p.cursor).toBe(Buffer.byteLength(stream));
+  });
+
+  it("leaves out the next older entry when less than 200 characters remain", () => {
+    const dir = tmp();
+    writeFileSync(
+      join(dir, "stream.jsonl"),
+      assistant([{ type: "text", text: "o".repeat(60) }]) +
+        assistant([{ type: "text", text: "newest" }]),
+    );
+    const p = peekPage(dir, "running", { maxChars: 50 });
+    expect(p.text).toBe("newest");
+    expect(p.text).not.toContain("…(cut)");
+    expect(p.earlier).toBe(1);
+  });
 });
 
 describe("transcript review fixes", () => {

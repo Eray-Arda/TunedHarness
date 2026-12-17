@@ -10,6 +10,9 @@ export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
 export const PEEK_MAX_CHARS = 8000;
 /** Width used when `peekPage` formats entries. */
 const PEEK_WIDTH = 120;
+/** Minimum budget left before `peekPage` appends the cut end of the next older entry. */
+const PEEK_CUT_MIN_CHARS = 200;
+const PEEK_CUT_MARKER = "…(cut) ";
 
 export type Entry = { end: number } & (
   | { kind: "text"; text: string }
@@ -347,7 +350,20 @@ export function peekPage(
   for (let i = entries.length - 1; i >= 0; i--) {
     const t = texts[i];
     const add = t.length + (chosen.length > 0 ? 1 : 0);
-    if (chosen.length > 0 && total + add > maxChars) break;
+    if (chosen.length > 0 && total + add > maxChars) {
+      // Keep the end of the next older entry when enough budget remains to be useful.
+      const budget = maxChars - total - 1;
+      if (budget >= PEEK_CUT_MIN_CHARS) {
+        let start = t.length - (budget - PEEK_CUT_MARKER.length);
+        const code = t.charCodeAt(start);
+        if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+        const cut = PEEK_CUT_MARKER + t.slice(start);
+        chosen.unshift(cut);
+        total += cut.length + 1;
+        count += 1;
+      }
+      break;
+    }
     chosen.unshift(t);
     total += add;
     count += 1;
