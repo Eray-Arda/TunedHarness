@@ -5,7 +5,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { loadConfig, resolveEffort, resolveRole, resolveThinking, roleFindings, type Effort } from "./config.js";
+import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, type Effort } from "./config.js";
 import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
@@ -34,7 +34,7 @@ export interface Job {
   baseRef: string;
   /** Model of the profile this job was dispatched with. */
   model?: string;
-  /** Effective helper effort (role effort, else profile effort) this job was dispatched with; absent when unset. */
+  /** Effective helper effort this job runs at ("high" or "max"); absent on old job records and resolved from config. */
   effort?: Effort;
   /**
    * HEAD right after the dependency branches were merged in (or the branch was brought up to the
@@ -156,15 +156,23 @@ export type RevertResult =
 
 const JOB_STATES: JobState[] = ["queued", "running", "done", "failed", "cancelled", "merged"];
 
+function assertEffort(value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value !== "string" || !(EFFORT_LEVELS as readonly string[]).includes(value)) {
+    throw new HarnessError("BAD_ARGS", `effort must be 'high' or 'max'; got '${String(value)}'.`);
+  }
+}
+
 /** State counts, token sums and the sum of known costs over `jobs` (costUsd omitted when none is known). */
 /** Patch that requeues a finished or stopped job as a resumed run (shared by followUp and message restarts). */
-export function resumePatch(job: Job, o: { instruction?: string }): Partial<Job> {
+export function resumePatch(job: Job, o: { instruction?: string; effort?: Effort }): Partial<Job> {
   const instruction = o.instruction;
   return {
     state: "queued",
     ...(instruction !== undefined
       ? { task: instruction, taskHistory: [...(job.taskHistory ?? []), job.task] }
       : {}),
+    ...(o.effort !== undefined ? { effort: o.effort } : {}),
     runCount: (job.runCount ?? 1) + 1,
     followUp: true,
     messageRestart: instruction === undefined ? true : undefined,
@@ -548,13 +556,14 @@ export class JobManager {
   }
 
   async dispatch(i: {
-    role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
+    role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged"; effort?: Effort;
   }): Promise<{
     jobId: string; state: JobState; queuePosition?: number; blockedBy?: string[]; error?: string;
   }> {
+    assertEffort(i.effort);
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
-    const effort = resolveEffort(cfg.roles[i.role], profile);
+    const effort = resolveEffort(cfg.roles[i.role], profile, i.effort);
     // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
     // the runner rebuilds it from its own inherited environment, so no token touches disk.
     buildHelperLaunch({
@@ -563,7 +572,6 @@ export class JobManager {
       findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
       effort,
-      thinking: resolveThinking(cfg.roles[i.role], profile),
     });
 
     const dependsOnMode = this.validateDependsOnMode(i.dependsOnMode, i.dependsOn);
@@ -586,7 +594,7 @@ export class JobManager {
     const wt = dependsOn.length > 0 ? planned : createWorktree(this.repoRoot, id, baseRef);
     const dir = this.dir(id);
     const job: Job = {
-      id, role: i.role, profileName, model: profile.model, ...(effort !== undefined ? { effort } : {}),
+      id, role: i.role, profileName, model: profile.model, effort,
       task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
@@ -619,7 +627,8 @@ export class JobManager {
     };
   }
 
-  async followUp(id: string, task: string): Promise<{ jobId: string; state: JobState }> {
+  async followUp(id: string, task: string, effort?: Effort): Promise<{ jobId: string; state: JobState }> {
+    assertEffort(effort);
     await this.withMergeLock(async () => {
       withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
         const job = this.get(id);
@@ -632,6 +641,7 @@ export class JobManager {
       });
       const outcome = await this.restartUnderMergeLock(id, {
         instruction: task,
+        ...(effort !== undefined ? { effort } : {}),
         validate: (job) => {
           const cfg = loadConfig(this.repoRoot);
           const { profileName, profile } = resolveRole(cfg, job.role);
@@ -640,8 +650,7 @@ export class JobManager {
             helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
             findings: roleFindings(cfg.roles[job.role]),
             roleInstructions: cfg.roles[job.role].instructions,
-            effort: resolveEffort(cfg.roles[job.role], profile),
-            thinking: resolveThinking(cfg.roles[job.role], profile),
+            effort: resolveEffort(cfg.roles[job.role], profile, effort ?? job.effort),
             resumeSessionId: job.sessionId,
           });
         },
@@ -960,7 +969,9 @@ export class JobManager {
    */
   private async restartUnderMergeLock(
     id: string,
-    o: { instruction?: string; message?: { from: MessageFrom; text: string }; validate?: (job: Job) => void },
+    o: {
+      instruction?: string; effort?: Effort; message?: { from: MessageFrom; text: string }; validate?: (job: Job) => void;
+    },
   ): Promise<RestartOutcome> {
     const jobsLock = join(jobsDir(this.repoRoot), ".lock");
     type Checked =
@@ -1027,7 +1038,11 @@ export class JobManager {
       };
     }
     withLockSync(jobsLock, () => {
-      patchJob(this.dir(id), (j) => resumePatch(j, o.instruction !== undefined ? { instruction: o.instruction } : {}));
+      patchJob(this.dir(id), (j) =>
+        resumePatch(j, {
+          ...(o.instruction !== undefined ? { instruction: o.instruction } : {}),
+          ...(o.effort !== undefined ? { effort: o.effort } : {}),
+        }));
     });
     return { kind: "ok", ...(messageId !== undefined ? { messageId } : {}) };
   }

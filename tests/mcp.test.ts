@@ -284,6 +284,81 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(r.data.commits.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("dispatch stores the effective effort on the job and passes --effort; default is high", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const d = await call(client, "dispatch", { role: "coder", task: "make a file" });
+    const jobId = d.data.jobId as string;
+    const w = await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(w.data.jobs[0].state).toBe("done");
+    const job = JSON.parse(readFileSync(join(repo, ".harness", "jobs", jobId, "job.json"), "utf8"));
+    expect(job.effort).toBe("high");
+    const argv = JSON.parse(readFileSync(join(process.env.FAKE_SIDE_DIR!, jobId, "argv.json"), "utf8"));
+    expect(argv[argv.indexOf("--effort") + 1]).toBe("high");
+    const bad = (await client.callTool({
+      name: "dispatch", arguments: { role: "coder", task: "x", effort: "low" },
+    })) as { isError?: boolean };
+    expect(bad.isError).toBe(true);
+  });
+
+  it("dispatch effort precedence: tool effort over role effort over profile effort over high", async () => {
+    const repo = makeRepo();
+    writeFileSync(
+      join(repo, ".harness", "config.yaml"),
+      "roles:\n  coder: { profile: go, effort: high }\nprofiles:\n  go: { backend: opencode-go, model: m1, effort: max }\n",
+    );
+    const client = await connect(repo);
+    const d1 = await call(client, "dispatch", { role: "coder", task: "a" });
+    const d2 = await call(client, "dispatch", { role: "coder", task: "b", effort: "max" });
+    for (const [d, expected] of [[d1, "high"], [d2, "max"]] as const) {
+      const jobId = d.data.jobId as string;
+      const w = await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+      expect(w.data.jobs[0].state).toBe("done");
+      const job = JSON.parse(readFileSync(join(repo, ".harness", "jobs", jobId, "job.json"), "utf8"));
+      expect(job.effort).toBe(expected);
+      const argv = JSON.parse(readFileSync(join(process.env.FAKE_SIDE_DIR!, jobId, "argv.json"), "utf8"));
+      expect(argv[argv.indexOf("--effort") + 1]).toBe(expected);
+    }
+  });
+
+  it("followUp keeps the job's effort when omitted and replaces it when given", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const d = await call(client, "dispatch", { role: "coder", task: "first", effort: "max" });
+    const jobId = d.data.jobId as string;
+    await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    const jobFile = join(repo, ".harness", "jobs", jobId, "job.json");
+    const argvFile = join(process.env.FAKE_SIDE_DIR!, jobId, "argv.json");
+    const readEffort = () => JSON.parse(readFileSync(jobFile, "utf8")).effort;
+    const argEffort = () => {
+      const argv = JSON.parse(readFileSync(argvFile, "utf8"));
+      return argv[argv.indexOf("--effort") + 1];
+    };
+    expect(readEffort()).toBe("max");
+
+    // Omitted => keeps the recorded effort.
+    await call(client, "followUp", { jobId, task: "second" });
+    await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(readEffort()).toBe("max");
+    expect(argEffort()).toBe("max");
+
+    // Given => replaces it for this and later runs.
+    await call(client, "followUp", { jobId, task: "third", effort: "high" });
+    await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(readEffort()).toBe("high");
+    expect(argEffort()).toBe("high");
+
+    await call(client, "followUp", { jobId, task: "fourth" });
+    await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(readEffort()).toBe("high");
+    expect(argEffort()).toBe("high");
+
+    const bad = (await client.callTool({
+      name: "followUp", arguments: { jobId, task: "x", effort: "medium" },
+    })) as { isError?: boolean };
+    expect(bad.isError).toBe(true);
+  });
+
   it("cancel returns a compact job", async () => {
     process.env.FAKE_MODE = "sleep";
     process.env.FAKE_SLEEP_SEC = "20";

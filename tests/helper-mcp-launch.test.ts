@@ -23,6 +23,7 @@ function build(
     prompt,
     env: { HARNESS_HOME: home, ...env } as NodeJS.ProcessEnv,
     ...extra,
+    effort: "high",
   });
 }
 const BASE_DISALLOWED = [

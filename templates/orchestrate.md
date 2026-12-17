@@ -24,6 +24,7 @@ You coordinate; helpers run in isolated git worktrees on branches `harness/<jobI
   `blockedBy` until you have merged A yourself, and starts from the current main HEAD instead of
   merging A's branch.
 - Do small things yourself. Dispatch only work that is large enough to be worth a helper.
+- Helpers run at effort high by default; use "max" for more demanding tasks (design, hard debugging, changes across many modules).
 - Give each helper a self-contained task: goal, relevant files, constraints, how to verify.
   Helpers do not see this conversation.
 - Helpers' shell commands have no network by default, so do not give them tasks that need it
