@@ -221,6 +221,7 @@ describe("findings config and preamble", () => {
     const launch = (opts: { readOnly?: boolean; findings?: boolean }) => buildHelperLaunch({
       profileName: "p", profile, worktree: "/wt/x", prompt: "review it",
       env: { HARNESS_HOME: home, OPENCODE_API_KEY: "k" } as NodeJS.ProcessEnv,
+      effort: "high",
       ...opts,
     });
     const ro = launch({ readOnly: true });

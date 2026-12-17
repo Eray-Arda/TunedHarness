@@ -203,6 +203,7 @@ describe("config and launch hardening", () => {
       worktree: "/wt",
       prompt: "do it",
       env: { HARNESS_HOME: home, OPENCODE_API_KEY: "k", BRAVE_API_KEY: "test-key-123" } as NodeJS.ProcessEnv,
+      effort: "high",
       helper: {
         timeoutMinutes: 30,
         stallMinutes: 15,

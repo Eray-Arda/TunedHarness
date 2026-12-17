@@ -135,11 +135,15 @@ export function createServer(
         "B stays queued until A is done, then starts with A's commits merged into its branch; `result` and `diff` for B show only B's own work, so review A through A's own job. " +
         "Set `dependsOnMode: 'merged'` when the dependent must build on what is really on the main branch: you must `merge` the dependencies yourself, the dependent stays queued (and listed in `blockedBy`) meanwhile, and it then starts from the current main HEAD. " +
         "Dependent jobs run sequentially, so leave `dependsOn` out for independent work. " +
-        "The reply carries `queuePosition` (1 = starts next) when the job is queued, or `blockedBy` (the dependencies it waits on).",
+        "The reply carries `queuePosition` (1 = starts next) when the job is queued, or `blockedBy` (the dependencies it waits on). " +
+        "Helpers run at effort high by default; use \"max\" for more demanding tasks (design, hard debugging, changes across many modules).",
       inputSchema: {
         role: z.string().describe("Role name from .harness/config.yaml, e.g. 'coder'."),
         task: z.string().describe("Complete, self-contained instructions for the helper."),
         baseRef: z.string().optional().describe("Git ref to branch the worktree from. Default HEAD."),
+        effort: z.enum(["high", "max"]).optional().describe(
+          "Helper reasoning effort: 'high' or 'max'. Omit to use the role's effort, else the profile's, else 'high'.",
+        ),
         dependsOn: z.array(z.string()).max(5).optional().describe(
           "Up to 5 job ids (not failed or cancelled) whose work this job needs. It waits for them to be done, " +
           "then their branches are merged into its own before it starts; if one fails or is cancelled, this job fails.",
@@ -154,6 +158,7 @@ export function createServer(
     },
     runWith(async (a: {
       role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
+      effort?: "high" | "max";
     }) => jobs.dispatch(a)),
   );
 
@@ -164,13 +169,17 @@ export function createServer(
         "Continue a done or failed job by resuming (--resume) its helper session in the same worktree and branch; faster and cheaper " +
         "than a fresh helper because the model keeps its context. Use this to fix review feedback or a failed verification gate. " +
         "Only works when the job recorded a session id and its worktree still exists (not merged/cleaned). " +
-        "Next: call `wait`, then `result`; merge only after reading the updated diff.",
+        "Next: call `wait`, then `result`; merge only after reading the updated diff. " +
+        "Helpers run at effort high by default; use \"max\" for more demanding tasks (design, hard debugging, changes across many modules).",
       inputSchema: {
         jobId: z.string().describe("Job id of a done or failed job to resume."),
         task: z.string().describe("Follow-up instructions for the same helper session."),
+        effort: z.enum(["high", "max"]).optional().describe(
+          "Optional reasoning effort ('high' or 'max') for this and later runs; omit to keep the job's recorded effort.",
+        ),
       },
     },
-    runWith(async (a: { jobId: string; task: string }) => jobs.followUp(a.jobId, a.task)),
+    runWith(async (a: { jobId: string; task: string; effort?: "high" | "max" }) => jobs.followUp(a.jobId, a.task, a.effort)),
   );
 
   server.registerTool(

@@ -16,7 +16,7 @@ function build(
   env: Record<string, string>,
   prompt = "do it",
   name = "p1",
-  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string; effort?: any; thinking?: boolean } = {},
+  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string; effort?: any } = {},
 ) {
   return buildHelperLaunch({
     profileName: name,
@@ -25,6 +25,7 @@ function build(
     prompt,
     env: { HARNESS_HOME: home, ...env } as NodeJS.ProcessEnv,
     ...extra,
+    effort: extra.effort ?? "high",
   });
 }
 const BASE_DISALLOWED = [
@@ -136,10 +137,11 @@ describe("buildHelperLaunch", () => {
         ANTHROPIC_CUSTOM_HEADERS: "x-evil: 1",
         CLAUDE_CODE_USE_BEDROCK: "1",
         CLAUDE_CODE_USE_VERTEX: "1",
+        CLAUDE_CODE_EFFORT_LEVEL: "low",
         PATH: "/usr/bin",
       },
     );
-    for (const k of ["ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
+    for (const k of ["ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"])
       expect(l.env[k]).toBeUndefined();
     expect(l.env.PATH).toBe("/usr/bin");
     const s = settingsOf(l);
@@ -160,6 +162,12 @@ describe("buildHelperLaunch", () => {
     });
     for (const k of ["ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"])
       expect(l.env[k]).toBeUndefined();
+  });
+
+  it("scrubs inherited CLAUDE_CODE_EFFORT_LEVEL so it cannot override --effort", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k", CLAUDE_CODE_EFFORT_LEVEL: "low" }, "do it", "p1", { effort: "max" });
+    expect(l.env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
+    expect(l.args[l.args.indexOf("--effort") + 1]).toBe("max");
   });
 
   it("settings file is written atomically (no temp leftovers) with identical content on rewrite", () => {
@@ -251,8 +259,8 @@ describe("buildHelperLaunch", () => {
     expect(l.args).not.toContain("--max-turns");
   });
 
-  it("effort adds --effort with the configured value", () => {
-    for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+  it("effort always adds --effort with the configured value", () => {
+    for (const effort of ["high", "max"]) {
       const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { effort });
       const i = l.args.indexOf("--effort");
       expect(i).toBeGreaterThan(-1);
@@ -260,49 +268,15 @@ describe("buildHelperLaunch", () => {
     }
   });
 
-  it("unset effort omits --effort", () => {
+  it("unset effort defaults to high and still passes --effort", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" });
-    expect(l.args).not.toContain("--effort");
+    expect(l.args[l.args.indexOf("--effort") + 1]).toBe("high");
   });
 
   it("effort is passed on resume launches too", () => {
-    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { resumeSessionId: "sess-123", effort: "low" });
-    expect(l.args[l.args.indexOf("--effort") + 1]).toBe("low");
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { resumeSessionId: "sess-123", effort: "max" });
+    expect(l.args[l.args.indexOf("--effort") + 1]).toBe("max");
     expect(l.args[l.args.indexOf("--resume") + 1]).toBe("sess-123");
-  });
-
-  it("thinking: false disables thinking through CLAUDE_CODE_EXTRA_BODY", () => {
-    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { thinking: false });
-    expect(JSON.parse(l.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ thinking: { type: "disabled" } });
-    expect(settingsOf(l).json.env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined();
-  });
-
-  it("thinking: false merges an inherited JSON object and ignores invalid values", () => {
-    const l = build(goProfile, {
-      OPENCODE_API_KEY: "k",
-      CLAUDE_CODE_EXTRA_BODY: JSON.stringify({ top_k: 40, thinking: { type: "enabled" } }),
-    }, "do it", "p1", { thinking: false });
-    expect(JSON.parse(l.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ top_k: 40, thinking: { type: "disabled" } });
-    for (const bad of ["not json", "[1,2]", "null", '"str"', "42"]) {
-      const b = build(goProfile, { OPENCODE_API_KEY: "k", CLAUDE_CODE_EXTRA_BODY: bad }, "do it", "p1", { thinking: false });
-      expect(JSON.parse(b.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ thinking: { type: "disabled" } });
-    }
-  });
-
-  it("thinking: false applies on resume launches too", () => {
-    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { thinking: false, resumeSessionId: "sess-123" });
-    expect(JSON.parse(l.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ thinking: { type: "disabled" } });
-    expect(l.args[l.args.indexOf("--resume") + 1]).toBe("sess-123");
-  });
-
-  it("thinking: true or unset leaves CLAUDE_CODE_EXTRA_BODY exactly as inherited", () => {
-    const raw = '{"keep":{"a":1}}';
-    for (const thinking of [undefined, true]) {
-      const l = build(goProfile, { OPENCODE_API_KEY: "k", CLAUDE_CODE_EXTRA_BODY: raw }, "do it", "p1", { thinking });
-      expect(l.env.CLAUDE_CODE_EXTRA_BODY).toBe(raw);
-    }
-    const none = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { thinking: true });
-    expect(none.env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined();
   });
 
   it("readOnly adds write tools to disallowedTools and uses read-only preamble", () => {

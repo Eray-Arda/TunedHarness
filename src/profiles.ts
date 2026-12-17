@@ -97,10 +97,8 @@ export function buildHelperLaunch(input: {
   gitCommonDir?: string;
   /** Extra role-specific guidance appended to the preamble. */
   roleInstructions?: string;
-  /** Reasoning effort passed as --effort; unset leaves Claude Code's default. */
-  effort?: Effort;
-  /** False disables thinking through CLAUDE_CODE_EXTRA_BODY; true or unset leaves the environment alone. */
-  thinking?: boolean;
+  /** Effective reasoning effort always passed to the helper as --effort ("high" or "max"). */
+  effort: Effort;
   /** Resume this Claude Code session instead of starting a fresh one. */
   resumeSessionId?: string;
 }): HelperLaunch {
@@ -128,19 +126,6 @@ export function buildHelperLaunch(input: {
     env[k] = v;
   }
   env.HARNESS_WORKTREE = worktree;
-  if (input.thinking === false) {
-    let body: Record<string, unknown> = {};
-    const inherited = input.env.CLAUDE_CODE_EXTRA_BODY;
-    if (inherited !== undefined) {
-      try {
-        const parsed: unknown = JSON.parse(inherited);
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-          body = parsed as Record<string, unknown>;
-        }
-      } catch { /* unset or non-JSON: start from just the thinking key */ }
-    }
-    env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify({ ...body, thinking: { type: "disabled" } });
-  }
 
   let baseUrl: string | undefined;
   if (profile.backend !== "anthropic") {
@@ -273,9 +258,7 @@ export function buildHelperLaunch(input: {
   if (helper.maxBudgetUsd !== undefined) {
     args.push("--max-budget-usd", String(helper.maxBudgetUsd));
   }
-  if (input.effort !== undefined) {
-    args.push("--effort", input.effort);
-  }
+  args.push("--effort", input.effort);
   if (input.resumeSessionId) {
     args.push("--resume", input.resumeSessionId);
   }

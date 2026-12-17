@@ -2,7 +2,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, resolveEffort, resolveRole, resolveThinking, EFFORT_LEVELS, DEFAULT_CONFIG_YAML } from "../src/config.js";
+import {
+  loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES, isReservedMcpEnvName,
+} from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 
 let repo: string;
@@ -71,54 +73,42 @@ describe("loadConfig", () => {
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
 
-  it("parses effort on profiles and roles and rejects unknown values", () => {
+  it("parses effort on profiles and roles and rejects anything except high and max", () => {
+    expect([...EFFORT_LEVELS]).toEqual(["high", "max"]);
     write(DEFAULT_CONFIG_YAML + "\n");
-    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    effort: low")
-      .replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, effort: medium }"));
+    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    effort: max")
+      .replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, effort: high }"));
     const cfg = loadConfig(repo);
-    expect(cfg.profiles["go-deepseek"].effort).toBe("low");
-    expect(cfg.roles.coder.effort).toBe("medium");
+    expect(cfg.profiles["go-deepseek"].effort).toBe("max");
+    expect(cfg.roles.coder.effort).toBe("high");
     for (const effort of EFFORT_LEVELS) {
       write(`roles:\n  coder: { profile: p, effort: ${effort} }\nprofiles:\n  p: { backend: anthropic, model: m, effort: ${effort} }\n`);
       const c = loadConfig(repo);
       expect(c.roles.coder.effort).toBe(effort);
       expect(c.profiles.p.effort).toBe(effort);
     }
-    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    effort: turbo"));
-    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
-    write(DEFAULT_CONFIG_YAML.replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, effort: turbo }"));
-    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    for (const bad of ["low", "medium", "xhigh", "turbo"]) {
+      write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", `model: deepseek-v4.1-flash\n    effort: ${bad}`));
+      expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+      write(DEFAULT_CONFIG_YAML.replace("coder:    { profile: go-deepseek }", `coder:    { profile: go-deepseek, effort: ${bad} }`));
+      expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    }
     expect(DEFAULT_CONFIG_YAML).toContain("effort");
+    expect(DEFAULT_CONFIG_YAML).not.toContain("thinking");
   });
 
-  it("resolveEffort prefers the role's effort, then the profile's", () => {
-    expect(resolveEffort({ effort: "low" }, { effort: "max" })).toBe("low");
-    expect(resolveEffort({}, { effort: "high" })).toBe("high");
-    expect(resolveEffort(undefined, { effort: "medium" })).toBe("medium");
-    expect(resolveEffort({}, {})).toBeUndefined();
-    expect(resolveEffort(undefined, undefined)).toBeUndefined();
+  it("resolveEffort prefers the requested effort, then the role's, then the profile's, else high", () => {
+    expect(resolveEffort({ effort: "high" }, { effort: "max" }, "max")).toBe("max");
+    expect(resolveEffort({ effort: "high" }, { effort: "max" })).toBe("high");
+    expect(resolveEffort({}, { effort: "max" })).toBe("max");
+    expect(resolveEffort(undefined, { effort: "max" })).toBe("max");
+    expect(resolveEffort({}, {})).toBe("high");
+    expect(resolveEffort(undefined, undefined)).toBe("high");
   });
 
-  it("parses thinking on profiles and roles and rejects non-booleans", () => {
-    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    thinking: false")
-      .replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, thinking: true }"));
-    const cfg = loadConfig(repo);
-    expect(cfg.profiles["go-deepseek"].thinking).toBe(false);
-    expect(cfg.roles.coder.thinking).toBe(true);
-    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    thinking: 'no'"));
-    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
-    write(DEFAULT_CONFIG_YAML.replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, thinking: 1 }"));
-    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
-    expect(DEFAULT_CONFIG_YAML).toContain("thinking");
-  });
-
-  it("resolveThinking prefers the role's thinking, then the profile's", () => {
-    expect(resolveThinking({ thinking: false }, { thinking: true })).toBe(false);
-    expect(resolveThinking({ thinking: true }, { thinking: false })).toBe(true);
-    expect(resolveThinking({}, { thinking: false })).toBe(false);
-    expect(resolveThinking(undefined, { thinking: true })).toBe(true);
-    expect(resolveThinking({}, {})).toBeUndefined();
-    expect(resolveThinking(undefined, undefined)).toBeUndefined();
+  it("scrubs CLAUDE_CODE_EFFORT_LEVEL from inherited helper env and reserves it from MCP env", () => {
+    expect(SCRUBBED_ENV_NAMES).toContain("CLAUDE_CODE_EFFORT_LEVEL");
+    expect(isReservedMcpEnvName("CLAUDE_CODE_EFFORT_LEVEL")).toBe(true);
   });
 
   it("role pointing to unknown profile", () => {
