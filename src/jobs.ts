@@ -5,7 +5,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { loadConfig, resolveRole, roleFindings } from "./config.js";
+import { loadConfig, resolveEffort, resolveRole, roleFindings, type Effort } from "./config.js";
 import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
@@ -34,6 +34,8 @@ export interface Job {
   baseRef: string;
   /** Model of the profile this job was dispatched with. */
   model?: string;
+  /** Effective helper effort (role effort, else profile effort) this job was dispatched with; absent when unset. */
+  effort?: Effort;
   /**
    * HEAD right after the dependency branches were merged in (or the branch was brought up to the
    * current main HEAD in `merged` mode), just before the helper's first run.
@@ -552,6 +554,7 @@ export class JobManager {
   }> {
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
+    const effort = resolveEffort(cfg.roles[i.role], profile);
     // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
     // the runner rebuilds it from its own inherited environment, so no token touches disk.
     buildHelperLaunch({
@@ -559,6 +562,7 @@ export class JobManager {
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
       findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
+      effort,
     });
 
     const dependsOnMode = this.validateDependsOnMode(i.dependsOnMode, i.dependsOn);
@@ -581,7 +585,8 @@ export class JobManager {
     const wt = dependsOn.length > 0 ? planned : createWorktree(this.repoRoot, id, baseRef);
     const dir = this.dir(id);
     const job: Job = {
-      id, role: i.role, profileName, model: profile.model, task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
+      id, role: i.role, profileName, model: profile.model, ...(effort !== undefined ? { effort } : {}),
+      task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
       ...(dependsOn.length > 0 && dependsOnMode === "merged" ? { dependsOnMode } : {}),
@@ -634,6 +639,7 @@ export class JobManager {
             helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
             findings: roleFindings(cfg.roles[job.role]),
             roleInstructions: cfg.roles[job.role].instructions,
+            effort: resolveEffort(cfg.roles[job.role], profile),
             resumeSessionId: job.sessionId,
           });
         },

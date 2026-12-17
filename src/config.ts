@@ -6,6 +6,8 @@ import { HarnessError } from "./errors.js";
 
 export type Backend = "opencode-go" | "anthropic" | "custom";
 export type NotifyEvent = "done" | "failed" | "stalled";
+export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORT_LEVELS)[number];
 
 export interface NotifyConfig {
   /** Command run via `sh -c` when a job reaches a selected terminal event. */
@@ -21,11 +23,13 @@ export interface Profile {
   model: string;
   baseUrl?: string;
   tokenEnv?: string;
+  /** Claude Code reasoning effort (--effort); a role's effort overrides this. */
+  effort?: Effort;
 }
 
 export interface HarnessConfig {
   maxParallel: number;
-  roles: Record<string, { profile: string; readOnly?: boolean; findings?: boolean; instructions?: string }>;
+  roles: Record<string, { profile: string; readOnly?: boolean; findings?: boolean; instructions?: string; effort?: Effort }>;
   profiles: Record<string, Profile>;
   helper: {
     /** A helper still running after this many minutes is killed and marked failed. */
@@ -112,6 +116,7 @@ const profileSchema = z
     model: z.string().min(1),
     baseUrl: z.string().optional(),
     tokenEnv: z.string().optional(),
+    effort: z.enum(EFFORT_LEVELS).optional(),
   })
   .refine((p) => p.backend !== "custom" || (p.baseUrl && p.tokenEnv), {
     message: "backend 'custom' requires both baseUrl and tokenEnv",
@@ -125,6 +130,7 @@ const configSchema = z.object({
       readOnly: z.boolean().optional(),
       findings: z.boolean().optional(),
       instructions: z.string().optional(),
+      effort: z.enum(EFFORT_LEVELS).optional(),
     }))
     .default({}),
   helper: z
@@ -215,6 +221,14 @@ export function loadConfig(repoRoot: string): HarnessConfig {
   return cfg;
 }
 
+/** Effective helper effort: the role's effort, else the profile's, else unset. */
+export function resolveEffort(
+  role: { effort?: Effort } | undefined,
+  profile: { effort?: Effort } | undefined,
+): Effort | undefined {
+  return role?.effort ?? profile?.effort;
+}
+
 /** Structured findings are on by default for read-only roles and off for writable ones. */
 export function roleFindings(role: { readOnly?: boolean; findings?: boolean }): boolean {
   return role.findings ?? role.readOnly === true;
@@ -239,12 +253,14 @@ roles:                      # what the orchestrator asks for
   coder:    { profile: go-deepseek }
   explorer: { profile: go-deepseek, readOnly: true }
   reviewer: { profile: go-deepseek, readOnly: true }
-# roles also accept: instructions: "..." (extra helper guidance) and findings: true|false
-#   (structured JSON findings block; default: true for readOnly roles, false otherwise)
+# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
+#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
+#   and effort: low|medium|high|xhigh|max (overrides the profile's effort)
 profiles:                   # how a helper is run
   go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
     model: deepseek-v4.1-flash
+    # effort: low            # --effort low|medium|high|xhigh|max; role.effort overrides; unset uses Claude Code's default
 # helper:
 #   timeoutMinutes: 30      # kill a helper that runs longer
 #   stallMinutes: 15        # kill a helper that prints nothing for this long (hung process); long silent tool calls count

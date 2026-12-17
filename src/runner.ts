@@ -2,7 +2,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { loadConfig, resolveRole, roleFindings } from "./config.js";
+import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
 import { commitLeftovers, headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
 import { createDelivery } from "./delivery.js";
@@ -159,6 +159,7 @@ async function main(): Promise<void> {
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
       findings: roleFindings(cfg.roles[job.role]),
       roleInstructions: cfg.roles[job.role].instructions,
+      effort: resolveEffort(cfg.roles[job.role], profile),
       resumeSessionId: resumed ? job.sessionId : undefined,
     });
 

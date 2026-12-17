@@ -1,7 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, type HarnessConfig, type Profile } from "./config.js";
+import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
 
@@ -97,6 +97,8 @@ export function buildHelperLaunch(input: {
   gitCommonDir?: string;
   /** Extra role-specific guidance appended to the preamble. */
   roleInstructions?: string;
+  /** Reasoning effort passed as --effort; unset leaves Claude Code's default. */
+  effort?: Effort;
   /** Resume this Claude Code session instead of starting a fresh one. */
   resumeSessionId?: string;
 }): HelperLaunch {
@@ -255,6 +257,9 @@ export function buildHelperLaunch(input: {
   }
   if (helper.maxBudgetUsd !== undefined) {
     args.push("--max-budget-usd", String(helper.maxBudgetUsd));
+  }
+  if (input.effort !== undefined) {
+    args.push("--effort", input.effort);
   }
   if (input.resumeSessionId) {
     args.push("--resume", input.resumeSessionId);

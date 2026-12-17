@@ -16,7 +16,7 @@ function build(
   env: Record<string, string>,
   prompt = "do it",
   name = "p1",
-  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string } = {},
+  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string; effort?: any } = {},
 ) {
   return buildHelperLaunch({
     profileName: name,
@@ -249,6 +249,26 @@ describe("buildHelperLaunch", () => {
       helper: { timeoutMinutes: 30, allowedDomains: [], web: false },
     });
     expect(l.args).not.toContain("--max-turns");
+  });
+
+  it("effort adds --effort with the configured value", () => {
+    for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+      const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { effort });
+      const i = l.args.indexOf("--effort");
+      expect(i).toBeGreaterThan(-1);
+      expect(l.args[i + 1]).toBe(effort);
+    }
+  });
+
+  it("unset effort omits --effort", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" });
+    expect(l.args).not.toContain("--effort");
+  });
+
+  it("effort is passed on resume launches too", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { resumeSessionId: "sess-123", effort: "low" });
+    expect(l.args[l.args.indexOf("--effort") + 1]).toBe("low");
+    expect(l.args[l.args.indexOf("--resume") + 1]).toBe("sess-123");
   });
 
   it("readOnly adds write tools to disallowedTools and uses read-only preamble", () => {

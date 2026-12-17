@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, resolveRole, DEFAULT_CONFIG_YAML } from "../src/config.js";
+import { loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 
 let repo: string;
@@ -69,6 +69,34 @@ describe("loadConfig", () => {
     expect(loadConfig(repo).helper.stallMinutes).toBe(0.02);
     write(DEFAULT_CONFIG_YAML + "\nhelper:\n  stallMinutes: 0\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+  });
+
+  it("parses effort on profiles and roles and rejects unknown values", () => {
+    write(DEFAULT_CONFIG_YAML + "\n");
+    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    effort: low")
+      .replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, effort: medium }"));
+    const cfg = loadConfig(repo);
+    expect(cfg.profiles["go-deepseek"].effort).toBe("low");
+    expect(cfg.roles.coder.effort).toBe("medium");
+    for (const effort of EFFORT_LEVELS) {
+      write(`roles:\n  coder: { profile: p, effort: ${effort} }\nprofiles:\n  p: { backend: anthropic, model: m, effort: ${effort} }\n`);
+      const c = loadConfig(repo);
+      expect(c.roles.coder.effort).toBe(effort);
+      expect(c.profiles.p.effort).toBe(effort);
+    }
+    write(DEFAULT_CONFIG_YAML.replace("model: deepseek-v4.1-flash", "model: deepseek-v4.1-flash\n    effort: turbo"));
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    write(DEFAULT_CONFIG_YAML.replace("coder:    { profile: go-deepseek }", "coder:    { profile: go-deepseek, effort: turbo }"));
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    expect(DEFAULT_CONFIG_YAML).toContain("effort");
+  });
+
+  it("resolveEffort prefers the role's effort, then the profile's", () => {
+    expect(resolveEffort({ effort: "low" }, { effort: "max" })).toBe("low");
+    expect(resolveEffort({}, { effort: "high" })).toBe("high");
+    expect(resolveEffort(undefined, { effort: "medium" })).toBe("medium");
+    expect(resolveEffort({}, {})).toBeUndefined();
+    expect(resolveEffort(undefined, undefined)).toBeUndefined();
   });
 
   it("role pointing to unknown profile", () => {
