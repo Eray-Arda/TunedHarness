@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync,
+  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -84,6 +84,43 @@ describe("runVerification", () => {
     });
     expect(r.ok).toBe(false);
     expect(existsSync(outside)).toBe(false);
+  });
+
+  it("blocks reads of a sensitive file under HOME", async () => {
+    const fakeHome = dir("th-home-");
+    const secret = join(fakeHome, ".npmrc");
+    writeFileSync(secret, "TOP-SECRET-TOKEN\n");
+    const r = await runVerification({
+      command: `cat ${JSON.stringify(secret)}; echo done`,
+      cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+    });
+    expect(r.output).toContain("done");
+    expect(r.output).not.toContain("TOP-SECRET-TOKEN");
+  });
+
+  it.runIf(process.platform === "linux")("blocks reads of a symlinked sensitive directory", async () => {
+    const fakeHome = dir("th-home-");
+    const real = dir("th-dotfiles-");
+    writeFileSync(join(real, "id_rsa"), "TOP-SECRET-KEY\n");
+    symlinkSync(real, join(fakeHome, ".ssh"));
+    const r = await runVerification({
+      command: `cat ${JSON.stringify(join(fakeHome, ".ssh", "id_rsa"))} ${JSON.stringify(join(real, "id_rsa"))}; echo done`,
+      cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+    });
+    expect(r.output).toContain("done");
+    expect(r.output).not.toContain("TOP-SECRET-KEY");
+  });
+
+  it("blocks writes into a sensitive directory", async () => {
+    const fakeHome = dir("th-home-");
+    mkdirSync(join(fakeHome, ".ssh"));
+    const planted = join(fakeHome, ".ssh", "authorized_keys");
+    const r = await runVerification({
+      command: `echo nope > ${JSON.stringify(planted)}`,
+      cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+    });
+    expect(r.ok).toBe(false);
+    expect(existsSync(planted)).toBe(false);
   });
 
   it("blocks reads of sensitive paths under HOME", async () => {

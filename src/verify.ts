@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, mcpEnvNames, type HarnessConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
@@ -56,6 +56,25 @@ function darwinProfile(cwd: string, tempDir: string, home: string): string {
   return lines.join("\n");
 }
 
+/**
+ * bwrap arguments that hide the sensitive HOME paths: an empty read-only tmpfs over a directory,
+ * /dev/null over a file. Symlinks are resolved so the target is hidden too; absent paths are skipped
+ * (there is nothing to read, and bwrap cannot create a mount point on the read-only root).
+ */
+function linuxMasks(home: string): string[] {
+  return SENSITIVE_HOME_PATHS.flatMap((rel) => {
+    let path: string;
+    let isDir: boolean;
+    try {
+      path = realpathSync(resolve(home, rel));
+      isDir = statSync(path).isDirectory();
+    } catch {
+      return [];
+    }
+    return isDir ? ["--tmpfs", path, "--remount-ro", path] : ["--ro-bind", "/dev/null", path];
+  });
+}
+
 function commandForSandbox(command: string, cwd: string, tempDir: string, env: NodeJS.ProcessEnv): {
   bin: string;
   args: string[];
@@ -77,6 +96,8 @@ function commandForSandbox(command: string, cwd: string, tempDir: string, env: N
       args: [
         "--die-with-parent", "--unshare-net", "--proc", "/proc", "--dev", "/dev",
         "--ro-bind", "/", "/", "--bind", cwd, cwd, "--bind", tempDir, tempDir,
+        // After the writable binds, so that none of them can re-expose a hidden path.
+        ...linuxMasks(env.HOME || homedir()),
         "--chdir", cwd, "--", "/bin/sh", "-c", command,
       ],
     };

@@ -10,7 +10,7 @@ Full design: `docs/superpowers/specs/2026-12-15-tuned-harness-design.md`. Spike 
 
 ## Requirements
 
-Node >= 22, git, the `claude` CLI (helpers always run `claude -p`; Claude Code >= 2.1.314 is recommended for the file-confinement settings), and for the Codex host the `codex` CLI. An OpenCode Go key if you use the `opencode-go` backend.
+Node >= 22, git, the `claude` CLI (helpers always run `claude -p`; Claude Code >= 2.1.314 is recommended for the file-confinement settings), on Linux (including WSL) `bubblewrap` and `socat` (`sudo apt install bubblewrap socat`; helpers refuse to start without them), and for the Codex host the `codex` CLI. An OpenCode Go key if you use the `opencode-go` backend.
 
 ## Install
 
