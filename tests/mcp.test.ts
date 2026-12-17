@@ -220,7 +220,7 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(c.data.mode).toBe("supervised");
   });
 
-  it("status and wait return compact jobs; result returns the full job", async () => {
+  it("status and wait return compact jobs; result returns the full job with a task preview", async () => {
     const repo = makeRepo();
     const client = await connect(repo);
     const task = "x".repeat(200);
@@ -241,7 +241,7 @@ describe("mcp server", { timeout: 30_000 }, () => {
     checkCompact(s.data.jobs[0]);
 
     const r = await call(client, "result", { jobId: d.data.jobId });
-    expect(r.data.job.task).toBe(task);
+    expect(r.data.job.task).toBe(task.slice(0, 80));
     expect(r.data.job.summary).toBeTruthy();
     expect(r.data.commits.length).toBeGreaterThan(0);
   });

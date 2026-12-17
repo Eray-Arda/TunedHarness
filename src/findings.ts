@@ -36,10 +36,18 @@ const findingSchema = z.object({
 /** Only the last 512 KB of a message are scanned for findings fences. */
 const MAX_FENCE_SCAN_CHARS = 512 * 1024;
 
+interface FenceBlock {
+  value: unknown;
+  /** Offset of the opener line in the original text. */
+  start: number;
+  /** Offset just past the closing fence line (including its trailing newline when present). */
+  end: number;
+}
+
 interface FenceExtraction {
   sawOpener: boolean;
-  /** Values of blocks whose content parsed as JSON, in source order. */
-  values: unknown[];
+  /** Blocks whose content parsed as JSON, in source order. */
+  blocks: FenceBlock[];
   /** Error from the last opener that failed to produce a JSON value. */
   lastError: string | undefined;
 }
@@ -87,28 +95,33 @@ function couldBeJson(s: string, start: number, end: number): boolean {
  */
 function parseJsonFence(text: string): FenceExtraction {
   let tail = text;
+  let base = 0;
   if (text.length > MAX_FENCE_SCAN_CHARS) {
     const cut = text.length - MAX_FENCE_SCAN_CHARS;
     let start = cut;
     if (text.charCodeAt(cut - 1) !== 10) {
       const nl = text.indexOf("\n", cut);
       if (nl === -1) {
-        return { sawOpener: false, values: [], lastError: undefined };
+        return { sawOpener: false, blocks: [], lastError: undefined };
       }
       start = nl + 1;
     }
     tail = text.slice(start);
+    base = start;
   }
 
   const openRe = /^```json[ \t]*\r?\n/gim;
   const closeRe = /^```[ \t]*\r?$/gm;
 
+  const openStarts: number[] = [];
   const contentStarts: number[] = [];
   for (const open of tail.matchAll(openRe)) {
-    contentStarts.push((open.index ?? 0) + open[0].length);
+    const at = open.index ?? 0;
+    openStarts.push(at);
+    contentStarts.push(at + open[0].length);
   }
   if (contentStarts.length === 0) {
-    return { sawOpener: false, values: [], lastError: undefined };
+    return { sawOpener: false, blocks: [], lastError: undefined };
   }
 
   const closerStarts: number[] = [];
@@ -116,7 +129,7 @@ function parseJsonFence(text: string): FenceExtraction {
     closerStarts.push(close.index ?? 0);
   }
 
-  const values: unknown[] = [];
+  const blocks: FenceBlock[] = [];
   let lastError: string | undefined;
 
   for (let oi = 0; oi < contentStarts.length; oi++) {
@@ -134,7 +147,13 @@ function parseJsonFence(text: string): FenceExtraction {
           break;
         }
         try {
-          values.push(JSON.parse(tail.slice(contentStart, end)));
+          const value = JSON.parse(tail.slice(contentStart, end));
+          const nl = tail.indexOf("\n", end);
+          blocks.push({
+            value,
+            start: base + openStarts[oi],
+            end: nl === -1 ? text.length : base + nl + 1,
+          });
           parsed = true;
           break;
         } catch (e) {
@@ -154,14 +173,15 @@ function parseJsonFence(text: string): FenceExtraction {
       continue;
     }
     try {
-      values.push(JSON.parse(tail.slice(contentStart)));
+      const value = JSON.parse(tail.slice(contentStart));
+      blocks.push({ value, start: base + openStarts[oi], end: text.length });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       lastError = `${msg} (missing closing \`\`\` fence)`;
     }
   }
 
-  return { sawOpener: true, values, lastError };
+  return { sawOpener: true, blocks, lastError };
 }
 
 function normalizeSeverity(value: unknown): FindingSeverity {
@@ -208,14 +228,14 @@ export function parseFindings(text: string | undefined, structuredOutput?: unkno
         return { error: "no ```json findings block found in the final message" };
       }
       let foundPayload = false;
-      for (const candidate of extracted.values) {
-        if (payloadSchema.safeParse(candidate).success) {
-          source = candidate;
+      for (const candidate of extracted.blocks) {
+        if (payloadSchema.safeParse(candidate.value).success) {
+          source = candidate.value;
           foundPayload = true;
         }
       }
       if (!foundPayload) {
-        if (extracted.values.length > 0) {
+        if (extracted.blocks.length > 0) {
           return { error: "invalid findings block: expected an object with a findings array" };
         }
         return { error: `invalid findings JSON: ${extracted.lastError ?? "unexpected end of JSON input"}` };
@@ -262,4 +282,23 @@ export function parseFindings(text: string | undefined, structuredOutput?: unkno
   } catch (e) {
     return { error: `could not parse findings: ${e instanceof Error ? e.message : String(e)}` };
   }
+}
+
+/**
+ * Remove the fenced ```json block that `parseFindings` would use as the findings block (the last
+ * block whose content parses as an object with a `findings` array) from `text`, keeping the prose
+ * around it. Returns `text` unchanged when no such block exists.
+ */
+export function stripFindingsBlock(text: string): string {
+  const extracted = parseJsonFence(text);
+  let block: FenceBlock | undefined;
+  for (const b of extracted.blocks) {
+    if (payloadSchema.safeParse(b.value).success) block = b;
+  }
+  if (!block) return text;
+  const before = text.slice(0, block.start);
+  const after = text.slice(block.end);
+  if (after.trim() === "") return before.trimEnd();
+  if (before.trim() === "") return after.trimStart();
+  return `${before.trimEnd()}\n${after.trimStart()}`;
 }
