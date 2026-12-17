@@ -16,7 +16,7 @@ function build(
   env: Record<string, string>,
   prompt = "do it",
   name = "p1",
-  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string } = {},
+  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string; effort?: any; thinking?: boolean } = {},
 ) {
   return buildHelperLaunch({
     profileName: name,
@@ -249,6 +249,60 @@ describe("buildHelperLaunch", () => {
       helper: { timeoutMinutes: 30, allowedDomains: [], web: false },
     });
     expect(l.args).not.toContain("--max-turns");
+  });
+
+  it("effort adds --effort with the configured value", () => {
+    for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+      const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { effort });
+      const i = l.args.indexOf("--effort");
+      expect(i).toBeGreaterThan(-1);
+      expect(l.args[i + 1]).toBe(effort);
+    }
+  });
+
+  it("unset effort omits --effort", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" });
+    expect(l.args).not.toContain("--effort");
+  });
+
+  it("effort is passed on resume launches too", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { resumeSessionId: "sess-123", effort: "low" });
+    expect(l.args[l.args.indexOf("--effort") + 1]).toBe("low");
+    expect(l.args[l.args.indexOf("--resume") + 1]).toBe("sess-123");
+  });
+
+  it("thinking: false disables thinking through CLAUDE_CODE_EXTRA_BODY", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { thinking: false });
+    expect(JSON.parse(l.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ thinking: { type: "disabled" } });
+    expect(settingsOf(l).json.env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined();
+  });
+
+  it("thinking: false merges an inherited JSON object and ignores invalid values", () => {
+    const l = build(goProfile, {
+      OPENCODE_API_KEY: "k",
+      CLAUDE_CODE_EXTRA_BODY: JSON.stringify({ top_k: 40, thinking: { type: "enabled" } }),
+    }, "do it", "p1", { thinking: false });
+    expect(JSON.parse(l.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ top_k: 40, thinking: { type: "disabled" } });
+    for (const bad of ["not json", "[1,2]", "null", '"str"', "42"]) {
+      const b = build(goProfile, { OPENCODE_API_KEY: "k", CLAUDE_CODE_EXTRA_BODY: bad }, "do it", "p1", { thinking: false });
+      expect(JSON.parse(b.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ thinking: { type: "disabled" } });
+    }
+  });
+
+  it("thinking: false applies on resume launches too", () => {
+    const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do more", "p1", { thinking: false, resumeSessionId: "sess-123" });
+    expect(JSON.parse(l.env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ thinking: { type: "disabled" } });
+    expect(l.args[l.args.indexOf("--resume") + 1]).toBe("sess-123");
+  });
+
+  it("thinking: true or unset leaves CLAUDE_CODE_EXTRA_BODY exactly as inherited", () => {
+    const raw = '{"keep":{"a":1}}';
+    for (const thinking of [undefined, true]) {
+      const l = build(goProfile, { OPENCODE_API_KEY: "k", CLAUDE_CODE_EXTRA_BODY: raw }, "do it", "p1", { thinking });
+      expect(l.env.CLAUDE_CODE_EXTRA_BODY).toBe(raw);
+    }
+    const none = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { thinking: true });
+    expect(none.env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined();
   });
 
   it("readOnly adds write tools to disallowedTools and uses read-only preamble", () => {
