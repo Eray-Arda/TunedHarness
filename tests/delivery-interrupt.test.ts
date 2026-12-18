@@ -162,9 +162,64 @@ describe("delivery interrupt", () => {
     expect(userLines).toHaveLength(2);
     expect(userLines[1].json.message.content).toContain(`[harness-message ${m.id}]`);
     expect(listMessages(dir)[0].state).toBe("sent");
+    const written = lines.length;
+    d.poll();
+    await tick();
+    expect(lines).toHaveLength(written);
+    d.close();
+  });
+
+  it("plain message queued during an outstanding interrupt is held until the result", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin });
+    d.start("task");
+    d.handle({ type: "system", subtype: "init" });
+    const m1 = addMessage(dir, "orchestrator", "first redirect", { interrupt: true });
     d.poll();
     await tick();
     expect(controlRequests(lines)).toHaveLength(1);
+    const m2 = addMessage(dir, "user", "plain follow-up");
+    d.poll();
+    await tick();
+    expect(lines.filter((l) => l.json.type === "user")).toHaveLength(1);
+    expect(listMessages(dir).map((x) => x.state)).toEqual(["queued", "queued"]);
+    expect(m1.id < m2.id).toBe(true);
+    d.handle({ type: "result", subtype: "error_during_execution", is_error: true });
+    await tick();
+    const userLines = lines.filter((l) => l.json.type === "user");
+    expect(userLines).toHaveLength(3);
+    expect(userLines[1].json.message.content).toContain(`[harness-message ${m1.id}]`);
+    expect(userLines[2].json.message.content).toContain(`[harness-message ${m2.id}]`);
+    expect(listMessages(dir).map((x) => x.state)).toEqual(["sent", "sent"]);
+    d.close();
+  });
+
+  it("success control_response does not release early", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin });
+    d.start("task");
+    d.handle({ type: "system", subtype: "init" });
+    const m = addMessage(dir, "orchestrator", "still waiting", { interrupt: true });
+    d.poll();
+    await tick();
+    d.handle({
+      type: "control_response",
+      response: { subtype: "success", request_id: `harness-interrupt-${m.id}`, response: { still_queued: [] } },
+    });
+    await tick();
+    d.poll();
+    await tick();
+    expect(controlRequests(lines)).toHaveLength(1);
+    expect(lines.filter((l) => l.json.type === "user")).toHaveLength(1);
+    expect(listMessages(dir)[0].state).toBe("queued");
+    d.handle({ type: "result", subtype: "error_during_execution", is_error: true });
+    await tick();
+    const userLines = lines.filter((l) => l.json.type === "user");
+    expect(userLines).toHaveLength(2);
+    expect(userLines[1].json.message.content).toContain(`[harness-message ${m.id}]`);
+    expect(listMessages(dir)[0].state).toBe("sent");
     d.close();
   });
 
@@ -185,6 +240,28 @@ describe("delivery interrupt", () => {
     expect(userLines).toHaveLength(2);
     expect(userLines[1].json.message.content).toContain(`[harness-message ${m.id}]`);
     expect(d.closed).toBe(false);
+    d.close();
+  });
+
+  it("late result after fallback keeps stdin open", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin, interruptFallbackMs: 50 });
+    d.start("task");
+    d.handle({ type: "system", subtype: "init" });
+    const m = addMessage(dir, "orchestrator", "late answer", { interrupt: true });
+    d.poll();
+    await tick();
+    expect(controlRequests(lines)).toHaveLength(1);
+    expect(await until(() => listMessages(dir)[0].state === "sent")).toBe(true);
+    d.handle({ type: "result", subtype: "error_during_execution", is_error: true });
+    await tick();
+    expect(d.closed).toBe(false);
+    expect(stdin.writableEnded).toBe(false);
+    const userLines = lines.filter((l) => l.json.type === "user");
+    expect(userLines).toHaveLength(2);
+    expect(userLines[1].json.message.content).toContain(`[harness-message ${m.id}]`);
+    expect(listMessages(dir)[0].state).toBe("sent");
     d.close();
   });
 

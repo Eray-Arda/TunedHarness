@@ -1103,7 +1103,9 @@ export class JobManager {
     if (outcome.kind === "active") {
       return {
         ok: true, messageId: outcome.messageId, state: outcome.jobState,
-        delivery: outcome.jobState === "queued" ? "with_task" : "queued",
+        delivery: outcome.jobState === "queued"
+          ? "with_task"
+          : o.interrupt === true ? "interrupting" : "queued",
       };
     }
     const messageId = outcome.messageId!;

@@ -61,6 +61,8 @@ export function createDelivery(o: {
   let midTurn = false;
   /** Set while an interrupt control request awaits its result or fallback. */
   let outstanding: { messageId: string; fallback: ReturnType<typeof setTimeout> } | undefined;
+  /** True once an interrupt was requested and until that turn's `result` arrives. */
+  let interruptRequested = false;
 
   const clearTimer = (): void => {
     if (timer !== undefined) {
@@ -130,6 +132,7 @@ export function createDelivery(o: {
 
   function requestInterrupt(m: JobMessage): boolean {
     if (!writeLine(controlRequestLine(m.id))) return false;
+    interruptRequested = true;
     const fallback = setTimeout(() => {
       if (outstanding === undefined || outstanding.messageId !== m.id) return;
       outstanding = undefined;
@@ -202,15 +205,16 @@ export function createDelivery(o: {
       }
       if (e.type !== "result") return;
       midTurn = false;
-      const hadOutstanding = outstanding !== undefined;
-      if (hadOutstanding) clearOutstanding();
-      if (e.is_error === true && !hadOutstanding) {
+      const fromInterrupt = interruptRequested;
+      interruptRequested = false;
+      if (outstanding !== undefined) clearOutstanding();
+      if (e.is_error === true && !fromInterrupt) {
         close();
         return;
       }
-      sendPending(!hadOutstanding);
+      sendPending(!fromInterrupt);
       if (closedFlag) return;
-      if (hadOutstanding) {
+      if (fromInterrupt) {
         // The interrupted turn's result must continue: send held messages and keep stdin open.
         startGraceTimer();
         return;
