@@ -35,6 +35,8 @@ export interface ViewInput {
   expanded: boolean;
   scroll: number;
   input: string;
+  /** True when the message box is set to interrupt the helper's current step; default queue. */
+  interrupt?: boolean;
   notice?: string;
   color: boolean;
   width: number;
@@ -43,12 +45,22 @@ export interface ViewInput {
   stallMs: number;
 }
 
-// Longest first: a narrow panel must still say how to quit.
-const HINTS = [
-  "↑↓ scroll  ^o expand  enter send  ^x^x stop  esc back",
-  "↑↓ scroll  ^x^x stop  esc back",
+// Longest first: a narrow panel must still say how to quit. The send hint shows the current mode.
+const HINTS_QUEUE = [
+  "↑↓ scroll  ^o expand  enter send (queue)  Tab mode  ^x^x stop  esc back",
+  "↑↓ scroll  enter send (queue)  ^x^x stop  esc back",
+  "enter send (queue)  esc back",
   "esc back",
 ];
+const HINTS_INTERRUPT = [
+  "↑↓ scroll  ^o expand  enter send (interrupt now)  Tab mode  ^x^x stop  esc back",
+  "↑↓ scroll  enter send (interrupt now)  ^x^x stop  esc back",
+  "enter send (interrupt now)  esc back",
+  "esc back",
+];
+function openHints(input: ViewInput): string[] {
+  return input.interrupt === true ? HINTS_INTERRUPT : HINTS_QUEUE;
+}
 const LIST_HINTS = [
   "↑↓ select  enter open  ^x^x stop  esc quit",
   "↑↓ select  enter open  esc quit",
@@ -58,7 +70,7 @@ const ROLE_WIDTH = 8;
 /** A row's activity or task keeps at least this many columns before facts or the role are dropped. */
 const MIN_DOING = 12;
 
-function hintLine(width: number, hints: string[] = HINTS): Line {
+function hintLine(width: number, hints: string[]): Line {
   return [span(hints.find((h) => displayWidth(h) <= width) ?? hints[hints.length - 1], "dim")];
 }
 
@@ -525,13 +537,13 @@ export function renderView(input: ViewInput): string[] {
     lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, openHints(input)));
   } else if (c.tier === "B") {
     lines.push(...c.helperLines);
     lines.push(...body);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, openHints(input)));
   } else {
     lines.push(...c.helperLines);
     lines.push(...body);

@@ -156,13 +156,15 @@ export interface WatchState {
   expanded: boolean;
   /** Per-helper message drafts, keyed by job id, so switching helpers never mixes text. */
   drafts: Record<string, string>;
+  /** True while the message box is set to interrupt the helper's current step (default queue). */
+  interrupt?: boolean;
   confirmStop?: string;
   notice?: string;
 }
 
 export type Effect =
   | { type: "quit"; interrupted: boolean }
-  | { type: "send"; jobId: string; text: string }
+  | { type: "send"; jobId: string; text: string; interrupt?: boolean }
   | { type: "stop"; jobId: string };
 
 export function initialState(): WatchState {
@@ -179,6 +181,13 @@ function setDraft(s: WatchState, id: string, text: string): WatchState {
   if (text.length === 0) delete drafts[id];
   else drafts[id] = text;
   return { ...s, drafts };
+}
+
+function setInterrupt(s: WatchState, on: boolean): WatchState {
+  if (on) return { ...s, interrupt: true };
+  if (s.interrupt === undefined) return s;
+  const { interrupt: _drop, ...rest } = s;
+  return rest;
 }
 
 /** Move the selection to the next (delta 1) or previous (delta -1) helper, stopping at the ends. */
@@ -231,7 +240,7 @@ export function reduce(
       return { state: base, effects };
     }
     // Back to the list; the helper's draft stays for when it is opened again.
-    return { state: { ...base, open: false, scroll: 0 }, effects };
+    return { state: setInterrupt({ ...base, open: false, scroll: 0 }, false), effects };
   }
 
   if (!base.open) {
@@ -239,9 +248,14 @@ export function reduce(
     if (k.name === "up") return { state: switchHelper(base, ctx.ids, -1), effects };
     if (k.name === "down") return { state: switchHelper(base, ctx.ids, 1), effects };
     if (k.name === "enter" && base.selected !== undefined) {
-      return { state: { ...base, open: true, scroll: 0 }, effects };
+      // Opening the message box always starts in queue mode.
+      return { state: setInterrupt({ ...base, open: true, scroll: 0 }, false), effects };
     }
     return { state: base, effects };
+  }
+
+  if (k.name === "tab") {
+    return { state: setInterrupt(base, base.interrupt !== true), effects };
   }
 
   if (k.name === "up") {
@@ -287,8 +301,13 @@ export function reduce(
     if (base.selected !== undefined) {
       const draft = draftOf(base, base.selected);
       if (draft.trim().length > 0) {
-        effects.push({ type: "send", jobId: base.selected, text: draft });
-        return { state: setDraft(base, base.selected, ""), effects };
+        effects.push(
+          base.interrupt === true
+            ? { type: "send", jobId: base.selected, text: draft, interrupt: true }
+            : { type: "send", jobId: base.selected, text: draft },
+        );
+        // The next message starts in queue mode again.
+        return { state: setInterrupt(setDraft(base, base.selected, ""), false), effects };
       }
     }
     return { state: base, effects };

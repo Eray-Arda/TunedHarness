@@ -84,6 +84,7 @@ In an open helper:
 |---|---|
 | up / down, PageUp / PageDown | scroll the transcript |
 | type, then Enter | send a message to this helper (pasted line breaks are kept) |
+| Tab | toggle the send mode between queue and interrupt now (shown in the hint line; resets to queue after each send) |
 | ctrl+o | expand or collapse tool output |
 | ctrl+x ctrl+x | stop this helper |
 | Esc | cancel a pending stop; else back to the list (the draft is kept) |
@@ -96,7 +97,7 @@ Watching never starts queued work by itself and never reads more than new transc
 The orchestrator has the same access through two tools:
 
 - `peek {jobId, since?, maxChars?}` returns the helper's transcript (its text, tool calls, shortened tool results and the messages it was sent) plus a `cursor`. Pass the cursor back as `since` to read only newer entries. It is read-only.
-- `message {jobId, text}` (up to 20000 characters) sends a message to the helper.
+- `message {jobId, text, interrupt?}` (up to 20000 characters) sends a message to the helper.
 
 What a message does depends on the job:
 
@@ -106,6 +107,8 @@ What a message does depends on the job:
 - **Merged, never started, or cleaned up:** refused (`ok: false` with a `reason` and `hint`).
 
 A job with a message its helper has not received cannot be merged (`UNDELIVERED_MESSAGE`); `followUp` delivers it. A message sent from `watch` in a terminal that lacks the helper's token variable is kept and waits until the harness server starts the job. `status`, `wait` and `result` list each job's `messages`, so the orchestrator sees what you told a helper.
+
+To reach a running helper at once, pass `interrupt: true` to the `message` tool, or in `watch` press Tab in the message box so the hint says `interrupt now` before sending (Tab switches back to `queue`; the mode resets to queue after each send). An interrupt cuts off only the helper's current step — a running command is cancelled and a long thought is cut short — and the helper then reads the message as its next turn in the same session and worktree, keeping its session and work. Without it, a message waits until the current step ends; on queued or finished jobs the flag changes nothing.
 
 `clean` removes worktrees, branches and job dirs of merged, cancelled and failed jobs (running `worktree.teardown` inside each worktree first); without `--done` it also removes jobs that finished (`done`) but were not merged. With `--done` those unmerged `done` jobs are kept and only merged, cancelled and failed jobs are removed. Queued and running jobs are always kept. If a worktree or branch cannot be removed, the job record is kept so you can retry. `clean --stale` instead runs `JobManager.pruneStale()` once and prints what it removed: `git worktree prune`, leftover throwaway `.harness/worktrees/verify-*` worktrees (skipped while a live merge holds the merge lock), stale lock/temp files (`*.stale.*` and `*.tmp` older than one hour, and lock files whose owner pid is dead — never by age), and, when `worktree.retainDays` is set, old merged/cancelled/failed jobs (skipped while a live merge holds the merge lock). The same prune also runs deferred (fire-and-forget) when the MCP server starts. It is idempotent and safe next to a live runner; it never touches queued/running/`done` jobs.
 
