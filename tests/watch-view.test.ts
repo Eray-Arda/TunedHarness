@@ -136,6 +136,9 @@ describe("renderView layout and helper rows", () => {
     expect(interrupting[interrupting.length - 1]).not.toContain("queue");
     const narrow = view({ height: 12, interrupt: true, width: 40 });
     expect(narrow[narrow.length - 1]).toBe("enter send (interrupt now)  esc back");
+    const tiny = view({ height: 12, interrupt: true, width: 28 });
+    expect(tiny[tiny.length - 1]).toContain("interrupt");
+    expect(tiny[tiny.length - 1]).toContain("esc back");
   });
 
   it("marks only the selected helper row and never re-sorts by state", () => {

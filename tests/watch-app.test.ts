@@ -400,23 +400,42 @@ describe("runWatchApp", () => {
   it("mode resets to queue after a send", async () => {
     const repo = makeRepo();
     const job = makeJob(repo, "bb05");
-    const dir = writeJob(repo, job);
-    const app = startApp(repo, new JobManager(repo));
+    writeJob(repo, job);
+    const calls: {
+      text: string;
+      o?: { startOnly?: boolean; interrupt?: boolean };
+    }[] = [];
+    const fakeMgr = {
+      listJobs: () => [job],
+      message: async (
+        _id: string,
+        _from: string,
+        text: string,
+        o?: { startOnly?: boolean; interrupt?: boolean },
+      ): Promise<MessageResult> => {
+        calls.push({ text, o });
+        return { ok: true, messageId: `m${calls.length}`, state: "running", delivery: "interrupting" };
+      },
+      cancel: () => job,
+      startIfFree: () => false,
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const app = startApp(repo, fakeMgr);
     app.input.emitData("\r"); // open the selected helper
-    app.input.emitData("redirect");
+    app.input.emitData("one");
     app.input.emitData("\t");
     expect(app.lastFrameText()).toContain("interrupt now");
     app.input.emitData("\r");
-    await waitFor(() => listMessages(dir).length === 1);
-    expect(listMessages(dir)[0].interrupt).toBe(true);
+    await waitFor(() => calls.length === 1);
+    expect(calls[0].o).toEqual({ startOnly: true, interrupt: true });
     await waitFor(() => app.lastFrameText().includes("interrupting"));
 
-    app.input.emitData("\x1b"); // back to the list
-    expect(app.lastFrameText()).toContain("enter open");
-    app.input.emitData("\r"); // reopen the box
-    const reopened = app.lastFrameText();
-    expect(reopened).toContain("queue");
-    expect(reopened).not.toContain("interrupt now");
+    // No Tab before the second send: the box is back in queue mode.
+    app.input.emitData("two");
+    app.input.emitData("\r");
+    await waitFor(() => calls.length === 2);
+    expect(calls[1]).toEqual({ text: "two", o: { startOnly: true, interrupt: false } });
     await app.quit();
   });
 

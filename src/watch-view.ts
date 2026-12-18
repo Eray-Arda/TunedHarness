@@ -46,20 +46,16 @@ export interface ViewInput {
 }
 
 // Longest first: a narrow panel must still say how to quit. The send hint shows the current mode.
-const HINTS_QUEUE = [
-  "↑↓ scroll  ^o expand  enter send (queue)  Tab mode  ^x^x stop  esc back",
-  "↑↓ scroll  enter send (queue)  ^x^x stop  esc back",
-  "enter send (queue)  esc back",
-  "esc back",
-];
-const HINTS_INTERRUPT = [
-  "↑↓ scroll  ^o expand  enter send (interrupt now)  Tab mode  ^x^x stop  esc back",
-  "↑↓ scroll  enter send (interrupt now)  ^x^x stop  esc back",
-  "enter send (interrupt now)  esc back",
-  "esc back",
-];
-function openHints(input: ViewInput): string[] {
-  return input.interrupt === true ? HINTS_INTERRUPT : HINTS_QUEUE;
+function openHints(mode: "queue" | "interrupt"): string[] {
+  const label = mode === "queue" ? "queue" : "interrupt now";
+  const short = mode === "queue" ? "queue" : "interrupt";
+  return [
+    `↑↓ scroll  ^o expand  enter send (${label})  Tab mode  ^x^x stop  esc back`,
+    `↑↓ scroll  enter send (${label})  ^x^x stop  esc back`,
+    `enter send (${label})  esc back`,
+    `send: ${short}  esc back`,
+    "esc back",
+  ];
 }
 const LIST_HINTS = [
   "↑↓ select  enter open  ^x^x stop  esc quit",
@@ -523,6 +519,7 @@ export function renderView(input: ViewInput): string[] {
   if (input.open !== true) return renderList(input, c, color);
 
   const lines: Line[] = [];
+  const hints = openHints(input.interrupt === true ? "interrupt" : "queue");
   const maxScroll = Math.max(0, c.transcript.length - c.transcriptRows);
   const scroll = clampScroll(input.scroll, maxScroll);
   const start = Math.max(0, c.transcript.length - c.transcriptRows - scroll);
@@ -537,13 +534,13 @@ export function renderView(input: ViewInput): string[] {
     lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, openHints(input)));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, hints));
   } else if (c.tier === "B") {
     lines.push(...c.helperLines);
     lines.push(...body);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, openHints(input)));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, hints));
   } else {
     lines.push(...c.helperLines);
     lines.push(...body);
