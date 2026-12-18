@@ -120,7 +120,7 @@ export type MergeResult =
 export type MessageResult =
   | {
     ok: true; messageId: string; state: JobState;
-    delivery: "queued" | "with_task" | "restarted" | "waiting_for_slot" | "waiting_for_keys";
+    delivery: "queued" | "with_task" | "restarted" | "waiting_for_slot" | "waiting_for_keys" | "interrupting";
     missing?: string[];
   }
   | {
@@ -970,7 +970,8 @@ export class JobManager {
   private async restartUnderMergeLock(
     id: string,
     o: {
-      instruction?: string; effort?: Effort; message?: { from: MessageFrom; text: string }; validate?: (job: Job) => void;
+      instruction?: string; effort?: Effort; message?: { from: MessageFrom; text: string; interrupt?: boolean };
+      validate?: (job: Job) => void;
     },
   ): Promise<RestartOutcome> {
     const jobsLock = join(jobsDir(this.repoRoot), ".lock");
@@ -982,7 +983,7 @@ export class JobManager {
       const j = this.get(id);
       if (o.message && (j.state === "queued" || j.state === "running")) {
         // A concurrent restart requeued or started it before we got the lock: treat as an active job.
-        const m = addMessage(this.dir(id), o.message.from, o.message.text);
+        const m = addMessage(this.dir(id), o.message.from, o.message.text, { interrupt: o.message.interrupt === true });
         return { kind: "active", jobState: j.state, messageId: m.id };
       }
       if (!o.message && j.state !== "done" && j.state !== "failed" && j.state !== "cancelled" && j.state !== "merged") {
@@ -994,7 +995,9 @@ export class JobManager {
       const failure = this.permanentRestartRefusal(j);
       if (failure) return { kind: "refused", failure };
       o.validate?.(j);
-      const messageId = o.message ? addMessage(this.dir(id), o.message.from, o.message.text).id : undefined;
+      const messageId = o.message
+        ? addMessage(this.dir(id), o.message.from, o.message.text, { interrupt: o.message.interrupt === true }).id
+        : undefined;
       return { kind: "ok", job: j, ...(messageId !== undefined ? { messageId } : {}) };
     });
     if (checked.kind !== "ok") return checked;
@@ -1056,7 +1059,7 @@ export class JobManager {
     id: string,
     from: MessageFrom,
     text: string,
-    o: { startOnly?: boolean } = {},
+    o: { startOnly?: boolean; interrupt?: boolean } = {},
   ): Promise<MessageResult> {
     if (typeof text !== "string" || text.trim().length === 0) {
       throw new HarnessError("BAD_MESSAGE", "message text is blank");
@@ -1069,13 +1072,16 @@ export class JobManager {
     const active = withLockSync(jobsLock, () => {
       const job = this.get(id);
       if (job.state !== "queued" && job.state !== "running") return undefined;
-      const m = addMessage(this.dir(id), from, text);
+      const m = addMessage(this.dir(id), from, text, { interrupt: o.interrupt === true });
       return { messageId: m.id, wasQueued: job.state === "queued" };
     });
     if (active) {
       const { messageId, wasQueued } = active;
       if (!wasQueued) {
-        return { ok: true, messageId, state: this.stateOf(id), delivery: "queued" };
+        return {
+          ok: true, messageId, state: this.stateOf(id),
+          delivery: o.interrupt === true ? "interrupting" : "queued",
+        };
       }
       if (o.startOnly) this.startIfFree(id);
       else this.tick();
@@ -1088,14 +1094,18 @@ export class JobManager {
       }
       return { ok: true, messageId, state, delivery: "with_task" };
     }
-    const outcome = await this.withMergeLock(() => this.restartUnderMergeLock(id, { message: { from, text } }));
+    const outcome = await this.withMergeLock(() => this.restartUnderMergeLock(id, {
+      message: { from, text, ...(o.interrupt === true ? { interrupt: true } : {}) },
+    }));
     if (outcome.kind === "refused") {
       return { ok: false, ...outcome.failure };
     }
     if (outcome.kind === "active") {
       return {
         ok: true, messageId: outcome.messageId, state: outcome.jobState,
-        delivery: outcome.jobState === "queued" ? "with_task" : "queued",
+        delivery: outcome.jobState === "queued"
+          ? "with_task"
+          : o.interrupt === true ? "interrupting" : "queued",
       };
     }
     const messageId = outcome.messageId!;
