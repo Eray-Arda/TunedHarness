@@ -121,7 +121,8 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
   back as `since` to read only what is new. Use it on a long or quiet job before cancelling, and
   when a result surprises you. It costs you context, so do not poll it for every job.
 - When a helper drifts or misses something, `message` it instead of cancelling and re-dispatching:
-  it keeps its context and work, and reads the message after its current tool call. A message to a
+  it keeps its context and work, and reads the message after its current tool call (pass
+  `interrupt: true` to a running helper to cut off its current step so it reads the message at once). A message to a
   `done`, `failed` or `cancelled` job restarts it in the same session and worktree. A refusal is a
   normal result (`ok: false`, `reason`, `hint`).
 - The user can message and stop helpers from `harness watch`. `status`, `wait` and `result` list a

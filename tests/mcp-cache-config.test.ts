@@ -81,4 +81,10 @@ describe("helper MCP server cache config", () => {
     expect(toolTtlHours(cache, "brave_summarizer")).toBe(0);
     expect(toolTtlHours(cache, "brave_web_search")).toBe(168);
   });
+
+  it("toolTtlHours ignores inherited object keys", () => {
+    const cache = { ttlHours: 168, tools: {}, ignoreCaseArgs: [] };
+    expect(toolTtlHours(cache, "constructor")).toBe(168);
+    expect(toolTtlHours(cache, "toString")).toBe(168);
+  });
 });

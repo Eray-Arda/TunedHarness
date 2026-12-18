@@ -37,7 +37,7 @@ export interface McpCacheConfig {
 export const DEFAULT_CACHE_TTL_HOURS = 168;
 
 export function toolTtlHours(cache: McpCacheConfig, tool: string): number {
-  return cache.tools[tool] ?? cache.ttlHours;
+  return Object.hasOwn(cache.tools, tool) ? cache.tools[tool] : cache.ttlHours;
 }
 
 export interface HarnessConfig {
