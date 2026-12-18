@@ -60,6 +60,8 @@ harness logs <jobId>               readable activity log of a job
 harness watch [--all] [--interval <ms>] [--once]   helper jobs in a terminal panel beside the chat: open, message, stop
 harness clean [--done] [--stale]   remove worktrees/branches/job dirs of merged, cancelled and failed jobs, plus unmerged done unless --done; --stale prunes stale state instead
 harness doctor                     check config, tokens, tool binaries, sandbox and host setup
+harness cache stats                show helper search cache hits and misses per day, entries and size
+harness cache clear [--expired]    remove cached entries (only expired with --expired) and stale locks; stats are kept
 ```
 
 ## Watching and messaging helpers
@@ -163,6 +165,12 @@ helper:                     # limits and confinement for every helper
   #     command: npx
   #     args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
   #     env: [BRAVE_API_KEY]
+  #     cache:               # optional; answer repeated searches from a machine-wide cache
+  #       ttlHours: 168      # default cache lifetime in hours for this server's tools
+  #       tools:             # optional per-tool overrides (0 = never cache)
+  #         brave_news_search: 2
+  #         brave_summarizer: 0
+  #       ignoreCaseArgs: [query] # arguments compared without letter case
 verify:                     # optional sandboxed check after a helper commits changes
   command: npm test         # a failing/timed-out check fails the job
   timeoutMinutes: 10
@@ -196,6 +204,29 @@ worktree:
 - A profile whose token variable is unset fails the dispatch immediately with a message naming the variable; no worktree or branch is left behind.
 - Model ids change over time. They live only in config; `harness init` prints the live list when the key is set.
 - The server writes per-profile helper settings to `$HARNESS_HOME/profiles/<name>.json` (no secrets) and gives non-`anthropic` helpers their own `CLAUDE_CONFIG_DIR` under `$HARNESS_HOME/claude-home/<name>/`, so helpers never see your Claude login and you never have to `/logout`.
+
+### Shared search cache for helper MCP servers
+
+To avoid spending Brave quota on repeated searches, give a `helper.mcpServers` entry a `cache` block (the example below is for `brave` in `.harness/config.yaml`):
+
+```yaml
+helper:
+  mcpServers:
+    brave:
+      command: npx
+      args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
+      env: [BRAVE_API_KEY]
+      cache:
+        ttlHours: 168              # default TTL for this server's tools, in hours
+        tools:                     # optional per-tool TTL overrides (0 = never cache)
+          brave_news_search: 2
+          brave_summarizer: 0
+        ignoreCaseArgs: [query]    # arguments compared without letter case
+```
+
+`cache: true` and `cache: {}` mean the defaults (`ttlHours: 168`, `tools: {}`, `ignoreCaseArgs: []`); `ttlHours: 0` caches nothing except tools with a positive override. The cache lives in `$HARNESS_HOME/mcp-cache`, shared by all helpers on the machine, so a repeated search is answered from the cache without starting or calling the server. Weak answers such as rate limits and empty results (`isError`) are never stored, only whitespace is normalised (plus letter case for the listed `ignoreCaseArgs`), and `BRAVE_API_KEY` is never written to the store. Changing the server's `args` (for example a version bump) starts a fresh cache. With `cache` absent or `false` nothing changes.
+
+`harness cache stats` prints hits and misses per UTC day for the last 30 days, then totals with entries and size; `harness cache clear [--expired]` removes all cached entries (or only expired ones with `--expired`) and stale locks, keeping stats files and entries a live helper is using. `harness-mcp-cache` is the stdio proxy installed by `npm run install:copy` that serves cache hits.
 
 ## How helpers run and what confines them
 
