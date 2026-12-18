@@ -166,6 +166,7 @@ export async function runWatchApp(
     expanded: state.expanded,
     scroll: state.scroll,
     input: state.selected !== undefined ? state.drafts[state.selected] ?? "" : "",
+    interrupt: state.interrupt === true,
     notice: noticeText(lastJobs, state),
     color,
     width: size.columns,
@@ -301,11 +302,11 @@ export async function runWatchApp(
     else deferredQuitLines.push(line);
   };
 
-  const startSend = (jobId: string, text: string): void => {
+  const startSend = (jobId: string, text: string, interrupt: boolean): void => {
     const run = (async (): Promise<void> => {
       let notice: string | undefined;
       try {
-        const res = await mgr.message(jobId, "user", text, { startOnly: true });
+        const res = await mgr.message(jobId, "user", text, { startOnly: true, interrupt });
         if (res.ok) {
           if (!quitting && res.delivery === "waiting_for_slot") retryStart.add(jobId);
           notice = messageNotice(res);
@@ -353,7 +354,7 @@ export async function runWatchApp(
         if (effect.interrupted) interrupted = true;
         requestQuit();
       } else if (effect.type === "send") {
-        startSend(effect.jobId, effect.text);
+        startSend(effect.jobId, effect.text, effect.interrupt === true);
       } else if (effect.type === "stop") {
         stopJob(effect.jobId);
       }

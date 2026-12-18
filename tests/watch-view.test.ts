@@ -124,7 +124,21 @@ describe("renderView layout and helper rows", () => {
     expect(lines.join("\n")).toContain("I'll read the screen first.");
     expect(lines[lines.length - 3]).toMatch(/^─+$/);
     expect(lines[lines.length - 2]).toBe("› message dff4");
-    expect(lines[lines.length - 1]).toBe("↑↓ scroll  ^o expand  enter send  ^x^x stop  esc back");
+    expect(lines[lines.length - 1]).toBe("↑↓ scroll  ^o expand  enter send (queue)  Tab mode  ^x^x stop  esc back");
+  });
+
+  it("shows the message mode in the hint line and keeps esc back as the panel narrows", () => {
+    const queue = view({ height: 12 });
+    expect(queue[queue.length - 1]).toContain("queue");
+    expect(queue[queue.length - 1]).not.toContain("interrupt now");
+    const interrupting = view({ height: 12, interrupt: true });
+    expect(interrupting[interrupting.length - 1]).toContain("interrupt now");
+    expect(interrupting[interrupting.length - 1]).not.toContain("queue");
+    const narrow = view({ height: 12, interrupt: true, width: 40 });
+    expect(narrow[narrow.length - 1]).toBe("enter send (interrupt now)  esc back");
+    const tiny = view({ height: 12, interrupt: true, width: 28 });
+    expect(tiny[tiny.length - 1]).toContain("interrupt");
+    expect(tiny[tiny.length - 1]).toContain("esc back");
   });
 
   it("marks only the selected helper row and never re-sorts by state", () => {

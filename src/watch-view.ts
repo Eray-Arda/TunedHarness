@@ -35,6 +35,8 @@ export interface ViewInput {
   expanded: boolean;
   scroll: number;
   input: string;
+  /** True when the message box is set to interrupt the helper's current step; default queue. */
+  interrupt?: boolean;
   notice?: string;
   color: boolean;
   width: number;
@@ -43,12 +45,18 @@ export interface ViewInput {
   stallMs: number;
 }
 
-// Longest first: a narrow panel must still say how to quit.
-const HINTS = [
-  "↑↓ scroll  ^o expand  enter send  ^x^x stop  esc back",
-  "↑↓ scroll  ^x^x stop  esc back",
-  "esc back",
-];
+// Longest first: a narrow panel must still say how to quit. The send hint shows the current mode.
+function openHints(mode: "queue" | "interrupt"): string[] {
+  const label = mode === "queue" ? "queue" : "interrupt now";
+  const short = mode === "queue" ? "queue" : "interrupt";
+  return [
+    `↑↓ scroll  ^o expand  enter send (${label})  Tab mode  ^x^x stop  esc back`,
+    `↑↓ scroll  enter send (${label})  ^x^x stop  esc back`,
+    `enter send (${label})  esc back`,
+    `send: ${short}  esc back`,
+    "esc back",
+  ];
+}
 const LIST_HINTS = [
   "↑↓ select  enter open  ^x^x stop  esc quit",
   "↑↓ select  enter open  esc quit",
@@ -58,7 +66,7 @@ const ROLE_WIDTH = 8;
 /** A row's activity or task keeps at least this many columns before facts or the role are dropped. */
 const MIN_DOING = 12;
 
-function hintLine(width: number, hints: string[] = HINTS): Line {
+function hintLine(width: number, hints: string[]): Line {
   return [span(hints.find((h) => displayWidth(h) <= width) ?? hints[hints.length - 1], "dim")];
 }
 
@@ -511,6 +519,7 @@ export function renderView(input: ViewInput): string[] {
   if (input.open !== true) return renderList(input, c, color);
 
   const lines: Line[] = [];
+  const hints = openHints(input.interrupt === true ? "interrupt" : "queue");
   const maxScroll = Math.max(0, c.transcript.length - c.transcriptRows);
   const scroll = clampScroll(input.scroll, maxScroll);
   const start = Math.max(0, c.transcript.length - c.transcriptRows - scroll);
@@ -525,13 +534,13 @@ export function renderView(input: ViewInput): string[] {
     lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, hints));
   } else if (c.tier === "B") {
     lines.push(...c.helperLines);
     lines.push(...body);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
-    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width));
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, hints));
   } else {
     lines.push(...c.helperLines);
     lines.push(...body);
