@@ -151,6 +151,8 @@ export function createKeyParser(): (chunk: string) => Key[] {
 export interface WatchState {
   selected?: string;
   scroll: number;
+  /** False: the helper list, where ↑↓ move the selection. True: the selected helper is open. */
+  open: boolean;
   expanded: boolean;
   /** Per-helper message drafts, keyed by job id, so switching helpers never mixes text. */
   drafts: Record<string, string>;
@@ -164,7 +166,7 @@ export type Effect =
   | { type: "stop"; jobId: string };
 
 export function initialState(): WatchState {
-  return { scroll: 0, expanded: false, drafts: {} };
+  return { scroll: 0, open: false, expanded: false, drafts: {} };
 }
 
 function draftOf(s: WatchState, id: string | undefined): string {
@@ -179,7 +181,7 @@ function setDraft(s: WatchState, id: string, text: string): WatchState {
   return { ...s, drafts };
 }
 
-/** Move the selection to the next (delta 1) or previous (delta -1) helper, wrapping around. */
+/** Move the selection to the next (delta 1) or previous (delta -1) helper, stopping at the ends. */
 function switchHelper(s: WatchState, ids: string[], delta: number): WatchState {
   if (ids.length === 0) {
     if (s.selected === undefined) return s;
@@ -189,7 +191,7 @@ function switchHelper(s: WatchState, ids: string[], delta: number): WatchState {
   const current = s.selected === undefined ? -1 : ids.indexOf(s.selected);
   let next: number;
   if (current < 0) next = delta < 0 ? ids.length - 1 : 0;
-  else next = (current + delta + ids.length) % ids.length;
+  else next = Math.min(Math.max(current + delta, 0), ids.length - 1);
   const selected = ids[next];
   if (selected === s.selected) return s;
   return { ...s, selected, scroll: 0 };
@@ -224,19 +226,22 @@ export function reduce(
 
   if (k.name === "escape") {
     if (hadConfirm) return { state: base, effects };
-    const draft = draftOf(base, base.selected);
-    if (base.selected !== undefined && draft.length > 0) {
-      return { state: setDraft(base, base.selected, ""), effects };
+    if (!base.open) {
+      effects.push({ type: "quit", interrupted: false });
+      return { state: base, effects };
     }
-    effects.push({ type: "quit", interrupted: false });
-    return { state: base, effects };
+    // Back to the list; the helper's draft stays for when it is opened again.
+    return { state: { ...base, open: false, scroll: 0 }, effects };
   }
 
-  if (k.name === "tab") {
-    return { state: switchHelper(base, ctx.ids, 1), effects };
-  }
-  if (k.name === "shift-tab") {
-    return { state: switchHelper(base, ctx.ids, -1), effects };
+  if (!base.open) {
+    // The helper list: arrows move the selection, enter opens the selected helper.
+    if (k.name === "up") return { state: switchHelper(base, ctx.ids, -1), effects };
+    if (k.name === "down") return { state: switchHelper(base, ctx.ids, 1), effects };
+    if (k.name === "enter" && base.selected !== undefined) {
+      return { state: { ...base, open: true, scroll: 0 }, effects };
+    }
+    return { state: base, effects };
   }
 
   if (k.name === "up") {

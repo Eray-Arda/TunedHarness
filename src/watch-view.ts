@@ -26,6 +26,8 @@ export interface ViewInput {
   /** Helper rows in display order (visibleJobs order). */
   rows: HelperRow[];
   selected?: string;
+  /** True when the selected helper is open; false shows only the helper list. */
+  open: boolean;
   /** Selected helper's transcript entries and messages. */
   entries: Entry[];
   messages: JobMessage[];
@@ -43,17 +45,21 @@ export interface ViewInput {
 
 // Longest first: a narrow panel must still say how to quit.
 const HINTS = [
-  "tab next helper  ↑↓ scroll  ^o expand  ^x^x stop  esc quit",
-  "tab next  ↑↓ scroll  ^x^x stop  esc quit",
-  "tab next  esc quit",
+  "↑↓ scroll  ^o expand  enter send  ^x^x stop  esc back",
+  "↑↓ scroll  ^x^x stop  esc back",
+  "esc back",
+];
+const LIST_HINTS = [
+  "↑↓ select  enter open  ^x^x stop  esc quit",
+  "↑↓ select  enter open  esc quit",
   "esc quit",
 ];
 const ROLE_WIDTH = 8;
 /** A row's activity or task keeps at least this many columns before facts or the role are dropped. */
 const MIN_DOING = 12;
 
-function hintLine(width: number): Line {
-  return [span(HINTS.find((h) => displayWidth(h) <= width) ?? HINTS[HINTS.length - 1], "dim")];
+function hintLine(width: number, hints: string[] = HINTS): Line {
+  return [span(hints.find((h) => displayWidth(h) <= width) ?? hints[hints.length - 1], "dim")];
 }
 
 const GLYPHS: Record<JobState, string> = {
@@ -502,6 +508,8 @@ export function renderView(input: ViewInput): string[] {
     return lines.slice(0, c.height);
   }
 
+  if (input.open !== true) return renderList(input, c, color);
+
   const lines: Line[] = [];
   const maxScroll = Math.max(0, c.transcript.length - c.transcriptRows);
   const scroll = clampScroll(input.scroll, maxScroll);
@@ -539,8 +547,25 @@ export function renderView(input: ViewInput): string[] {
   return painted.slice(0, c.height);
 }
 
+/** The helper list alone: header, windowed rows, and the notice or key hints. */
+function renderList(input: ViewInput, c: Computed, color: boolean): string[] {
+  const showHeader = c.height >= 3;
+  const showFooter = c.height >= 2;
+  const max = Math.max(1, c.height - (showHeader ? 1 : 0) - (showFooter ? 1 : 0));
+  const lines: Line[] = [];
+  if (showHeader) lines.push(headerLine(input, c.width));
+  lines.push(...helperLinesForTierA(input, c.selIdx, max, c.width));
+  while (showFooter && lines.length < c.height - 1) lines.push([]);
+  if (showFooter) {
+    lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, LIST_HINTS));
+  }
+  const painted = lines.map((line) => renderLine(line, c.width, color));
+  while (painted.length < c.height) painted.push("");
+  return painted.slice(0, c.height);
+}
+
 export function viewMaxScroll(input: ViewInput): number {
   const c = compute(input);
-  if (c.tier === "empty") return 0;
+  if (c.tier === "empty" || input.open !== true) return 0;
   return Math.max(0, c.transcript.length - c.transcriptRows);
 }

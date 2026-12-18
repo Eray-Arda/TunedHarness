@@ -49,6 +49,7 @@ function view(over: Partial<Parameters<typeof renderView>[0]> = {}): string[] {
   return renderView({
     rows,
     selected: over.selected ?? rows[0]?.job.id,
+    open: true,
     entries: [],
     messages: [],
     truncated: false,
@@ -123,7 +124,7 @@ describe("renderView layout and helper rows", () => {
     expect(lines.join("\n")).toContain("I'll read the screen first.");
     expect(lines[lines.length - 3]).toMatch(/^─+$/);
     expect(lines[lines.length - 2]).toBe("› message dff4");
-    expect(lines[lines.length - 1]).toBe("tab next helper  ↑↓ scroll  ^o expand  ^x^x stop  esc quit");
+    expect(lines[lines.length - 1]).toBe("↑↓ scroll  ^o expand  enter send  ^x^x stop  esc back");
   });
 
   it("marks only the selected helper row and never re-sorts by state", () => {
@@ -271,7 +272,7 @@ describe("renderView size tiers", () => {
       expect(lines.join("\n")).not.toContain("harness");
       expect(lines.join("\n")).toContain("LINE");
       expect(lines[lines.length - 2]).toBe("› hi");
-      expect(lines[lines.length - 1]).toContain("tab next helper");
+      expect(lines[lines.length - 1]).toContain("↑↓ scroll  ^o expand");
     }
   });
 
@@ -295,7 +296,7 @@ describe("renderView size tiers", () => {
     const h5 = view({ rows, height: 5, entries: e });
     expect(h5).toHaveLength(5);
     expect(h5.slice(1, 4)).toEqual(["  SECOND", "", "  THIRD"]);
-    expect(h5.join("\n")).not.toContain("tab next helper");
+    expect(h5.join("\n")).not.toContain("↑↓ scroll  ^o expand");
   });
 
   it("shows a notice on the hint row, or in the small panel when there is room", () => {
@@ -303,7 +304,7 @@ describe("renderView size tiers", () => {
       const lines = view({ rows, height, entries, notice: "restart refused" });
       expect(lines).toHaveLength(height);
       expect(lines[lines.length - 1]).toBe("restart refused");
-      expect(lines.join("\n")).not.toContain("tab next helper");
+      expect(lines.join("\n")).not.toContain("↑↓ scroll  ^o expand");
     }
     const small = view({ rows, height: 4, entries, notice: "not delivered" });
     expect(small).toHaveLength(4);
@@ -418,6 +419,7 @@ describe("renderView transcript and scrolling", () => {
     const base = {
       rows: [makeRow()],
       selected: RUNNING_ID,
+      open: true,
       entries,
       messages: [],
       truncated: false,
@@ -514,5 +516,21 @@ describe("renderView sanitising and colour", () => {
     expect(colored.join("\n")).toContain("\x1b[");
     expect(colored.map((l) => stripAnsi(l).replace(ANSI_RE, ""))).toEqual(plain);
     for (const line of colored) expect(displayWidth(stripAnsi(line))).toBeLessThanOrEqual(30);
+  });
+});
+
+describe("renderView helper list", () => {
+  it("shows only the header, the rows and the list hints when no helper is open", () => {
+    const rows = [
+      makeRow({}, { id: "20260101-120000-aaaa", state: "running" }),
+      makeRow({}, { id: "20260101-120000-bbbb", state: "running" }),
+    ];
+    const lines = view({ rows, selected: rows[1].job.id, open: false, entries: [{ kind: "text", text: "secret transcript", end: 0 }] });
+    expect(lines).toHaveLength(12);
+    const text = lines.join("\n");
+    expect(text).not.toContain("secret transcript");
+    expect(text).not.toContain("› message");
+    expect(text).toContain("▌● bbbb");
+    expect(lines[lines.length - 1]).toBe("↑↓ select  enter open  ^x^x stop  esc quit");
   });
 });

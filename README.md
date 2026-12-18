@@ -64,19 +64,30 @@ harness doctor                     check config, tokens, tool binaries, sandbox 
 
 ## Watching and messaging helpers
 
-`harness watch` in a terminal is interactive and shows everything on one screen: a header with job counts and the selected helper's model, a row per helper (state, id, role, elapsed, what it is doing, file changes or files read / tokens), and below it the selected helper's transcript, input line and key hint. It redraws to fit a wide, short or tiny panel (`--all` also shows merged and old finished jobs). With `--once`, or when input or output is not a terminal, it prints a plain list and changes nothing.
+`harness watch` in a terminal is interactive and opens on the helper list: a header with job counts and the selected helper's model, and a row per helper (state, id, role, elapsed, what it is doing, file changes or files read / tokens). Selecting a helper does not open it; Enter does, showing the rows above that helper's transcript, input line and key hint. It redraws to fit a wide, short or tiny panel (`--all` also shows merged and old finished jobs). With `--once`, or when input or output is not a terminal, it prints a plain list and changes nothing.
+
+In the list:
 
 | Key | Does |
 |---|---|
-| Tab / Shift+Tab | next / previous helper (wraps) |
-| up / down, PageUp / PageDown | scroll the transcript |
-| type, then Enter | send a message to the selected helper (pasted line breaks are kept) |
-| ctrl+o | expand or collapse tool output |
+| up / down | select the previous / next helper |
+| Enter | open the selected helper |
 | ctrl+x ctrl+x | stop the selected helper |
-| Esc | cancel a pending stop; else clear the selected helper's draft; else quit |
+| Esc | cancel a pending stop; else quit |
 | ctrl+c | quit (exit code 130) |
 
-Each helper keeps its own draft, so switching helpers never sends text to the wrong one. Switching resets the scroll; `q` is ordinary text. The selected helper stays selected even after its job ages out of the list; only a removed job record moves the selection to a neighbour. While a helper is running its row shows file changes (with `+added −removed`) when there are any, else how many files it has read; finished rows show total tokens (`226k tok`), and merged, failed and cancelled rows prefix their state.
+In an open helper:
+
+| Key | Does |
+|---|---|
+| up / down, PageUp / PageDown | scroll the transcript |
+| type, then Enter | send a message to this helper (pasted line breaks are kept) |
+| ctrl+o | expand or collapse tool output |
+| ctrl+x ctrl+x | stop this helper |
+| Esc | cancel a pending stop; else back to the list (the draft is kept) |
+| ctrl+c | quit (exit code 130) |
+
+Each helper keeps its own draft, so switching helpers never sends text to the wrong one. Opening a helper resets the scroll; `q` is ordinary text. The selected helper stays selected even after its job ages out of the list; only a removed job record moves the selection to a neighbour. While a helper is running its row shows file changes (with `+added −removed`) when there are any, else how many files it has read; finished rows show total tokens (`226k tok`), and merged, failed and cancelled rows prefix their state.
 
 Watching never starts queued work by itself and never reads more than new transcript bytes on each redraw. Stopping a job makes queued jobs that depend on it fail; the confirmation says how many.
 

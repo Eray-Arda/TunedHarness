@@ -11,7 +11,7 @@ import {
 const ctx = { ids: ["job-a", "job-b", "job-c"], pageSize: 3 };
 
 function st(over: Partial<WatchState> = {}): WatchState {
-  return { ...initialState(), selected: "job-a", ...over };
+  return { ...initialState(), selected: "job-a", open: true, ...over };
 }
 
 describe("parseKeys", () => {
@@ -92,35 +92,51 @@ describe("parseKeys", () => {
 
 describe("reduce one-screen helpers", () => {
   it("starts with no selection, no drafts and scroll at zero", () => {
-    expect(initialState()).toEqual({ scroll: 0, expanded: false, drafts: {} });
+    expect(initialState()).toEqual({ scroll: 0, open: false, expanded: false, drafts: {} });
   });
 
-  it("cycles helpers with tab and shift-tab, wrapping around", () => {
-    let s = st();
-    let r = reduce(s, { name: "tab" }, ctx);
+  it("in the list, arrows move the selection without opening it, stopping at the ends", () => {
+    const list = st({ open: false });
+    let r = reduce(list, { name: "down" }, ctx);
     expect(r.state.selected).toBe("job-b");
-    r = reduce(r.state, { name: "tab" }, ctx);
+    expect(r.state.open).toBe(false);
+    r = reduce(r.state, { name: "down" }, ctx);
     expect(r.state.selected).toBe("job-c");
-    r = reduce(r.state, { name: "tab" }, ctx);
-    expect(r.state.selected).toBe("job-a");
-    r = reduce(r.state, { name: "shift-tab" }, ctx);
+    r = reduce(r.state, { name: "down" }, ctx);
     expect(r.state.selected).toBe("job-c");
-    s = st({ selected: "job-b" });
-    expect(reduce(s, { name: "shift-tab" }, ctx).state.selected).toBe("job-a");
-    expect(reduce(st({ selected: undefined }), { name: "tab" }, ctx).state.selected).toBe("job-a");
-    expect(reduce(st({ selected: undefined }), { name: "shift-tab" }, ctx).state.selected).toBe("job-c");
+    r = reduce(r.state, { name: "up" }, ctx);
+    expect(r.state.selected).toBe("job-b");
+    expect(reduce(list, { name: "up" }, ctx).state.selected).toBe("job-a");
+    expect(reduce(st({ open: false, selected: undefined }), { name: "down" }, ctx).state.selected).toBe("job-a");
   });
 
-  it("resets the scroll when switching helpers", () => {
-    const r = reduce(st({ scroll: 7 }), { name: "tab" }, ctx);
-    expect(r.state.selected).toBe("job-b");
-    expect(r.state.scroll).toBe(0);
+  it("tab does nothing", () => {
+    expect(reduce(st({ open: false }), { name: "tab" }, ctx).state).toEqual(st({ open: false }));
+    expect(reduce(st(), { name: "tab" }, ctx).state).toEqual(st());
+  });
+
+  it("enter opens the selected helper and escape returns to the list", () => {
+    const opened = reduce(st({ open: false, scroll: 7 }), { name: "enter" }, ctx);
+    expect(opened.state.open).toBe(true);
+    expect(opened.state.scroll).toBe(0);
+    expect(opened.effects).toEqual([]);
+    const back = reduce({ ...opened.state, scroll: 3 }, { name: "escape" }, ctx);
+    expect(back.state.open).toBe(false);
+    expect(back.state.scroll).toBe(0);
+    expect(back.effects).toEqual([]);
+    expect(reduce(st({ open: false, selected: undefined }), { name: "enter" }, ctx).state.open).toBe(false);
+  });
+
+  it("the list ignores typing, so no draft is written there", () => {
+    const r = reduce(st({ open: false }), { name: "char", ch: "q" }, ctx);
+    expect(r.state.drafts).toEqual({});
+    expect(r.effects).toEqual([]);
   });
 
   it("keeps a draft per helper, so a send always goes to the helper whose draft is shown", () => {
     let s = st();
     for (const ch of "one") s = reduce(s, { name: "char", ch }, ctx).state;
-    s = reduce(s, { name: "tab" }, ctx).state;
+    for (const k of ["escape", "down", "enter"] as const) s = reduce(s, { name: k }, ctx).state;
     for (const ch of "two") s = reduce(s, { name: "char", ch }, ctx).state;
     expect(s.drafts).toEqual({ "job-a": "one", "job-b": "two" });
 
@@ -129,7 +145,8 @@ describe("reduce one-screen helpers", () => {
     expect(sentB.state.drafts["job-b"]).toBeUndefined();
     expect(sentB.state.drafts["job-a"]).toBe("one");
 
-    const back = reduce(sentB.state, { name: "shift-tab" }, ctx).state;
+    let back = sentB.state;
+    for (const k of ["escape", "up", "enter"] as const) back = reduce(back, { name: k }, ctx).state;
     expect(back.selected).toBe("job-a");
     const sentA = reduce(back, { name: "enter" }, ctx);
     expect(sentA.effects).toEqual([{ type: "send", jobId: "job-a", text: "one" }]);
@@ -187,7 +204,8 @@ describe("reduce one-screen helpers", () => {
     expect(typed.state.confirmStop).toBeUndefined();
     expect(reduce(typed.state, { name: "ctrl-x" }, ctx).effects).toEqual([]);
 
-    const switched = reduce(first.state, { name: "tab" }, ctx);
+    let switched = { state: first.state, effects: [] as unknown[] };
+    for (const k of ["escape", "escape", "down"] as const) switched = reduce(switched.state, { name: k }, ctx);
     expect(switched.state.confirmStop).toBeUndefined();
     const xAgain = reduce(switched.state, { name: "ctrl-x" }, ctx);
     expect(xAgain.effects).toEqual([]);
@@ -201,27 +219,23 @@ describe("reduce one-screen helpers", () => {
     expect(r.state.expanded).toBe(false);
   });
 
-  it("escape cancels a pending stop first, then clears the shown draft, then quits", () => {
+  it("escape cancels a pending stop first, then goes back to the list keeping drafts, then quits", () => {
     const pending = reduce(st(), { name: "ctrl-x" }, ctx).state;
     const cancelled = reduce(pending, { name: "escape" }, ctx);
     expect(cancelled.effects).toEqual([]);
     expect(cancelled.state.confirmStop).toBeUndefined();
     expect(cancelled.state.selected).toBe("job-a");
+    expect(cancelled.state.open).toBe(true);
 
     const withDraft = st({ drafts: { "job-a": "draft", "job-b": "other" } });
-    const cleared = reduce(withDraft, { name: "escape" }, ctx);
-    expect(cleared.effects).toEqual([]);
-    expect(cleared.state.drafts["job-a"]).toBeUndefined();
-    expect(cleared.state.drafts["job-b"]).toBe("other");
+    const back = reduce(withDraft, { name: "escape" }, ctx);
+    expect(back.effects).toEqual([]);
+    expect(back.state.open).toBe(false);
+    expect(back.state.drafts).toEqual({ "job-a": "draft", "job-b": "other" });
 
-    const quit = reduce(cleared.state, { name: "escape" }, ctx);
+    const quit = reduce(back.state, { name: "escape" }, ctx);
     expect(quit.effects).toEqual([{ type: "quit", interrupted: false }]);
-
-    const otherDraftOnly = st({ drafts: { "job-b": "other" } });
-    expect(reduce(otherDraftOnly, { name: "escape" }, ctx).effects).toEqual([
-      { type: "quit", interrupted: false },
-    ]);
-    expect(reduce(st({ confirmStop: "job-a" }), { name: "escape" }, ctx).effects).toEqual([]);
+    expect(reduce(st({ open: false, confirmStop: "job-a" }), { name: "escape" }, ctx).effects).toEqual([]);
   });
 
   it("scrolls up and down with arrows and paging, clamped at zero", () => {

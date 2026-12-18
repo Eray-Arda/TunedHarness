@@ -207,7 +207,7 @@ function startApp(
 }
 
 describe("runWatchApp", () => {
-  it("shows the selected helper row and its transcript on the one screen, and escapes to quit", async () => {
+  it("opens the selected helper with enter to show its transcript, and escapes back then quits", async () => {
     const repo = makeRepo();
     const job = makeJob(repo, "a1f3");
     writeJob(
@@ -215,17 +215,22 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "hello from helper" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     const screen = app.lastFrameText();
     expect(screen).toContain("▌● a1f3");
     expect(screen).toContain("hello from helper");
-    expect(screen).toContain("tab next helper");
+    expect(screen).toContain("esc back");
 
+    app.input.emitData("\x1b");
+    expect(app.done).toBe(false);
+    expect(app.lastFrameText()).not.toContain("hello from helper");
+    expect(app.lastFrameText()).toContain("enter open");
     app.input.emitData("\x1b");
     await app.promise;
     expect(app.done).toBe(true);
   });
 
-  it("switches helpers with tab and shift-tab, keeping drafts per helper and sending to the shown one", async () => {
+  it("selects helpers with arrows and opens them with enter, keeping drafts per helper", async () => {
     const repo = makeRepo();
     const a = makeJob(repo, "aaaa");
     const b = makeJob(repo, "bbbb");
@@ -233,13 +238,24 @@ describe("runWatchApp", () => {
     const dirB = writeJob(repo, b);
     const app = startApp(repo, new JobManager(repo));
     expect(app.lastFrameText()).toContain("▌● aaaa");
+    expect(app.lastFrameText()).toContain("enter open");
 
+    // Tab no longer switches helpers.
     app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+
+    // Arrows move the selection in the list without opening the helper.
+    app.input.emitData("\x1b[B");
     expect(app.lastFrameText()).toContain("▌● bbbb");
+    expect(app.lastFrameText()).toContain("enter open");
+    app.input.emitData("\r");
+    expect(app.lastFrameText()).toContain("esc back");
     app.input.emitData("to-b");
 
-    app.input.emitData("\x1b[Z");
+    app.input.emitData("\x1b");
+    app.input.emitData("\x1b[A");
     expect(app.lastFrameText()).toContain("▌● aaaa");
+    app.input.emitData("\r");
     expect(app.lastFrameText()).not.toContain("to-b");
     app.input.emitData("to-a");
     app.input.emitData("\r");
@@ -247,18 +263,15 @@ describe("runWatchApp", () => {
     expect(listMessages(dirA)[0].text).toBe("to-a");
     expect(listMessages(dirB).length).toBe(0);
 
-    app.input.emitData("\t");
+    app.input.emitData("\x1b");
+    app.input.emitData("\x1b[B");
+    app.input.emitData("\r");
     expect(app.lastFrameText()).toContain("▌● bbbb");
     expect(app.lastFrameText()).toContain("to-b");
     app.input.emitData("\r");
     await waitFor(() => listMessages(dirB).length === 1);
     expect(listMessages(dirB)[0].text).toBe("to-b");
     expect(listMessages(dirA).length).toBe(1);
-
-    app.input.emitData("\x1b[Z");
-    expect(app.lastFrameText()).toContain("▌● aaaa");
-    app.input.emitData("\x1b[Z");
-    expect(app.lastFrameText()).toContain("▌● bbbb");
     await app.quit();
   });
 
@@ -270,7 +283,7 @@ describe("runWatchApp", () => {
     writeJob(repo, b);
     const app = startApp(repo, new JobManager(repo));
     expect(app.lastFrameText()).toContain("▌● aaaa");
-    app.input.emitData("\t");
+    app.input.emitData("\x1b[B");
     expect(app.lastFrameText()).toContain("▌● bbbb");
 
     writeJob(repo, makeJob(repo, "0000"));
@@ -291,6 +304,7 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "first line" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     expect(app.lastFrameText()).toContain("first line");
     expect(app.lastFrameText()).not.toContain("second line");
 
@@ -309,6 +323,7 @@ describe("runWatchApp", () => {
     const job = makeJob(repo, "bb01");
     const dir = writeJob(repo, job);
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     expect(app.lastFrameText()).toContain("▌● bb01");
 
     app.input.emitData("hi");
@@ -327,6 +342,7 @@ describe("runWatchApp", () => {
     const job = makeJob(repo, "bb02");
     const dir = writeJob(repo, job);
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     const bytes = Buffer.from("é", "utf8");
     app.input.emitData(bytes.subarray(0, 1));
     app.input.emitData(bytes.subarray(1));
@@ -349,6 +365,7 @@ describe("runWatchApp", () => {
     writeJob(repo, running);
     writeJob(repo, dependent);
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     expect(app.lastFrameText()).toContain("▌● aaaa");
 
     app.input.emitData("\x18");
@@ -373,6 +390,7 @@ describe("runWatchApp", () => {
     });
     writeJob(repo, done);
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     app.input.emitData("\x18");
     app.input.emitData("\x18");
     expect(app.lastFrameText()).toContain("already finished");
@@ -384,11 +402,12 @@ describe("runWatchApp", () => {
     const repo = makeRepo();
     writeJob(repo, makeJob(repo, "c001"));
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     expect(app.output()).toContain("\x1b[?1049h");
     expect(app.output()).toContain("\x1b[?2004h");
     expect(app.output()).toContain("\x1b[?25l");
 
-    app.input.emitData("\x1b");
+    app.input.emitData("\x1b\x1b");
     await app.promise;
 
     const out = app.output();
@@ -408,6 +427,7 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "body text here" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo), { size: { columns: 80, rows: 24 } });
+    app.input.emitData("\r"); // open the selected helper
     expect(app.lastFrameText()).toContain("▌● e001");
 
     app.resize(20, 5);
@@ -444,6 +464,7 @@ describe("runWatchApp", () => {
       throw new Error("status must not be called");
     };
     const app = startApp(repo, mgr, { intervalMs: 10 });
+    app.input.emitData("\r"); // open the selected helper
     await sleep(60);
     expect(readJobState(repo, queued.id)).toBe("queued");
     expect(existsSync(queued.worktree)).toBe(false);
@@ -460,6 +481,7 @@ describe("runWatchApp", () => {
       JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "still here" }] } }) + "\n",
     );
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     expect(app.lastFrameText()).toContain("still here");
 
     job.state = "done";
@@ -489,6 +511,7 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const app = startApp(repo, fakeMgr);
+    app.input.emitData("\r"); // open the selected helper
     app.input.emitData("hi");
     app.input.emitData("\r");
     await waitFor(() => app.lastFrameText().includes("restart refused"));
@@ -514,11 +537,12 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const app = startApp(repo, fakeMgr);
+    app.input.emitData("\r"); // open the selected helper
     app.input.emitData("hi");
     app.input.emitData("\r");
     expect(calls).toEqual([{ id: job.id, from: "user", text: "hi" }]);
 
-    app.input.emitData("\x1b");
+    app.input.emitData("\x1b\x1b");
     await sleep(20);
     expect(app.done).toBe(false);
     const restoredAt = app.output().lastIndexOf("\x1b[?1049l");
@@ -547,10 +571,11 @@ describe("runWatchApp", () => {
     writeFileSync(lockPath, String(process.pid));
 
     const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
     app.input.emitData("hi");
     app.input.emitData("\r");
     await sleep(20);
-    app.input.emitData("\x1b");
+    app.input.emitData("\x1b\x1b");
     await sleep(20);
     rmSync(lockPath, { force: true });
     await app.promise;
@@ -581,6 +606,7 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const appWithTask = startApp(repo, mgrWithTask, { intervalMs: 10 });
+    appWithTask.input.emitData("\r"); // open the selected helper
     appWithTask.input.emitData("hi");
     appWithTask.input.emitData("\r");
     await sleep(50);
@@ -597,6 +623,7 @@ describe("runWatchApp", () => {
       status: () => { throw new Error("status called"); },
     } as unknown as JobManager;
     const appWaiting = startApp(repo, mgrWaiting, { intervalMs: 10 });
+    appWaiting.input.emitData("\r"); // open the selected helper
     appWaiting.input.emitData("hi");
     appWaiting.input.emitData("\r");
     await waitFor(() => slotStarts > 0);

@@ -159,6 +159,7 @@ export async function runWatchApp(
   const buildViewInput = (size: { columns: number; rows: number }): ViewInput => ({
     rows: rowsData,
     selected: state.selected,
+    open: state.open,
     entries: selectedEntries,
     messages: selectedMessages,
     truncated: selectedTruncated,
