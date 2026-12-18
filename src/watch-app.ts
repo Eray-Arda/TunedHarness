@@ -284,6 +284,7 @@ export async function runWatchApp(
     if (!res.ok) return res.hint;
     switch (res.delivery) {
       case "queued": return "queued";
+      case "interrupting": return "interrupting";
       case "restarted": return "restarted";
       case "with_task": return "queued";
       case "waiting_for_slot": return "waiting: no free slot";

@@ -212,16 +212,23 @@ export function createServer(
         "Send a message from the orchestrator to a helper. It is saved in the job's inbox and delivered to the helper's " +
         "input: a running helper reads it after its current tool call returns; a queued helper receives it after its task " +
         "starts; a finished (done/failed) or stopped helper is restarted in the same session and worktree with the message. " +
-        "Returns `ok:true` with the `messageId`, the job `state` and `delivery` (queued, restarted, waiting_for_slot, " +
+        "Returns `ok:true` with the `messageId`, the job `state` and `delivery` (queued, interrupting, restarted, waiting_for_slot, " +
         "waiting_for_keys, with_task). A refusal (e.g. merged, cleaned up, never started, wrong worktree) is a normal result " +
         "with `ok:false` and a `reason`/`hint`, not a tool error. Blank or oversized text fails with code BAD_MESSAGE. " +
+        "Set `interrupt: true` to cut off the helper's current step (a running command is cancelled, a long thought is cut short) " +
+        "while keeping its session and work, so the message is read at once; it applies only to a running helper. " +
         "Recipients can be any job; the user can also message helpers from `harness watch`.",
       inputSchema: {
         jobId: z.string().describe("Job id."),
         text: z.string().describe("Message text for the helper (non-blank, at most 20000 characters)."),
+        interrupt: z.boolean().optional().describe(
+          "For a running helper: cut off its current step (a running command is cancelled, a long thought is cut short) " +
+          "so the message is read at once, while keeping its session and work. Queued or finished jobs ignore it.",
+        ),
       },
     },
-    runWith(async (a: { jobId: string; text: string }) => jobs.message(a.jobId, "orchestrator", a.text)),
+    runWith(async (a: { jobId: string; text: string; interrupt?: boolean }) =>
+      jobs.message(a.jobId, "orchestrator", a.text, { interrupt: a.interrupt === true })),
   );
 
   server.registerTool(
