@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
+import type { McpCacheProxyConfig } from "./mcp-cache.js";
 
 export interface HelperLaunch {
   bin: string;
@@ -62,6 +63,10 @@ const SCRUBBED = SCRUBBED_ENV_NAMES;
 function confineHookCommand(): string {
   const hookPath = fileURLToPath(new URL("./hooks/confine.js", import.meta.url));
   return `"${process.execPath}" "${hookPath}"`;
+}
+
+function mcpCacheScriptPath(): string {
+  return fileURLToPath(new URL("./mcp-cache.js", import.meta.url));
 }
 
 /** Names of environment variables this profile and helper config need but `env` lacks. */
@@ -215,16 +220,35 @@ export function buildHelperLaunch(input: {
 
   let mcpConfigFile: string | undefined;
   if (Object.keys(mcpServers).length > 0) {
+    const cacheDir = join(home, "mcp-cache");
     const mcpConfig = {
       mcpServers: Object.fromEntries(
-        Object.entries(mcpServers).map(([name, s]) => [
-          name,
-          {
-            command: s.command,
-            args: s.args ?? [],
-            env: Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`])),
+        Object.entries(mcpServers).map(
+          ([name, s]): [string, { command: string; args: string[]; env: Record<string, string> }] => {
+            const serverEnv = Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`]));
+            if (!s.cache) {
+              return [name, { command: s.command, args: s.args ?? [], env: serverEnv }];
+            }
+            const proxyFile = join(profilesDir, `${profileName}.mcp-cache.${name}.json`);
+            const proxyConfig: McpCacheProxyConfig = {
+              server: name,
+              cacheDir,
+              cache: s.cache,
+            };
+            // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
+            const tmpProxyFile = `${proxyFile}.${process.pid}.${Date.now()}.tmp`;
+            writeFileSync(tmpProxyFile, JSON.stringify(proxyConfig, null, 2) + "\n");
+            renameSync(tmpProxyFile, proxyFile);
+            return [
+              name,
+              {
+                command: process.execPath,
+                args: [mcpCacheScriptPath(), "--config", proxyFile, "--", s.command, ...(s.args ?? [])],
+                env: serverEnv,
+              },
+            ];
           },
-        ]),
+        ),
       ),
     };
     mcpConfigFile = join(profilesDir, `${profileName}.mcp.json`);
