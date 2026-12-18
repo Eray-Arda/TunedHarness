@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { entryPath, recordStat, resultKey, writeEntry, type ResultEntry } from "../src/mcp-cache-store.js";
+import { entryPath, lockPath, recordStat, resultKey, writeEntry, type ResultEntry } from "../src/mcp-cache-store.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const upstream = { command: "npx", args: ["-y", "@brave/brave-search-mcp-server@2.2.0"] };
@@ -57,6 +57,7 @@ describe("harness cache", () => {
     expect(r.stdout).toContain("2 hits");
     expect(r.stdout).toContain("1 miss");
     expect(r.stdout).toContain("2 entries");
+    expect(r.stdout).toMatch(/\d+(\.\d)? (B|KB|MB)/);
   });
 
   it("clear --expired removes only expired entries", () => {
@@ -87,5 +88,16 @@ describe("harness cache", () => {
     expect(existsSync(entryPath(dir, freshKey))).toBe(false);
     expect(existsSync(entryPath(dir, expiredKey))).toBe(false);
     expect(existsSync(join(dir, "stats"))).toBe(true);
+  });
+
+  it("clear reports entries kept in use", () => {
+    const dir = join(home, "mcp-cache");
+    const key = resultKey(upstream, "brave_web_search", { query: "in-use" });
+    writeEntry(dir, key, entry(Date.now() + 1_000_000));
+    writeFileSync(lockPath(dir, key), String(process.pid));
+    const r = run("cache", "clear");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("Removed 0 entries; kept 1 in use");
+    expect(existsSync(entryPath(dir, key))).toBe(true);
   });
 });
