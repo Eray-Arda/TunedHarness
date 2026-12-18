@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Caching MCP proxy: sits in front of a real stdio MCP server, answers repeated tool calls from
 // the shared on-disk cache, and starts the real server lazily only when it must.
-import { readFileSync, realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -44,6 +45,7 @@ interface UpstreamSpec {
 
 const DEFAULT_WAIT_MS = 60_000;
 const DEFAULT_POLL_MS = 200;
+const UPSTREAM_TIMEOUT_MS = 120_000;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -217,6 +219,7 @@ class CacheProxy {
     }
 
     const lockFile = lockPath(this.cacheDir, key);
+    mkdirSync(dirname(lockFile), { recursive: true });
     const deadline = Date.now() + this.waitMs;
     for (;;) {
       if (tryAcquireLock(lockFile)) {
@@ -242,7 +245,7 @@ class CacheProxy {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        return (await this.miss(tool, normalisedArgs, args, key, ttlHours)).result;
+        return await this.miss(tool, normalisedArgs, args, key, ttlHours);
       }
       await sleep(Math.min(this.pollMs, remaining));
     }
@@ -297,7 +300,11 @@ class CacheProxy {
       return { result: errorResult(e), storable: false };
     }
     try {
-      const result = (await client.callTool({ name: tool, arguments: args })) as CallToolResult;
+      const result = (await client.callTool(
+        { name: tool, arguments: args },
+        undefined,
+        { timeout: UPSTREAM_TIMEOUT_MS },
+      )) as CallToolResult;
       return { result, storable: result.isError !== true };
     } catch (e) {
       return { result: errorResult(e), storable: false };
