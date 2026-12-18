@@ -58,6 +58,15 @@ function errorResult(e: unknown): CallToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Best-effort diagnostics: cache and lifecycle I/O failures must never break a tool call. */
+function warn(message: string, e?: unknown): void {
+  process.stderr.write(`mcp-cache: ${message}${e === undefined ? "" : `: ${errorText(e)}`}\n`);
+}
+
 /** Pass the proxy's full environment to the upstream child (minus undefined entries). */
 function childEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
@@ -130,6 +139,7 @@ class CacheProxy {
   private readonly descKey: string;
   private upstream: Client | undefined;
   private upstreamStart: Promise<Client> | undefined;
+  private startingTransport: StdioClientTransport | undefined;
   private upstreamDescription: DescriptionEntry | undefined;
   private closing = false;
 
@@ -156,7 +166,14 @@ class CacheProxy {
 
   private ensureUpstream(): Promise<Client> {
     if (this.upstream) return Promise.resolve(this.upstream);
-    if (!this.upstreamStart) this.upstreamStart = this.startUpstream();
+    if (!this.upstreamStart) {
+      const start = this.startUpstream();
+      this.upstreamStart = start;
+      // Clear the memoized start when it fails so a later call can try again.
+      start.catch(() => {
+        if (this.upstreamStart === start) this.upstreamStart = undefined;
+      });
+    }
     return this.upstreamStart;
   }
 
@@ -168,36 +185,61 @@ class CacheProxy {
       stderr: "inherit",
     });
     const client = new Client({ name: "harness-mcp-cache", version: "0.1.0" });
-    await client.connect(transport);
+    // Record the child's transport as soon as it exists so shutdown can close a slow start.
+    this.startingTransport = transport;
+    try {
+      await client.connect(transport);
+      client.onclose = () => {
+        if (this.upstream === client) {
+          this.upstream = undefined;
+          this.upstreamStart = undefined;
+        }
+      };
 
-    const version = client.getServerVersion();
-    const serverInfo = {
-      name: version?.name ?? "upstream",
-      version: version?.version ?? "0.0.0",
-    };
-    const instructions = client.getInstructions();
-    const tools: unknown[] = [];
-    let cursor: string | undefined;
-    do {
-      const listed = await client.listTools(cursor === undefined ? undefined : { cursor });
-      tools.push(...listed.tools);
-      cursor = listed.nextCursor;
-    } while (cursor);
+      const version = client.getServerVersion();
+      const serverInfo = {
+        name: version?.name ?? "upstream",
+        version: version?.version ?? "0.0.0",
+      };
+      const instructions = client.getInstructions();
+      const tools: unknown[] = [];
+      let cursor: string | undefined;
+      do {
+        const listed = await client.listTools(cursor === undefined ? undefined : { cursor });
+        tools.push(...listed.tools);
+        cursor = listed.nextCursor;
+      } while (cursor);
 
-    const now = Date.now();
-    const entry: DescriptionEntry = {
-      kind: "description",
-      server: this.serverName,
-      storedAt: now,
-      expiresAt: now + DESCRIPTION_TTL_HOURS * 3_600_000,
-      serverInfo,
-      ...(instructions !== undefined ? { instructions } : {}),
-      tools,
-    };
-    writeEntry(this.cacheDir, this.descKey, entry);
-    this.upstreamDescription = entry;
-    this.upstream = client;
-    return client;
+      const now = Date.now();
+      const entry: DescriptionEntry = {
+        kind: "description",
+        server: this.serverName,
+        storedAt: now,
+        expiresAt: now + DESCRIPTION_TTL_HOURS * 3_600_000,
+        serverInfo,
+        ...(instructions !== undefined ? { instructions } : {}),
+        tools,
+      };
+      // Keep the in-memory description even when the cache is unwritable.
+      this.upstreamDescription = entry;
+      try {
+        writeEntry(this.cacheDir, this.descKey, entry);
+      } catch (e) {
+        warn("failed to write server description", e);
+      }
+      this.upstream = client;
+      return client;
+    } catch (e) {
+      try {
+        await client.close();
+      } catch { /* ignore */ }
+      try {
+        await transport.close();
+      } catch { /* ignore */ }
+      throw e;
+    } finally {
+      if (this.startingTransport === transport) this.startingTransport = undefined;
+    }
   }
 
   async handleCall(tool: string, rawArgs: Record<string, unknown>): Promise<CallToolResult> {
@@ -214,33 +256,59 @@ class CacheProxy {
     const initial = this.readResult(key);
     if (initial) {
       logLine("hit", tool, key);
-      recordStat(this.cacheDir, "hit");
+      this.recordStatSafe("hit");
       return initial.result as CallToolResult;
     }
 
     const lockFile = lockPath(this.cacheDir, key);
-    mkdirSync(dirname(lockFile), { recursive: true });
+    let lockDirReady = true;
+    try {
+      mkdirSync(dirname(lockFile), { recursive: true });
+    } catch (e) {
+      warn("cache lock directory unavailable; calling upstream without a lock", e);
+      lockDirReady = false;
+    }
+    if (!lockDirReady) {
+      return await this.miss(tool, normalisedArgs, args, key, ttlHours);
+    }
+
     const deadline = Date.now() + this.waitMs;
     for (;;) {
-      if (tryAcquireLock(lockFile)) {
+      let acquired = false;
+      try {
+        acquired = tryAcquireLock(lockFile);
+      } catch (e) {
+        warn("failed to acquire cache lock; calling upstream without a lock", e);
+        return await this.miss(tool, normalisedArgs, args, key, ttlHours);
+      }
+      if (acquired) {
         try {
           const fresh = this.readResult(key);
           if (fresh) {
             logLine("wait-hit", tool, key);
-            recordStat(this.cacheDir, "hit");
+            this.recordStatSafe("hit");
             return fresh.result as CallToolResult;
           }
           return await this.miss(tool, normalisedArgs, args, key, ttlHours);
         } finally {
-          releaseLock(lockFile);
+          try {
+            releaseLock(lockFile);
+          } catch { /* best effort */ }
         }
       }
-      if (removeStaleLock(lockFile)) continue;
+      let staleRemoved = false;
+      try {
+        staleRemoved = removeStaleLock(lockFile);
+      } catch (e) {
+        warn("failed to inspect cache lock; calling upstream without a lock", e);
+        return await this.miss(tool, normalisedArgs, args, key, ttlHours);
+      }
+      if (staleRemoved) continue;
 
       const fresh = this.readResult(key);
       if (fresh) {
         logLine("wait-hit", tool, key);
-        recordStat(this.cacheDir, "hit");
+        this.recordStatSafe("hit");
         return fresh.result as CallToolResult;
       }
       const remaining = deadline - Date.now();
@@ -278,15 +346,21 @@ class CacheProxy {
       };
       try {
         writeEntry(this.cacheDir, key, entry);
-        recordStat(this.cacheDir, "miss");
       } catch (e) {
-        process.stderr.write(
-          `mcp-cache: failed to store result: ${e instanceof Error ? e.message : String(e)}\n`,
-        );
+        warn("failed to write cache entry", e);
       }
+      this.recordStatSafe("miss");
     }
     logLine("miss", tool, key);
     return call.result;
+  }
+
+  private recordStatSafe(kind: "hit" | "miss"): void {
+    try {
+      recordStat(this.cacheDir, kind);
+    } catch (e) {
+      warn(`failed to record cache ${kind}`, e);
+    }
   }
 
   private async callUpstream(
@@ -311,17 +385,30 @@ class CacheProxy {
     }
   }
 
+  isClosing(): boolean {
+    return this.closing;
+  }
+
   async shutdown(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
     try {
-      if (!this.upstream && this.upstreamStart) {
-        await Promise.race([this.upstreamStart.catch(() => undefined), sleep(1000)]);
+      const pending = this.startingTransport;
+      if (pending) {
+        try {
+          await Promise.race([pending.close(), sleep(2000)]);
+        } catch { /* ignore */ }
+      }
+      if (this.upstreamStart) {
+        await Promise.race([this.upstreamStart.catch(() => undefined), sleep(2000)]);
       }
       const client = this.upstream;
       this.upstream = undefined;
+      this.upstreamStart = undefined;
       if (client) {
-        await Promise.race([client.close().catch(() => undefined), sleep(2000)]);
+        try {
+          await Promise.race([client.close(), sleep(2000)]);
+        } catch { /* ignore */ }
       }
     } finally {
       process.exit(0);
@@ -333,7 +420,23 @@ async function main(): Promise<void> {
   const { configPath, upstream } = parseArgs(process.argv.slice(2));
   const config = loadConfig(configPath);
   const proxy = new CacheProxy(config, upstream);
-  const description = await proxy.ensureDescription();
+
+  // Wire shutdown before any upstream work so a closed stdin or signal during startup is honoured.
+  const stop = (): void => {
+    void proxy.shutdown();
+  };
+  process.stdin.on("end", stop);
+  process.stdin.on("close", stop);
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+
+  let description: DescriptionEntry;
+  try {
+    description = await proxy.ensureDescription();
+  } catch (e) {
+    if (proxy.isClosing()) return;
+    throw e;
+  }
 
   const server = new Server(description.serverInfo, {
     capabilities: { tools: { listChanged: false } },
@@ -348,23 +451,17 @@ async function main(): Promise<void> {
       (request.params.arguments ?? {}) as Record<string, unknown>,
     ),
   );
-  server.onclose = () => {
-    void proxy.shutdown();
-  };
-  process.stdin.on("end", () => {
-    void proxy.shutdown();
-  });
-  process.stdin.on("close", () => {
-    void proxy.shutdown();
-  });
-  process.on("SIGTERM", () => {
-    void proxy.shutdown();
-  });
-  process.on("SIGINT", () => {
-    void proxy.shutdown();
-  });
+  server.onclose = stop;
 
-  await server.connect(new StdioServerTransport());
+  try {
+    await server.connect(new StdioServerTransport());
+  } catch (e) {
+    if (proxy.isClosing() || process.stdin.readableEnded) {
+      void proxy.shutdown();
+      return;
+    }
+    throw e;
+  }
 }
 
 function isEntry(): boolean {

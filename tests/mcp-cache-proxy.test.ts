@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { spawn } from "node:child_process";
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
   type Dirent,
@@ -9,8 +10,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { McpCacheConfig } from "../src/config.js";
 import {
-  entryPath, lockPath, normaliseArgs, readStats, resultKey, writeEntry,
-  type ResultEntry,
+  descriptionKey, entryPath, lockPath, normaliseArgs, readStats, resultKey, writeEntry,
+  type DescriptionEntry, type ResultEntry,
 } from "../src/mcp-cache-store.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -108,6 +109,7 @@ function allFiles(dir: string): string[] {
 
 interface ConnectOptions {
   cache?: McpCacheConfig;
+  cacheDir?: string;
   waitMs?: number;
   pollMs?: number;
   env?: Record<string, string>;
@@ -124,7 +126,7 @@ function makeHarness(opts: { cache?: McpCacheConfig } = {}) {
   async function connect(extra: ConnectOptions = {}) {
     const config: Record<string, unknown> = {
       server: "brave",
-      cacheDir,
+      cacheDir: extra.cacheDir ?? cacheDir,
       cache: extra.cache ?? opts.cache ?? DEFAULT_CACHE,
     };
     if (extra.waitMs !== undefined) config.waitMs = extra.waitMs;
@@ -402,5 +404,84 @@ describe("mcp cache proxy", { timeout: 20_000 }, () => {
 
     const stats = readStats(h.cacheDir);
     expect(stats[0]).toMatchObject({ hits: 1, misses: 1 });
+  });
+
+  it("unwritable cache dir still answers from upstream", async () => {
+    const h = makeHarness();
+    const blocker = join(h.root, "file.txt");
+    writeFileSync(blocker, "not a directory\n");
+    const badCacheDir = join(blocker, "cache");
+    const a = await h.connect({ cacheDir: badCacheDir });
+    const result = await call(a.client, "search", { query: "fallback" });
+    await close(a.client);
+
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toBe("result:fallback:0:noenv");
+  });
+
+  it("upstream that fails to list tools is retried on the next start", async () => {
+    const h = makeHarness();
+    const marker = join(h.root, "fail-list-once");
+    const now = Date.now();
+    const description: DescriptionEntry = {
+      kind: "description",
+      server: "brave",
+      storedAt: now,
+      expiresAt: now + 3_600_000,
+      serverInfo: { name: "fake-mcp-server", version: "1.0.0" },
+      instructions: "fake instructions",
+      tools: [],
+    };
+    writeEntry(h.cacheDir, descriptionKey(UPSTREAM), description);
+
+    const a = await h.connect({ env: { FAKE_MCP_FAIL_LIST_ONCE: marker } });
+    const first = await call(a.client, "search", { query: "retry" });
+    expect(first.isError).toBe(true);
+    const second = await call(a.client, "search", { query: "retry" });
+    await close(a.client);
+
+    expect(second.isError).toBeFalsy();
+    expect(text(second)).toBe("result:retry:0:noenv");
+    expect(calls(h.log(), "search")).toBe(1);
+    expect(starts(h.log())).toBe(2);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it("stdin close during a slow start exits 0", async () => {
+    const h = makeHarness();
+    const configFile = join(h.root, "slow-start.json");
+    writeFileSync(
+      configFile,
+      JSON.stringify({ server: "brave", cacheDir: h.cacheDir, cache: DEFAULT_CACHE }),
+    );
+    const child = spawn(
+      process.execPath,
+      [PROXY, "--config", configFile, "--", UPSTREAM.command, ...UPSTREAM.args],
+      {
+        env: { ...envRecord(), FAKE_MCP_LOG: h.logFile, FAKE_MCP_START_DELAY_MS: "3000" },
+        stdio: ["pipe", "ignore", "ignore"],
+      },
+    );
+    const exitPromise = new Promise<number | null>((resolve) => {
+      child.once("exit", (code) => resolve(code));
+    });
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("proxy did not exit within 6 s"));
+      }, 6000);
+    });
+
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const closedAt = Date.now();
+      child.stdin?.end();
+      const code = await Promise.race([exitPromise, timeout]);
+      expect(code).toBe(0);
+      expect(Date.now() - closedAt).toBeLessThan(6000);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   });
 });
