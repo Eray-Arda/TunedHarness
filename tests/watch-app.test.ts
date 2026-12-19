@@ -337,6 +337,108 @@ describe("runWatchApp", () => {
     await app.quit();
   });
 
+  it("Tab toggles interrupt mode in the message box", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "bb03");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
+    expect(app.lastFrameText()).toContain("queue");
+    expect(app.lastFrameText()).not.toContain("interrupt now");
+
+    app.input.emitData("\t");
+    const interrupting = app.lastFrameText();
+    expect(interrupting).toContain("interrupt now");
+    expect(interrupting).not.toContain("queue");
+
+    app.input.emitData("\t");
+    const queue = app.lastFrameText();
+    expect(queue).toContain("queue");
+    expect(queue).not.toContain("interrupt now");
+    await app.quit();
+  });
+
+  it("sending in interrupt mode passes interrupt", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "bb04");
+    writeJob(repo, job);
+    const calls: {
+      id: string; from: string; text: string;
+      o?: { startOnly?: boolean; interrupt?: boolean };
+    }[] = [];
+    const fakeMgr = {
+      listJobs: () => [job],
+      message: async (
+        id: string,
+        from: string,
+        text: string,
+        o?: { startOnly?: boolean; interrupt?: boolean },
+      ): Promise<MessageResult> => {
+        calls.push({ id, from, text, o });
+        return { ok: true, messageId: "m1", state: "running", delivery: "interrupting" };
+      },
+      cancel: () => job,
+      startIfFree: () => false,
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const app = startApp(repo, fakeMgr);
+    app.input.emitData("\r"); // open the selected helper
+    app.input.emitData("hi");
+    app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("interrupt now");
+    app.input.emitData("\r");
+    await waitFor(() => calls.length === 1);
+    expect(calls).toEqual([
+      { id: job.id, from: "user", text: "hi", o: { startOnly: true, interrupt: true } },
+    ]);
+    await waitFor(() => app.lastFrameText().includes("interrupting"));
+    expect(app.lastFrameText()).toContain("interrupting");
+    await app.quit();
+  });
+
+  it("mode resets to queue after a send", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "bb05");
+    writeJob(repo, job);
+    const calls: {
+      text: string;
+      o?: { startOnly?: boolean; interrupt?: boolean };
+    }[] = [];
+    const fakeMgr = {
+      listJobs: () => [job],
+      message: async (
+        _id: string,
+        _from: string,
+        text: string,
+        o?: { startOnly?: boolean; interrupt?: boolean },
+      ): Promise<MessageResult> => {
+        calls.push({ text, o });
+        return { ok: true, messageId: `m${calls.length}`, state: "running", delivery: "interrupting" };
+      },
+      cancel: () => job,
+      startIfFree: () => false,
+      tick: () => { throw new Error("tick called"); },
+      status: () => { throw new Error("status called"); },
+    } as unknown as JobManager;
+    const app = startApp(repo, fakeMgr);
+    app.input.emitData("\r"); // open the selected helper
+    app.input.emitData("one");
+    app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("interrupt now");
+    app.input.emitData("\r");
+    await waitFor(() => calls.length === 1);
+    expect(calls[0].o).toEqual({ startOnly: true, interrupt: true });
+    await waitFor(() => app.lastFrameText().includes("interrupting"));
+
+    // No Tab before the second send: the box is back in queue mode.
+    app.input.emitData("two");
+    app.input.emitData("\r");
+    await waitFor(() => calls.length === 2);
+    expect(calls[1]).toEqual({ text: "two", o: { startOnly: true, interrupt: false } });
+    await app.quit();
+  });
+
   it("keeps a multi-byte character split across input chunks", async () => {
     const repo = makeRepo();
     const job = makeJob(repo, "bb02");

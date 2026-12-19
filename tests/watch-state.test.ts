@@ -110,9 +110,29 @@ describe("reduce one-screen helpers", () => {
     expect(reduce(st({ open: false, selected: undefined }), { name: "down" }, ctx).state.selected).toBe("job-a");
   });
 
-  it("tab does nothing", () => {
+  it("tab does nothing in the list", () => {
     expect(reduce(st({ open: false }), { name: "tab" }, ctx).state).toEqual(st({ open: false }));
-    expect(reduce(st(), { name: "tab" }, ctx).state).toEqual(st());
+  });
+
+  it("tab toggles interrupt mode in the open message box and enter sends with it", () => {
+    const on = reduce(st({ drafts: { "job-a": "hi" } }), { name: "tab" }, ctx);
+    expect(on.state.interrupt).toBe(true);
+    expect(on.effects).toEqual([]);
+    const sent = reduce(on.state, { name: "enter" }, ctx);
+    expect(sent.effects).toEqual([{ type: "send", jobId: "job-a", text: "hi", interrupt: true }]);
+    expect(sent.state.interrupt).toBeUndefined();
+    expect(sent.state.drafts).toEqual({});
+    const off = reduce(on.state, { name: "tab" }, ctx);
+    expect(off.state).toEqual(st({ drafts: { "job-a": "hi" } }));
+  });
+
+  it("opening or closing the message box resets the mode to queue", () => {
+    const opened = reduce(st({ open: false, interrupt: true }), { name: "enter" }, ctx);
+    expect(opened.state.open).toBe(true);
+    expect(opened.state.interrupt).toBeUndefined();
+    const back = reduce(st({ interrupt: true }), { name: "escape" }, ctx);
+    expect(back.state.open).toBe(false);
+    expect(back.state.interrupt).toBeUndefined();
   });
 
   it("enter opens the selected helper and escape returns to the list", () => {

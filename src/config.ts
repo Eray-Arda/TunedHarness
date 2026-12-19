@@ -28,6 +28,18 @@ export interface Profile {
   effort?: Effort;
 }
 
+export interface McpCacheConfig {
+  ttlHours: number;
+  tools: Record<string, number>;
+  ignoreCaseArgs: string[];
+}
+
+export const DEFAULT_CACHE_TTL_HOURS = 168;
+
+export function toolTtlHours(cache: McpCacheConfig, tool: string): number {
+  return Object.hasOwn(cache.tools, tool) ? cache.tools[tool] : cache.ttlHours;
+}
+
 export interface HarnessConfig {
   maxParallel: number;
   roles: Record<string, { profile: string; readOnly?: boolean; findings?: boolean; instructions?: string; effort?: Effort }>;
@@ -48,7 +60,7 @@ export interface HarnessConfig {
     /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
     allowLocalBinding: boolean;
     /** Extra MCP servers passed to every helper; env lists variable names whose values stay in the server's env. */
-    mcpServers: Record<string, { command: string; args?: string[]; env?: string[] }>;
+    mcpServers: Record<string, { command: string; args?: string[]; env?: string[]; cache?: McpCacheConfig }>;
   };
   /** Optional user command run when a helper job reaches done, failed or stalled. */
   notify?: NotifyConfig;
@@ -113,6 +125,26 @@ const mcpEnvNameSchema = z
     message: "MCP env name is reserved by the harness and cannot be listed in helper.mcpServers[].env",
   });
 
+const mcpCacheSchema = z
+  .union([
+    z.boolean(),
+    z.object({
+      ttlHours: z.number().nonnegative().optional(),
+      tools: z.record(z.string(), z.number().nonnegative()).optional(),
+      ignoreCaseArgs: z.array(z.string()).optional(),
+    }),
+  ])
+  .optional()
+  .transform((v): McpCacheConfig | undefined => {
+    if (v === undefined || v === false) return undefined;
+    if (v === true) return { ttlHours: DEFAULT_CACHE_TTL_HOURS, tools: {}, ignoreCaseArgs: [] };
+    return {
+      ttlHours: v.ttlHours ?? DEFAULT_CACHE_TTL_HOURS,
+      tools: v.tools ?? {},
+      ignoreCaseArgs: v.ignoreCaseArgs ?? [],
+    };
+  });
+
 const profileSchema = z
   .object({
     backend: z.enum(["opencode-go", "anthropic", "custom"]),
@@ -152,6 +184,7 @@ const configSchema = z.object({
             command: z.string().trim().min(1),
             args: z.array(z.string()).optional(),
             env: z.array(mcpEnvNameSchema).optional(),
+            cache: mcpCacheSchema,
           }),
         )
         .default({}),
@@ -278,6 +311,12 @@ profiles:                   # how a helper is run
 #       command: npx
 #       args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
 #       env: [BRAVE_API_KEY]
+#       cache:                 # optional; answer repeated searches from a machine-wide cache
+#         ttlHours: 168        # default cache lifetime in hours for this server's tools
+#         tools:               # optional per-tool overrides (0 = never cache)
+#           brave_news_search: 2
+#           brave_summarizer: 0
+#         ignoreCaseArgs: [query] # arguments compared without letter case
 # verify:                   # optional sandboxed check run after a helper commits changes
 #   command: npm test       # failure/timeout fails the job with the output tail
 #   timeoutMinutes: 10

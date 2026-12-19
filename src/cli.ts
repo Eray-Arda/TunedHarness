@@ -13,6 +13,8 @@ import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, setMode, type Mode } from "./state.js";
 import { doctorCmd } from "./doctor.js";
 import { watchCmd } from "./watch.js";
+import { cacheSummary, clearCache, readStats } from "./mcp-cache-store.js";
+import { harnessHome } from "./paths.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -404,6 +406,43 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: bool
   if (removed === 0) out("Nothing to clean.");
 }
 
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+export async function cacheStatsCmd(out: Out = console.log): Promise<void> {
+  const dir = join(harnessHome(), "mcp-cache");
+  if (!existsSync(dir)) {
+    out("No cache yet.");
+    return;
+  }
+  const days = readStats(dir);
+  let hits = 0;
+  let misses = 0;
+  for (const d of days) {
+    hits += d.hits;
+    misses += d.misses;
+    out(`${d.date}  ${plural(d.hits, "hit", "hits")}  ${plural(d.misses, "miss", "misses")}`);
+  }
+  const { entries, bytes } = cacheSummary(dir);
+  out(
+    `Totals: ${plural(hits, "hit", "hits")}, ${plural(misses, "miss", "misses")}, ` +
+    `${plural(entries, "entry", "entries")}, ${formatBytes(bytes)}`,
+  );
+}
+
+export async function cacheClearCmd(expiredOnly: boolean, out: Out = console.log): Promise<void> {
+  const { removed, skippedLocked } = clearCache(join(harnessHome(), "mcp-cache"), { expiredOnly });
+  const removedText = `Removed ${removed} entries`;
+  out(skippedLocked > 0 ? `${removedText}; kept ${skippedLocked} in use` : removedText);
+}
+
 export function buildProgram(): Command {
   const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees");
   const run = (fn: () => Promise<void>) => fn().catch((e) => {
@@ -436,6 +475,12 @@ export function buildProgram(): Command {
       const r = doctorCmd(process.cwd(), console.log);
       if (r.failures > 0) process.exitCode = 1;
     }));
+  const cache = p.command("cache").description("inspect or clear the shared helper MCP search cache");
+  cache.command("stats").description("show hits and misses per day (last 30 days), entries and size")
+    .action(() => run(() => cacheStatsCmd(console.log)));
+  cache.command("clear").description("remove cached entries and stale locks (stats are kept)")
+    .option("--expired", "remove only expired or unreadable entries")
+    .action((o: { expired?: boolean }) => run(() => cacheClearCmd(o.expired === true, console.log)));
   return p;
 }
 

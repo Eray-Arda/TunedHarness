@@ -15,6 +15,8 @@ export interface JobMessage {
   sentAt?: string;
   deliveredAt?: string;
   state: MessageState;
+  /** True when the message should interrupt the helper's current step to be read at once. */
+  interrupt?: true;
 }
 
 export const MAX_MESSAGE_CHARS = 20_000;
@@ -56,6 +58,7 @@ function readMessage(file: string, id: string): JobMessage | undefined {
   if (typeof sentAt === "string") m.sentAt = sentAt;
   const deliveredAt = raw.deliveredAt;
   if (typeof deliveredAt === "string") m.deliveredAt = deliveredAt;
+  if (raw.interrupt === true) m.interrupt = true;
   return m;
 }
 
@@ -67,7 +70,12 @@ function writeMessage(dir: string, m: JobMessage): void {
   renameSync(tmp, file);
 }
 
-export function addMessage(jobDir: string, from: MessageFrom, text: string): JobMessage {
+export function addMessage(
+  jobDir: string,
+  from: MessageFrom,
+  text: string,
+  o: { interrupt?: boolean } = {},
+): JobMessage {
   if (typeof text !== "string" || text.trim().length === 0) {
     throw new HarnessError("BAD_MESSAGE", "message text is blank");
   }
@@ -94,6 +102,7 @@ export function addMessage(jobDir: string, from: MessageFrom, text: string): Job
     text,
     createdAt: new Date().toISOString(),
     state: "queued",
+    ...(o.interrupt === true ? { interrupt: true as const } : {}),
   };
   writeMessage(dir, message);
   return message;

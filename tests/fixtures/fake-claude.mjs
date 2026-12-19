@@ -4,6 +4,8 @@
 // stall: emit init then hang silently. chatty: keep emitting events for ~3 s, then behave like ok.
 // chat: emit init and a tool_use, wait up to FAKE_WAIT_MS for a message, replay it, commit, emit result, exit on stdin end.
 // late-chat: emit result for turn 1, then on a message emit a new init, replay it and a second result, exit on stdin end.
+// interruptible: emit init + a tool_use, wait; on an interrupt control_request emit control_response success and an
+//   error_during_execution result; on the next user line emit init, replay, commit and a success result; exit on stdin end.
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -121,6 +123,48 @@ if (mode === "late-chat") {
       total_cost_usd: 0.02,
       usage: { input_tokens: 50, output_tokens: 10, cache_read_input_tokens: 3 },
       num_turns: 2, duration_ms: 200,
+    });
+  }
+  await closedPromise;
+  process.exit(0);
+}
+
+if (mode === "interruptible") {
+  emit({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "long work" } }] } });
+  let cursor = 1;
+  let userLine;
+  for (;;) {
+    const line = await waitForLine(cursor++);
+    if (line === undefined) break;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (parsed?.type === "control_request") {
+      if (parsed?.request?.subtype === "interrupt") {
+        emit({
+          type: "control_response",
+          response: { subtype: "success", request_id: parsed.request_id, response: { still_queued: [] } },
+        });
+        emit({
+          type: "result", subtype: "error_during_execution", is_error: true,
+          result: "interrupted", usage,
+        });
+      }
+      continue;
+    }
+    if (parsed?.type === "user") { userLine = line; break; }
+  }
+  if (userLine !== undefined) {
+    emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions", session_id: `fake-session-${id}` });
+    replay(userLine);
+    const n = readdirSync(cwd).filter((f) => f.startsWith("out-")).length + 1;
+    const file = `out-${n}.txt`;
+    writeFileSync(file, `output of ${id}\n`);
+    git("add", file);
+    git("commit", "-q", "-m", `fake work ${id}`);
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "chat done" }] } });
+    emit({
+      type: "result", subtype: "success", result: `Finished ${file}`,
+      total_cost_usd: 0.0123, usage, num_turns: 1, duration_ms: 50,
     });
   }
   await closedPromise;
