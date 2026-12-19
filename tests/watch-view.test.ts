@@ -278,10 +278,10 @@ describe("renderView goal (why) and GOAL block", () => {
     expect(plain).toContain("    why Fix the notes");
 
     const colored = view({ rows: [sel, other], selected: sel.job.id, height: 24, width: 80, color: true });
-    const selWhy = colored.find((l) => l.includes("why Find why"))!;
+    const selWhy = colored.find((l) => stripAnsi(l).includes("why Find why"))!;
     expect(selWhy).toContain("\x1b[36mwhy");
     expect(selWhy).toContain("\x1b[1mFind why");
-    const otherWhy = colored.find((l) => l.includes("why Fix the notes"))!;
+    const otherWhy = colored.find((l) => stripAnsi(l).includes("why Fix the notes"))!;
     expect(otherWhy).toContain("\x1b[2mFix the notes");
   });
 
