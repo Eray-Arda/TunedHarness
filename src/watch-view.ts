@@ -5,7 +5,7 @@ import { changesLabel, type Changes } from "./watch-changes.js";
 import {
   renderLine,
   safeText,
-  transcriptLines,
+  transcriptLinesWithHits,
   type Line,
   type Span,
   type Style,
@@ -33,6 +33,8 @@ export interface ViewInput {
   messages: JobMessage[];
   truncated: boolean;
   expanded: boolean;
+  /** Thinking blocks clicked open (entry `end` offsets); expanded globally when `expanded` is true. */
+  thinkingExpanded?: ReadonlySet<number>;
   scroll: number;
   input: string;
   /** True when the message box is set to interrupt the helper's current step; default queue. */
@@ -475,6 +477,8 @@ interface Computed {
   selIdx: number;
   selectedRow?: HelperRow;
   transcript: Line[];
+  /** For each transcript line, the thinking block it belongs to (entry `end` offset), if any. */
+  transcriptHits: (number | undefined)[];
   transcriptRows: number;
   helperLines: Line[];
   header?: Line;
@@ -503,6 +507,7 @@ function compute(input: ViewInput): Computed {
     tier: "empty",
     selIdx: 0,
     transcript: [],
+    transcriptHits: [],
     transcriptRows: 0,
     helperLines: [],
     separatorLines: [],
@@ -516,15 +521,18 @@ function compute(input: ViewInput): Computed {
   let selIdx = input.rows.findIndex((r) => r.job.id === input.selected);
   if (selIdx < 0) selIdx = 0;
   const selectedRow = input.rows[selIdx];
-  const transcript = transcriptLines({
+  const transcriptRender = transcriptLinesWithHits({
     entries: input.entries,
     messages: input.messages,
     width,
     expanded: input.expanded,
+    ...(input.thinkingExpanded !== undefined ? { thinkingExpanded: input.thinkingExpanded } : {}),
     jobState: selectedRow.job.state,
     worktree: selectedRow.job.worktree,
     truncated: input.truncated,
   });
+  const transcript = transcriptRender.lines;
+  const transcriptHits = transcriptRender.thinkingHits;
   const notice = input.notice !== undefined ? safeText(input.notice) : undefined;
   const hasNotice = notice !== undefined && notice.length > 0;
 
@@ -565,6 +573,7 @@ function compute(input: ViewInput): Computed {
       selIdx,
       selectedRow,
       transcript,
+      transcriptHits,
       transcriptRows,
       helperLines,
       header: headerLine(input, width),
@@ -592,6 +601,7 @@ function compute(input: ViewInput): Computed {
       selIdx,
       selectedRow,
       transcript,
+      transcriptHits,
       transcriptRows: Math.max(0, height - 2 - helperLines.length),
       helperLines,
       showInput: true,
@@ -614,6 +624,7 @@ function compute(input: ViewInput): Computed {
     selIdx,
     selectedRow,
     transcript,
+    transcriptHits,
     transcriptRows,
     helperLines,
     showInput,
@@ -627,23 +638,32 @@ function clampScroll(scroll: number, max: number): number {
   return Math.min(Math.max(0, Math.trunc(scroll)), max);
 }
 
+export interface ViewRender {
+  lines: string[];
+  /** For each screen line, the thinking block (entry `end` offset) it belongs to, if any. */
+  thinkingHits: (number | undefined)[];
+}
+
 /**
  * Pure renderer for the interactive watch screen: helper rows on top, the selected helper's
  * transcript below. Returns at most `height` lines, each at most `width` columns wide, painted
- * only when `color` is true.
+ * only when `color` is true, plus a per-line map of thinking blocks for mouse clicks.
  */
-export function renderView(input: ViewInput): string[] {
+export function renderViewWithHits(input: ViewInput): ViewRender {
   const c = compute(input);
-  if (c.height <= 0) return [];
+  if (c.height <= 0) return { lines: [], thinkingHits: [] };
   const color = input.color === true;
 
   if (c.tier === "empty") {
     const lines = [renderLine([span("Waiting for jobs…  esc quit", "dim")], c.width, color)];
     while (lines.length < c.height) lines.push("");
-    return lines.slice(0, c.height);
+    return { lines: lines.slice(0, c.height), thinkingHits: new Array(c.height).fill(undefined) };
   }
 
-  if (input.open !== true) return renderList(input, c, color);
+  if (input.open !== true) {
+    const lines = renderList(input, c, color);
+    return { lines, thinkingHits: new Array(lines.length).fill(undefined) };
+  }
 
   const lines: Line[] = [];
   const hints = openHints(input.interrupt === true ? "interrupt" : "queue");
@@ -651,12 +671,19 @@ export function renderView(input: ViewInput): string[] {
   const scroll = clampScroll(input.scroll, maxScroll);
   const start = Math.max(0, c.transcript.length - c.transcriptRows - scroll);
   const body: Line[] = c.transcriptRows > 0 ? c.transcript.slice(start, start + c.transcriptRows) : [];
+  const bodyHits: (number | undefined)[] = [];
+  for (let i = 0; i < c.transcriptRows; i++) {
+    const idx = start + i;
+    bodyHits.push(idx < c.transcript.length ? c.transcriptHits[idx] : undefined);
+  }
   while (body.length < c.transcriptRows) body.push([]);
 
+  let bodyStart = 0;
   if (c.tier === "A") {
     if (c.header) lines.push(c.header);
     lines.push(...c.helperLines);
     lines.push(...c.separatorLines);
+    bodyStart = lines.length;
     lines.push(...body);
     lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
     const selected = c.selectedRow;
@@ -664,12 +691,14 @@ export function renderView(input: ViewInput): string[] {
     lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, hints));
   } else if (c.tier === "B") {
     lines.push(...c.helperLines);
+    bodyStart = lines.length;
     lines.push(...body);
     const selected = c.selectedRow;
     lines.push(inputLine(input.input, selected ? safeText(shortId(selected.job.id)) : undefined, c.width));
     lines.push(c.notice !== undefined ? [span(c.notice, "warn")] : hintLine(c.width, hints));
   } else {
     lines.push(...c.helperLines);
+    bodyStart = lines.length;
     lines.push(...body);
     if (c.showNotice && c.notice !== undefined) lines.push([span(c.notice, "warn")]);
     if (c.showInput) {
@@ -679,8 +708,23 @@ export function renderView(input: ViewInput): string[] {
   }
 
   const painted = lines.map((line) => renderLine(line, c.width, color));
-  while (painted.length < c.height) painted.push("");
-  return painted.slice(0, c.height);
+  const thinkingHits: (number | undefined)[] = new Array(lines.length).fill(undefined);
+  for (let i = 0; i < bodyHits.length; i++) {
+    const idx = bodyStart + i;
+    if (idx >= 0 && idx < thinkingHits.length) thinkingHits[idx] = bodyHits[i];
+  }
+  while (painted.length < c.height) {
+    painted.push("");
+    thinkingHits.push(undefined);
+  }
+  return {
+    lines: painted.slice(0, c.height),
+    thinkingHits: thinkingHits.slice(0, c.height),
+  };
+}
+
+export function renderView(input: ViewInput): string[] {
+  return renderViewWithHits(input).lines;
 }
 
 /** The helper list alone: header, windowed rows, and the notice or key hints. */

@@ -5,7 +5,7 @@ import type { Entry } from "../src/transcript.js";
 import { displayWidth, stripAnsi } from "../src/text.js";
 import type { Changes } from "../src/watch-changes.js";
 import type { HelperRow } from "../src/watch-view.js";
-import { renderView, viewMaxScroll } from "../src/watch-view.js";
+import { renderView, renderViewWithHits, viewMaxScroll } from "../src/watch-view.js";
 
 const BASE = Date.parse("2026-06-01T12:00:00.000Z");
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -641,5 +641,53 @@ describe("renderView helper list", () => {
     expect(text).not.toContain("› message");
     expect(text).toContain("▌● bbbb");
     expect(lines[lines.length - 1]).toBe("↑↓ select  enter open  ^x^x stop  esc quit");
+  });
+});
+
+describe("renderView thinking blocks and hit map", () => {
+  const thinkingEntries = (): Entry[] => [
+    { kind: "thinking", text: "alpha reasoning first line", end: 10 },
+    { kind: "text", text: "answer prose", end: 20 },
+    { kind: "thinking", text: "beta reasoning", end: 30 },
+  ];
+
+  it("shows collapsed thinking by default and expanded when the global mode is on", () => {
+    const collapsed = view({ entries: thinkingEntries(), height: 24, width: 80 });
+    expect(collapsed.join("\n")).toContain("▸ thinking · alpha reasoning first line   1 line");
+    expect(collapsed.join("\n")).toContain("▸ thinking · beta reasoning   1 line");
+    expect(collapsed.join("\n")).not.toContain("▾ thinking");
+    const expanded = view({ entries: thinkingEntries(), height: 24, width: 80, expanded: true });
+    expect(expanded.join("\n")).toContain("▾ thinking");
+    expect(expanded.join("\n")).toContain("alpha reasoning first line");
+    expect(expanded.join("\n")).toContain("beta reasoning");
+    for (const line of collapsed) expect(displayWidth(line)).toBeLessThanOrEqual(80);
+    for (const line of expanded) expect(displayWidth(line)).toBeLessThanOrEqual(80);
+  });
+
+  it("reports which screen line belongs to each thinking block and expands only clicked blocks", () => {
+    const entries = thinkingEntries();
+    const rows = [makeRow()];
+    const base = {
+      rows, selected: rows[0].job.id, open: true, entries, messages: [], truncated: false,
+      expanded: false, scroll: 0, input: "", color: false, width: 80, height: 24, now: BASE,
+      stallMs: 15 * 60_000,
+    };
+    const rendered = renderViewWithHits(base);
+    const alphaRow = rendered.lines.findIndex((l) => l.startsWith("▸ thinking · alpha"));
+    const betaRow = rendered.lines.findIndex((l) => l.startsWith("▸ thinking · beta"));
+    expect(alphaRow).toBeGreaterThanOrEqual(0);
+    expect(betaRow).toBeGreaterThanOrEqual(0);
+    expect(rendered.thinkingHits[alphaRow]).toBe(10);
+    expect(rendered.thinkingHits[betaRow]).toBe(30);
+    const proseRow = rendered.lines.findIndex((l) => l.includes("answer prose"));
+    expect(proseRow).toBeGreaterThanOrEqual(0);
+    expect(rendered.thinkingHits[proseRow]).toBeUndefined();
+
+    const clicked = renderViewWithHits({ ...base, thinkingExpanded: new Set([30]) });
+    const headerRow = clicked.lines.findIndex((l) => l === "▾ thinking");
+    expect(headerRow).toBeGreaterThanOrEqual(0);
+    expect(clicked.thinkingHits[headerRow]).toBe(30);
+    expect(clicked.lines.join("\n")).toContain("▸ thinking · alpha reasoning first line");
+    expect(clicked.lines.join("\n")).toContain("beta reasoning");
   });
 });

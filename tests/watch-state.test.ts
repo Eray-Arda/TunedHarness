@@ -51,6 +51,25 @@ describe("parseKeys", () => {
     expect(parseKeys("\x1b[1;5A\x1b[3~x")).toEqual([{ name: "char", ch: "x" }]);
   });
 
+  it("parses SGR mouse press, release and wheel events without typing them as text", () => {
+    expect(parseKeys("\x1b[<0;12;5M\x1b[<0;12;5m\x1b[<64;1;2M")).toEqual([
+      { name: "mouse", button: 0, x: 12, y: 5, press: true },
+      { name: "mouse", button: 0, x: 12, y: 5, press: false },
+      { name: "mouse", button: 64, x: 1, y: 2, press: true },
+    ]);
+    expect(parseKeys("\x1b[<0;12;5Mx")).toEqual([
+      { name: "mouse", button: 0, x: 12, y: 5, press: true },
+      { name: "char", ch: "x" },
+    ]);
+  });
+
+  it("keeps a mouse sequence split across chunks as one mouse key", () => {
+    const feed = createKeyParser();
+    expect(feed("\x1b[<0;12")).toEqual([]);
+    expect(feed(";5M")).toEqual([{ name: "mouse", button: 0, x: 12, y: 5, press: true }]);
+    expect(feed("x")).toEqual([{ name: "char", ch: "x" }]);
+  });
+
   it("parses application cursor sequences and consumes other ESC O sequences whole", () => {
     expect(parseKeys("\x1bOA\x1bOB\x1bOCx")).toEqual([
       { name: "up" },

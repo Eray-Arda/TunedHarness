@@ -508,17 +508,98 @@ describe("runWatchApp", () => {
     expect(app.output()).toContain("\x1b[?1049h");
     expect(app.output()).toContain("\x1b[?2004h");
     expect(app.output()).toContain("\x1b[?25l");
+    expect(app.output()).toContain("\x1b[?1000h\x1b[?1006h");
 
     app.input.emitData("\x1b\x1b");
     await app.promise;
 
     const out = app.output();
+    expect(out).toContain("\x1b[?1000l\x1b[?1006l");
     expect(out).toContain("\x1b[?2004l");
     expect(out).toContain("\x1b[?25h");
     expect(out.endsWith("\x1b[?1049l")).toBe(true);
     expect(app.input.raw).toEqual([true, false]);
     expect(app.input.listenerCount()).toBe(0);
     expect(app.input.paused).toBeGreaterThan(0);
+  });
+
+  it("shows collapsed thinking, toggles the clicked block and keeps it across redraws without typing mouse text", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "th01");
+    const dir = writeJob(
+      repo,
+      job,
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "thinking", thinking: "alpha reasoning first line" }] } }) + "\n" +
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "thinking", thinking: "beta reasoning first line\nsecond beta line" }] } }) + "\n" +
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "visible answer" }] } }) + "\n",
+    );
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
+    const rows = (): string[] => frameLinesOf(app.chunks[app.chunks.length - 1] ?? "").map(visible);
+    let screen = rows().join("\n");
+    expect(screen).toContain("▸ thinking · alpha reasoning first line   1 line");
+    expect(screen).toContain("▸ thinking · beta reasoning first line");
+    expect(screen).not.toContain("▾ thinking");
+
+    const betaRow = rows().findIndex((l) => l.startsWith("▸ thinking · beta")) + 1;
+    expect(betaRow).toBeGreaterThan(0);
+    app.input.emitData(`\x1b[<0;5;${betaRow}M`);
+    screen = rows().join("\n");
+    expect(screen).toContain("▾ thinking");
+    expect(screen).toContain("second beta line");
+    expect(screen).toContain("▸ thinking · alpha reasoning first line");
+    expect(screen).not.toContain("[<0;");
+
+    appendFileSync(
+      join(dir, "stream.jsonl"),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "fresh entry" }] } }) + "\n",
+    );
+    app.resize(100, 24);
+    screen = rows().join("\n");
+    expect(screen).toContain("▾ thinking");
+    expect(screen).toContain("fresh entry");
+
+    app.input.emitData("hi");
+    expect(rows().some((l) => l === "› hi")).toBe(true);
+    const headerRow = rows().findIndex((l) => l === "▾ thinking") + 1;
+    expect(headerRow).toBeGreaterThan(0);
+    app.input.emitData(`\x1b[<0;5;${headerRow}M`);
+    screen = rows().join("\n");
+    expect(screen).not.toContain("▾ thinking");
+    expect(screen).toContain("▸ thinking · beta reasoning first line");
+    expect(screen).toContain("› hi");
+    expect(screen).not.toContain("second beta line");
+    await app.quit();
+  });
+
+  it("disables mouse reporting and restores the terminal when painting crashes", async () => {
+    const repo = makeRepo();
+    writeJob(repo, makeJob(repo, "c002"));
+    const input = new FakeInput(true);
+    const writes: string[] = [];
+    let crash = true;
+    const io: WatchIO = {
+      write: (s: string) => {
+        if (crash && s.startsWith("\x1b[H")) {
+          crash = false;
+          throw new Error("paint failed");
+        }
+        writes.push(s);
+      },
+      isTTY: true,
+      columns: 100,
+      input,
+      size: () => ({ columns: 100, rows: 24 }),
+    };
+    await expect(runWatchApp(repo, new JobManager(repo), io, {
+      all: false, color: false, intervalMs: 1000,
+    })).rejects.toThrow("paint failed");
+    const out = writes.join("");
+    expect(out).toContain("\x1b[?1000h\x1b[?1006h");
+    expect(out).toContain("\x1b[?1000l\x1b[?1006l");
+    expect(out).toContain("\x1b[?1049l");
+    expect(input.raw).toEqual([true, false]);
+    expect(input.listenerCount()).toBe(0);
   });
 
   it("redraws to the new size on resize", async () => {

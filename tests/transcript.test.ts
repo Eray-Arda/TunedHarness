@@ -99,19 +99,31 @@ describe("readTranscript", () => {
     expect(r.entries[1]).toMatchObject({ kind: "output", lines: ["green"] });
   });
 
-  it("skips thinking_tokens lines and thinking blocks", () => {
+  it("keeps non-empty thinking blocks and still skips thinking_tokens and empty/redacted thinking", () => {
     const dir = tmp();
     const thinkingTokens = '{"type":"system","subtype":"thinking_tokens","tokens":123}\n';
     const thinking = JSON.stringify({
       type: "assistant",
-      message: { content: [{ type: "thinking", thinking: "secret" }] },
+      message: {
+        content: [
+          { type: "thinking", thinking: "secret" },
+          { type: "thinking", thinking: "   " },
+          { type: "redacted_thinking", data: "hidden" },
+          { type: "thinking", thinking: "second thought" },
+        ],
+      },
     }) + "\n";
     const text = assistant([{ type: "text", text: "shown" }]);
     writeFileSync(join(dir, "stream.jsonl"), thinkingTokens + thinking + text);
     const r = readTranscript(dir);
-    expect(r.entries).toHaveLength(1);
-    expect(r.entries[0]).toMatchObject({ kind: "text", text: "shown" });
+    expect(r.entries.map((e) => e.kind)).toEqual(["thinking", "thinking", "text"]);
+    expect(r.entries[0]).toMatchObject({ kind: "thinking", text: "secret" });
+    expect(r.entries[1]).toMatchObject({ kind: "thinking", text: "second thought" });
+    expect(r.entries[2]).toMatchObject({ kind: "text", text: "shown" });
     expect(r.end).toBe(Buffer.byteLength(thinkingTokens + thinking + text));
+    const marker = formatEntry(r.entries[0], [], { width: 80, expanded: false, jobState: "running" });
+    expect(marker).toHaveLength(1);
+    expect(marker[0]).toBe("▸ thinking · secret   1 line");
   });
 
   it("shows a replayed message with its sender and label", () => {

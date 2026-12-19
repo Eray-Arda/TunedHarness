@@ -2,7 +2,8 @@ export type Key =
   | { name: "up" | "down" | "pageup" | "pagedown" | "enter" | "escape" | "backspace" | "ctrl-c" | "ctrl-o" | "ctrl-x" }
   | { name: "tab" | "shift-tab" }
   | { name: "char"; ch: string }
-  | { name: "paste"; text: string };
+  | { name: "paste"; text: string }
+  | { name: "mouse"; button: number; x: number; y: number; press: boolean };
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -36,6 +37,21 @@ function parseAvailable(s: string, final: boolean): { keys: Key[]; rest: string 
       }
       if (!final && rest.length >= 2 && PASTE_START.startsWith(rest)) {
         return { keys, rest };
+      }
+      if (rest.startsWith("\x1b[<")) {
+        const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rest);
+        if (mouse) {
+          keys.push({
+            name: "mouse",
+            button: Number(mouse[1]),
+            x: Number(mouse[2]),
+            y: Number(mouse[3]),
+            press: mouse[4] === "M",
+          });
+          i += mouse[0].length;
+          continue;
+        }
+        if (!final) return { keys, rest };
       }
       if (rest.startsWith("\x1bO")) {
         if (rest.length >= 3) {
