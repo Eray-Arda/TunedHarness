@@ -63,6 +63,7 @@ export function compactJob(
     queuePosition,
     reverted: job.revertedAt ? true : undefined,
     task: taskPreview(job.task),
+    ...(job.goal !== undefined ? { goal: job.goal } : {}),
     ...(messages && messages.length > 0 ? { messages } : {}),
   };
 }
@@ -130,6 +131,7 @@ export function createServer(
         "working tree. Dispatch several independent tasks to run them in parallel (extra jobs queue past maxParallel). " +
         "Next: call `wait` with the jobId(s), then `result`, and READ the changes with `diff` before calling `merge`. " +
         "Give the helper a self-contained task; it cannot see this conversation. " +
+        "`goal` is an optional one-sentence reason the helper is started (what it is for); it is stored with the job and shown on `harness watch`. " +
         "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD. " +
         "Use `dependsOn` when task B needs task A's output (e.g. B writes tests against the API A is building): " +
         "B stays queued until A is done, then starts with A's commits merged into its branch; `result` and `diff` for B show only B's own work, so review A through A's own job. " +
@@ -140,6 +142,9 @@ export function createServer(
       inputSchema: {
         role: z.string().describe("Role name from .harness/config.yaml, e.g. 'coder'."),
         task: z.string().describe("Complete, self-contained instructions for the helper."),
+        goal: z.string().optional().describe(
+          "One sentence: why this helper is started / what the overall goal is. Shown on `harness watch`.",
+        ),
         baseRef: z.string().optional().describe("Git ref to branch the worktree from. Default HEAD."),
         effort: z.enum(["high", "max"]).optional().describe(
           "Helper reasoning effort: 'high' or 'max'. Omit to use the role's effort, else the profile's, else 'high'.",
@@ -158,7 +163,7 @@ export function createServer(
     },
     runWith(async (a: {
       role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
-      effort?: "high" | "max";
+      effort?: "high" | "max"; goal?: string;
     }) => jobs.dispatch(a)),
   );
 
@@ -336,6 +341,7 @@ export function createServer(
         job: {
           ...r.job,
           task: taskPreview(r.job.task),
+          ...(r.job.goal !== undefined ? { goal: r.job.goal } : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(messages.length > 0 ? { messages } : {}),
         },

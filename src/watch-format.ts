@@ -458,15 +458,71 @@ function ruleBlock(text: string, width: number): Line[] {
   return wrapped.map((line) => (line.length > 0 ? [{ text: line, style: "dim" as Style }] : []));
 }
 
-export function transcriptLines(input: {
-  entries: Entry[]; messages: JobMessage[]; width: number; expanded: boolean;
-  jobState: JobState; worktree: string; truncated: boolean;
-}): Line[] {
+function thinkingRawLines(text: string): string[] {
+  const lines = text.replace(/\r\n|\r/g, "\n").split("\n");
+  while (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function thinkingCollapsedLine(text: string, width: number): Line {
+  const lines = thinkingRawLines(text);
+  const first = safeText(lines[0] ?? "").trim();
+  const count = Math.max(1, lines.length);
+  const countLabel = `${count} ${count === 1 ? "line" : "lines"}`;
+  const prefix = "▸ thinking · ";
+  const gap = "   ";
+  const avail = width - displayWidth(prefix) - displayWidth(gap) - displayWidth(countLabel);
+  if (avail >= 1) {
+    return [
+      { text: prefix, style: "dim" },
+      { text: truncate(first, avail), style: "dim" },
+      { text: gap, style: "dim" },
+      { text: countLabel, style: "dim" },
+    ];
+  }
+  return [{ text: truncate(`${prefix}${first}${gap}${countLabel}`, width), style: "dim" }];
+}
+
+function thinkingExpandedLines(text: string, width: number): Line[] {
+  const out: Line[] = [[{ text: "▾ thinking", style: "dim" }]];
+  const max = Math.max(1, width - 2);
+  for (const raw of thinkingRawLines(text)) {
+    const wrapped = wrap(safeText(raw), max);
+    for (const w of wrapped) {
+      out.push(w.length > 0
+        ? [{ text: "  ", style: "dim" }, { text: w, style: "dim" }]
+        : [{ text: "  ", style: "dim" }]);
+    }
+  }
+  out.push([]);
+  return out;
+}
+
+export interface TranscriptLinesInput {
+  entries: Entry[];
+  messages: JobMessage[];
+  width: number;
+  expanded: boolean;
+  jobState: JobState;
+  worktree: string;
+  truncated: boolean;
+  /** Thinking blocks whose entry `end` offset was clicked open. */
+  thinkingExpanded?: ReadonlySet<number>;
+}
+
+export interface TranscriptRender {
+  lines: Line[];
+  /** For each line, the `end` offset of the thinking block it belongs to (if any). */
+  thinkingHits: (number | undefined)[];
+}
+
+export function transcriptLinesWithHits(input: TranscriptLinesInput): TranscriptRender {
   const width = Number.isFinite(input.width) && input.width > 0 ? Math.floor(input.width) : 1;
   const opts = { width, expanded: input.expanded, worktree: input.worktree, live: input.jobState === "running" };
 
   type Item =
     | { kind: "text"; text: string }
+    | { kind: "thinking"; text: string; id: number }
     | { kind: "tool"; item: ToolItem }
     | { kind: "output"; output: Extract<Entry, { kind: "output" }> }
     | { kind: "message"; id: string }
@@ -480,6 +536,8 @@ export function transcriptLines(input: {
   for (const e of input.entries) {
     if (e.kind === "text") {
       items.push({ kind: "text", text: e.text });
+    } else if (e.kind === "thinking") {
+      items.push({ kind: "thinking", text: e.text, id: e.end });
     } else if (e.kind === "tool") {
       const item: ToolItem = { tool: e };
       items.push({ kind: "tool", item });
@@ -510,13 +568,18 @@ export function transcriptLines(input: {
     items.push({ kind: "message", id: m.id });
   }
 
-  const blocks: Line[][] = [];
-  if (input.truncated) blocks.push([[{ text: "(earlier output not shown)", style: "dim" }]]);
+  const blocks: { lines: Line[]; hit?: number }[] = [];
+  if (input.truncated) blocks.push({ lines: [[{ text: "(earlier output not shown)", style: "dim" }]] });
 
   for (const item of items) {
     let block: Line[] = [];
+    let hit: number | undefined;
     if (item.kind === "text") {
       block = proseBlock(item.text, width);
+    } else if (item.kind === "thinking") {
+      hit = item.id;
+      const open = input.expanded || (input.thinkingExpanded?.has(item.id) ?? false);
+      block = open ? thinkingExpandedLines(item.text, width) : [thinkingCollapsedLine(item.text, width)];
     } else if (item.kind === "tool") {
       block = renderTool(item.item, opts);
     } else if (item.kind === "output") {
@@ -545,15 +608,28 @@ export function transcriptLines(input: {
           : "── failed ──";
       block = ruleBlock(marker, width);
     }
-    if (block.length > 0 && block.some((l) => l.length > 0)) blocks.push(block);
+    if (block.length > 0 && block.some((l) => l.length > 0)) {
+      blocks.push(hit !== undefined ? { lines: block, hit } : { lines: block });
+    }
   }
 
   const out: Line[] = [];
+  const thinkingHits: (number | undefined)[] = [];
   for (const block of blocks) {
-    if (out.length > 0) out.push([]);
-    out.push(...block);
+    if (out.length > 0 && out[out.length - 1].length > 0) {
+      out.push([]);
+      thinkingHits.push(undefined);
+    }
+    for (const line of block.lines) {
+      out.push(line);
+      thinkingHits.push(block.hit);
+    }
   }
-  return out;
+  return { lines: out, thinkingHits };
+}
+
+export function transcriptLines(input: TranscriptLinesInput): Line[] {
+  return transcriptLinesWithHits(input).lines;
 }
 
 /** "" when there is no tool call yet. */

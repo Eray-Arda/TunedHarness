@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type { JobState } from "./jobs.js";
 import { listMessages, messageLabel, parseMessageIds, type JobMessage } from "./messages.js";
-import { stripAnsi, wrap } from "./text.js";
+import { stripAnsi, truncate, wrap } from "./text.js";
 
 /** Default maximum bytes read from the end of `stream.jsonl`. */
 export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
@@ -16,6 +16,7 @@ const PEEK_CUT_MARKER = "…(cut) ";
 
 export type Entry = { end: number } & (
   | { kind: "text"; text: string }
+  | { kind: "thinking"; text: string }
   | { kind: "tool"; name: string; arg: string; callId?: string }
   | { kind: "output"; lines: string[]; isError: boolean; callId?: string }
   | { kind: "message"; id: string }
@@ -103,10 +104,15 @@ function entriesFromEvent(ev: unknown, end: number): Entry[] {
     if (!Array.isArray(content)) return out;
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
-      const b = block as { type?: unknown; text?: unknown; name?: unknown; input?: unknown; id?: unknown };
+      const b = block as {
+        type?: unknown; text?: unknown; name?: unknown; input?: unknown; id?: unknown; thinking?: unknown;
+      };
       if (b.type === "text" && typeof b.text === "string") {
         const text = stripAnsi(b.text);
         if (text.length > 0) out.push({ kind: "text", text, end });
+      } else if (b.type === "thinking" && typeof b.thinking === "string") {
+        const text = stripAnsi(b.thinking);
+        if (text.trim().length > 0) out.push({ kind: "thinking", text, end });
       } else if (b.type === "tool_use" && typeof b.name === "string") {
         const name = stripAnsi(b.name);
         if (name.trim()) {
@@ -260,6 +266,14 @@ export function formatEntry(
 ): string[] {
   const width = o.width;
   if (e.kind === "text") return wrap(e.text, width);
+  if (e.kind === "thinking") {
+    const rawLines = e.text.replace(/\r\n|\r/g, "\n").split("\n");
+    const first = stripAnsi(rawLines[0] ?? "").trim();
+    let count = rawLines.length;
+    while (count > 1 && rawLines[count - 1] === "") count--;
+    const marker = `▸ thinking · ${first}   ${count} ${count === 1 ? "line" : "lines"}`;
+    return [truncate(marker, width)];
+  }
   if (e.kind === "tool") {
     const line = e.arg ? `⏺ ${e.name}(${e.arg})` : `⏺ ${e.name}`;
     return wrap(line, width);

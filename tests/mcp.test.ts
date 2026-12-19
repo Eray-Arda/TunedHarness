@@ -107,6 +107,10 @@ describe("mcp server", { timeout: 30_000 }, () => {
     expect(desc("result")).toMatch(/stale/);
     expect(desc("dispatch")).toMatch(/queuePosition/);
     expect(desc("dispatch")).toMatch(/blockedBy/);
+    expect(desc("dispatch")).toMatch(/goal/);
+    expect(desc("dispatch")).toMatch(/harness watch/);
+    const dispatch = tools.find((t) => t.name === "dispatch")!;
+    expect((dispatch.inputSchema as { properties: Record<string, unknown> }).properties).toHaveProperty("goal");
   });
 
   it("status/wait/cancel include lastActivityAt for a job with output", async () => {
@@ -237,13 +241,31 @@ describe("mcp server", { timeout: 30_000 }, () => {
       expect(j).not.toHaveProperty("worktree");
     };
     checkCompact(w.data.jobs[0]);
+    expect(w.data.jobs[0]).not.toHaveProperty("goal");
     const s = await call(client, "status", { jobId: d.data.jobId });
     checkCompact(s.data.jobs[0]);
+    expect(s.data.jobs[0]).not.toHaveProperty("goal");
 
     const r = await call(client, "result", { jobId: d.data.jobId });
     expect(r.data.job.task).toBe(task.slice(0, 80));
     expect(r.data.job.summary).toBeTruthy();
     expect(r.data.commits.length).toBeGreaterThan(0);
+  });
+
+  it("dispatch accepts goal; status, wait and result include it next to task", async () => {
+    const repo = makeRepo();
+    const client = await connect(repo);
+    const task = "y".repeat(200);
+    const d = await call(client, "dispatch", { role: "coder", task, goal: "  keep the build green  " });
+    const jobId = d.data.jobId as string;
+    const s = await call(client, "status", { jobId });
+    expect(s.data.jobs[0].goal).toBe("keep the build green");
+    expect(s.data.jobs[0].task).toBe(task.slice(0, 80));
+    const w = await call(client, "wait", { jobIds: [jobId], timeoutSec: 20 });
+    expect(w.data.jobs[0].goal).toBe("keep the build green");
+    const r = await call(client, "result", { jobId });
+    expect(r.data.job.goal).toBe("keep the build green");
+    expect(r.data.job.task).toBe(task.slice(0, 80));
   });
 
   it("result and diff show a dependent's own work; result names the model", async () => {

@@ -9,7 +9,7 @@ import { readTranscript, type Entry } from "./transcript.js";
 import { cleanText, stripAnsi } from "./text.js";
 import { createChangesReader } from "./watch-changes.js";
 import { activityPhrase, filesRead } from "./watch-format.js";
-import { renderView, viewMaxScroll, type HelperRow, type ViewInput } from "./watch-view.js";
+import { renderViewWithHits, viewMaxScroll, type HelperRow, type ViewInput } from "./watch-view.js";
 import {
   createKeyParser, initialState, reduce, syncSelection, type Effect, type Key, type WatchState,
 } from "./watch-state.js";
@@ -21,6 +21,8 @@ const ENTER_ALT = "\x1b[?1049h";
 const LEAVE_ALT = "\x1b[?1049l";
 const PASTE_ON = "\x1b[?2004h";
 const PASTE_OFF = "\x1b[?2004l";
+const MOUSE_ON = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF = "\x1b[?1000l\x1b[?1006l";
 const HIDE_CURSOR = "\x1b[?25l";
 const SHOW_CURSOR = "\x1b[?25h";
 const CURSOR_HOME = "\x1b[H";
@@ -85,6 +87,8 @@ export async function runWatchApp(
   let selectedMessages: JobMessage[] = [];
   let selectedTruncated = false;
   let stallMs = DEFAULT_STALL_MINUTES * 60_000;
+  const expandedThinking = new Set<number>();
+  let lastHits: (number | undefined)[] = [];
   const transcripts = new Map<string, CachedTranscript>();
   const retryStart = new Set<string>();
 
@@ -120,6 +124,7 @@ export async function runWatchApp(
   const restoreTerminal = (): void => {
     if (restored) return;
     restored = true;
+    safeWrite(MOUSE_OFF);
     safeWrite(PASTE_OFF);
     safeWrite(SHOW_CURSOR);
     safeWrite(LEAVE_ALT);
@@ -164,6 +169,7 @@ export async function runWatchApp(
     messages: selectedMessages,
     truncated: selectedTruncated,
     expanded: state.expanded,
+    thinkingExpanded: expandedThinking,
     scroll: state.scroll,
     input: state.selected !== undefined ? state.drafts[state.selected] ?? "" : "",
     interrupt: state.interrupt === true,
@@ -265,7 +271,9 @@ export async function runWatchApp(
 
   const renderCurrent = (): void => {
     const size = sizeNow();
-    paint(renderView(buildViewInput(size)), size.rows);
+    const rendered = renderViewWithHits(buildViewInput(size));
+    lastHits = rendered.thinkingHits;
+    paint(rendered.lines, size.rows);
   };
 
   const redraw = (): void => {
@@ -380,11 +388,40 @@ export async function runWatchApp(
   const decoder = new StringDecoder("utf8");
   const feed = createKeyParser();
 
+  const handleMouse = (key: Extract<Key, { name: "mouse" }>): void => {
+    if (!key.press) return;
+    if (key.button === 0) {
+      const hit = lastHits[key.y - 1];
+      if (hit === undefined) return;
+      if (expandedThinking.has(hit)) expandedThinking.delete(hit);
+      else expandedThinking.add(hit);
+      refresh();
+      renderCurrent();
+      return;
+    }
+    if ((key.button === 64 || key.button === 65) && state.open) {
+      refresh();
+      state = { ...state, notice: undefined };
+      const pageSize = Math.max(1, sizeNow().rows - 6);
+      const result = reduce(state, { name: key.button === 64 ? "up" : "down" }, { ids: lastRowIds, pageSize });
+      state = result.state;
+      runEffects(result.effects);
+      if (!quitting) {
+        refresh();
+        renderCurrent();
+      }
+    }
+  };
+
   const handleKeys = (chunk: string): void => {
     if (!chunk) return;
     const keys: Key[] = feed(chunk);
     for (const key of keys) {
       if (quitting) break;
+      if (key.name === "mouse") {
+        handleMouse(key);
+        continue;
+      }
       refresh();
       state = { ...state, notice: undefined };
       const pageSize = Math.max(1, sizeNow().rows - 6);
@@ -456,6 +493,7 @@ export async function runWatchApp(
     io.write(ENTER_ALT);
     io.write(PASTE_ON);
     io.write(HIDE_CURSOR);
+    io.write(MOUSE_ON);
     unsubscribeResize = io.onResize?.(onResize);
     input.on("data", onData);
     input.resume();

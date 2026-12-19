@@ -5,7 +5,7 @@ import type { Entry } from "../src/transcript.js";
 import { displayWidth, stripAnsi } from "../src/text.js";
 import type { Changes } from "../src/watch-changes.js";
 import type { HelperRow } from "../src/watch-view.js";
-import { renderView, viewMaxScroll } from "../src/watch-view.js";
+import { renderView, renderViewWithHits, viewMaxScroll } from "../src/watch-view.js";
 
 const BASE = Date.parse("2026-06-01T12:00:00.000Z");
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -119,8 +119,10 @@ describe("renderView layout and helper rows", () => {
     expect(otherRow).toContain("Interactive harness watch");
     expect(otherRow).toContain("demo/notes.md +3");
 
-    expect(lines[3].startsWith("── dff4 · ")).toBe(true);
-    expect(lines[3].endsWith("─")).toBe(true);
+    const rule = lines.find((l) => l.startsWith("── dff4 · "));
+    expect(rule).toBeDefined();
+    expect(rule).toContain("explorer");
+    expect(rule!.endsWith("─")).toBe(true);
     expect(lines.join("\n")).toContain("I'll read the screen first.");
     expect(lines[lines.length - 3]).toMatch(/^─+$/);
     expect(lines[lines.length - 2]).toBe("› message dff4");
@@ -259,6 +261,99 @@ describe("renderView layout and helper rows", () => {
     const line = view({ rows: [fresh] })[1];
     expect(line).toContain("first line");
     expect(line).not.toContain("second");
+  });
+});
+
+describe("renderView goal (why) and GOAL block", () => {
+  it("shows why under each helper row: selected text bold, others dim", () => {
+    const sel = makeRow({}, {
+      id: "20260101-120000-dff4", role: "explorer", task: "fallback task",
+      goal: "Find why the watch view is slow",
+    });
+    const other = makeRow({}, {
+      id: "20260101-120000-f11e", role: "coder", task: "other task", goal: "Fix the notes",
+    });
+    const plain = view({ rows: [sel, other], selected: sel.job.id, height: 24, width: 80 });
+    expect(plain).toContain("    why Find why the watch view is slow");
+    expect(plain).toContain("    why Fix the notes");
+
+    const colored = view({ rows: [sel, other], selected: sel.job.id, height: 24, width: 80, color: true });
+    const selWhy = colored.find((l) => stripAnsi(l).includes("why Find why"))!;
+    expect(selWhy).toContain("\x1b[36mwhy");
+    expect(selWhy).toContain("\x1b[1mFind why");
+    const otherWhy = colored.find((l) => stripAnsi(l).includes("why Fix the notes"))!;
+    expect(otherWhy).toContain("\x1b[2mFix the notes");
+  });
+
+  it("falls back to the first line of the original task when there is no goal", () => {
+    const row = makeRow({ activity: "Reading x" }, {
+      id: "20260101-120000-9999",
+      task: "follow-up instruction",
+      taskHistory: ["original task first\nsecond line"],
+    });
+    const lines = view({ rows: [row], selected: row.job.id, height: 20 });
+    expect(lines).toContain("    why original task first");
+    expect(lines.join("\n")).not.toContain("second line");
+    expect(lines.join("\n")).not.toContain("follow-up instruction");
+  });
+
+  it("truncates the why line and wraps GOAL at 50 columns with hanging indent and a 3-line cap", () => {
+    const goal = "Verify that every helper row explains why it was started on the interactive watch screen. "
+      .repeat(3);
+    const row = makeRow({}, { id: "20260101-120000-dff4", role: "explorer", task: "task", goal });
+    const lines = view({ rows: [row], selected: row.job.id, width: 50, height: 24 });
+    for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(50);
+    const why = lines.find((l) => l.startsWith("    why "))!;
+    expect(why.endsWith("…")).toBe(true);
+    const ruleIdx = lines.findIndex((l) => l.startsWith("── dff4 · explorer "));
+    expect(ruleIdx).toBeGreaterThan(0);
+    const goalLines: string[] = [];
+    for (const l of lines.slice(ruleIdx + 1)) {
+      if (l.startsWith("GOAL  ") || l.startsWith("      ")) goalLines.push(l);
+      else break;
+    }
+    expect(goalLines).toHaveLength(3);
+    expect(goalLines[0].startsWith("GOAL  ")).toBe(true);
+    for (const l of goalLines.slice(1)) expect(l.startsWith("      ")).toBe(true);
+    expect(goalLines[goalLines.length - 1].endsWith("…")).toBe(true);
+    for (const l of goalLines) expect(displayWidth(l)).toBeLessThanOrEqual(50);
+  });
+
+  it("fits many helpers with goals in the screen height, dropping unselected why lines first", () => {
+    const rows = [0, 1, 2].map((i) => makeRow({}, {
+      id: `job-000${i}`, role: "coder", task: `task ${i}`, goal: `goal number ${i}`,
+    }));
+    const lines = view({ rows, selected: rows[1].job.id, height: 12, width: 80 });
+    expect(lines).toHaveLength(12);
+    const all = lines.join("\n");
+    expect(all).toContain("why goal number 1");
+    expect(all).toContain("why goal number 0");
+    expect(all).not.toContain("why goal number 2");
+    for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(80);
+  });
+
+  it("drops all why lines on very small screens", () => {
+    const row = makeRow({ activity: "Reading x" }, {
+      id: "job-5555", task: "work", goal: "keep the build green",
+    });
+    const lines = view({ rows: [row], selected: row.job.id, height: 5, width: 50 });
+    expect(lines).toHaveLength(5);
+    expect(lines.join("\n")).not.toContain("    why");
+  });
+
+  it("collapses the GOAL block to the old single-line rule when height is tight", () => {
+    const rows = Array.from({ length: 10 }, (_, i) => makeRow({}, {
+      id: `job-${String(i).padStart(4, "0")}`,
+      role: "coder",
+      task: `task for ${i}`,
+      goal: i === 5 ? "g".repeat(200) : `goal for ${i}`,
+    }));
+    const lines = view({ rows, selected: rows[5].job.id, height: 12, width: 80 });
+    expect(lines).toHaveLength(12);
+    const all = lines.join("\n");
+    expect(all).not.toContain("GOAL  ");
+    expect(all).toContain("    why ggg");
+    expect(lines.some((l) => l.startsWith("── 0005 · task for 5 "))).toBe(true);
   });
 });
 
@@ -546,5 +641,53 @@ describe("renderView helper list", () => {
     expect(text).not.toContain("› message");
     expect(text).toContain("▌● bbbb");
     expect(lines[lines.length - 1]).toBe("↑↓ select  enter open  ^x^x stop  esc quit");
+  });
+});
+
+describe("renderView thinking blocks and hit map", () => {
+  const thinkingEntries = (): Entry[] => [
+    { kind: "thinking", text: "alpha reasoning first line", end: 10 },
+    { kind: "text", text: "answer prose", end: 20 },
+    { kind: "thinking", text: "beta reasoning", end: 30 },
+  ];
+
+  it("shows collapsed thinking by default and expanded when the global mode is on", () => {
+    const collapsed = view({ entries: thinkingEntries(), height: 24, width: 80 });
+    expect(collapsed.join("\n")).toContain("▸ thinking · alpha reasoning first line   1 line");
+    expect(collapsed.join("\n")).toContain("▸ thinking · beta reasoning   1 line");
+    expect(collapsed.join("\n")).not.toContain("▾ thinking");
+    const expanded = view({ entries: thinkingEntries(), height: 24, width: 80, expanded: true });
+    expect(expanded.join("\n")).toContain("▾ thinking");
+    expect(expanded.join("\n")).toContain("alpha reasoning first line");
+    expect(expanded.join("\n")).toContain("beta reasoning");
+    for (const line of collapsed) expect(displayWidth(line)).toBeLessThanOrEqual(80);
+    for (const line of expanded) expect(displayWidth(line)).toBeLessThanOrEqual(80);
+  });
+
+  it("reports which screen line belongs to each thinking block and expands only clicked blocks", () => {
+    const entries = thinkingEntries();
+    const rows = [makeRow()];
+    const base = {
+      rows, selected: rows[0].job.id, open: true, entries, messages: [], truncated: false,
+      expanded: false, scroll: 0, input: "", color: false, width: 80, height: 24, now: BASE,
+      stallMs: 15 * 60_000,
+    };
+    const rendered = renderViewWithHits(base);
+    const alphaRow = rendered.lines.findIndex((l) => l.startsWith("▸ thinking · alpha"));
+    const betaRow = rendered.lines.findIndex((l) => l.startsWith("▸ thinking · beta"));
+    expect(alphaRow).toBeGreaterThanOrEqual(0);
+    expect(betaRow).toBeGreaterThanOrEqual(0);
+    expect(rendered.thinkingHits[alphaRow]).toBe(10);
+    expect(rendered.thinkingHits[betaRow]).toBe(30);
+    const proseRow = rendered.lines.findIndex((l) => l.includes("answer prose"));
+    expect(proseRow).toBeGreaterThanOrEqual(0);
+    expect(rendered.thinkingHits[proseRow]).toBeUndefined();
+
+    const clicked = renderViewWithHits({ ...base, thinkingExpanded: new Set([30]) });
+    const headerRow = clicked.lines.findIndex((l) => l === "▾ thinking");
+    expect(headerRow).toBeGreaterThanOrEqual(0);
+    expect(clicked.thinkingHits[headerRow]).toBe(30);
+    expect(clicked.lines.join("\n")).toContain("▸ thinking · alpha reasoning first line");
+    expect(clicked.lines.join("\n")).toContain("beta reasoning");
   });
 });

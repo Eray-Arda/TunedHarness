@@ -3,7 +3,7 @@ import type { JobMessage } from "../src/messages.js";
 import type { Entry } from "../src/transcript.js";
 import { displayWidth, stripAnsi } from "../src/text.js";
 import {
-  activityPhrase, filesRead, relPath, renderLine, safeText, transcriptLines,
+  activityPhrase, filesRead, relPath, renderLine, safeText, transcriptLines, transcriptLinesWithHits,
   type Line,
 } from "../src/watch-format.js";
 
@@ -380,6 +380,95 @@ describe("transcriptLines messages and rules", () => {
     ]);
     for (const line of nonblank) expect(line.every((s) => s.style === "dim")).toBe(true);
     expect(lines.length).toBe(9);
+  });
+});
+
+describe("transcriptLines thinking blocks", () => {
+  const thought = "first line fits eighty columns nicely\nsecond\nthird";
+
+  it("collapses a thinking block to one dim line and cuts the first line with … at 50 columns", () => {
+    const wide = transcript({
+      entries: [{ kind: "thinking", text: thought, end: 7 }],
+      width: 80,
+    });
+    expect(wide).toHaveLength(1);
+    expect(plain(wide[0])).toBe("▸ thinking · first line fits eighty columns nicely   3 lines");
+    expect(wide[0].every((s) => s.style === "dim")).toBe(true);
+    expect(displayWidth(plain(wide[0]))).toBeLessThanOrEqual(80);
+
+    const narrow = transcript({
+      entries: [{ kind: "thinking", text: thought, end: 7 }],
+      width: 50,
+    });
+    expect(narrow).toHaveLength(1);
+    const narrowText = plain(narrow[0]);
+    expect(narrowText.startsWith("▸ thinking · ")).toBe(true);
+    expect(narrowText).toContain("…");
+    expect(narrowText.endsWith("   3 lines")).toBe(true);
+    expect(displayWidth(narrowText)).toBeLessThanOrEqual(50);
+    expect(narrow[0].every((s) => s.style === "dim")).toBe(true);
+
+    const single = transcript({
+      entries: [{ kind: "thinking", text: "only one line", end: 8 }],
+      width: 80,
+    });
+    expect(plain(single[0])).toBe("▸ thinking · only one line   1 line");
+  });
+
+  it("expands to a header, wrapped indented text and a trailing blank line at 80 and 50 columns", () => {
+    const text = "line one\nline two with several words to wrap at narrow widths and check indentation\nline three";
+    for (const width of [80, 50]) {
+      const lines = transcript({
+        entries: [{ kind: "thinking", text, end: 9 }],
+        width,
+        expanded: true,
+      });
+      const texts = textLines(lines);
+      expect(texts[0]).toBe("▾ thinking");
+      expect(texts[texts.length - 1]).toBe("");
+      const body = texts.slice(1, -1);
+      expect(body.length).toBeGreaterThanOrEqual(3);
+      for (const line of body) expect(line.startsWith("  ")).toBe(true);
+      expect(body.map((l) => l.slice(2)).join(" ")).toContain("line two with several words");
+      for (const line of lines) {
+        expect(displayWidth(plain(line))).toBeLessThanOrEqual(width);
+        expect(line.every((s) => s.style === "dim")).toBe(true);
+      }
+    }
+  });
+
+  it("expands only the clicked block, globally when expanded, and reports thinking hits per line", () => {
+    const entries: Entry[] = [
+      { kind: "thinking", text: "alpha thought", end: 10 },
+      { kind: "text", text: "middle prose", end: 20 },
+      { kind: "thinking", text: "beta thought\nsecond beta line", end: 30 },
+    ];
+    const clicked = transcriptLinesWithHits({
+      entries,
+      messages: [],
+      width: 80,
+      expanded: false,
+      thinkingExpanded: new Set([30]),
+      jobState: "running",
+      worktree: "/wt",
+      truncated: false,
+    });
+    const texts = textLines(clicked.lines);
+    expect(texts).toContain("▸ thinking · alpha thought   1 line");
+    expect(texts.filter((t) => t === "▾ thinking")).toHaveLength(1);
+    expect(clicked.thinkingHits).toHaveLength(clicked.lines.length);
+    const alphaIdx = texts.findIndex((t) => t.includes("alpha thought"));
+    expect(clicked.thinkingHits[alphaIdx]).toBe(10);
+    const betaHeaderIdx = texts.findIndex((t) => t === "▾ thinking");
+    expect(clicked.thinkingHits[betaHeaderIdx]).toBe(30);
+    const betaBodyIdx = texts.findIndex((t) => t.includes("second beta line"));
+    expect(clicked.thinkingHits[betaBodyIdx]).toBe(30);
+    const proseIdx = texts.findIndex((t) => t.includes("middle prose"));
+    expect(clicked.thinkingHits[proseIdx]).toBeUndefined();
+
+    const global = transcript({ entries, width: 80, expanded: true });
+    expect(textLines(global).filter((t) => t === "▾ thinking")).toHaveLength(2);
+    expect(textLines(global).some((t) => t.startsWith("▸ thinking"))).toBe(false);
   });
 });
 
