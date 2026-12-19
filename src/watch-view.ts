@@ -10,7 +10,7 @@ import {
   type Span,
   type Style,
 } from "./watch-format.js";
-import { displayWidth, padRight, truncate } from "./text.js";
+import { displayWidth, padRight, truncate, wrap } from "./text.js";
 
 export interface HelperRow {
   job: Job;
@@ -147,6 +147,13 @@ function taskOf(job: Job): string {
 
 function firstLine(s: string): string {
   return safeText(s.split(/\r\n|\r|\n/)[0] ?? "");
+}
+
+/** Why the helper was started: `job.goal`'s first line, else the original task's first line. */
+function goalOf(job: Job): string {
+  const own = firstLine(job.goal ?? "").trim();
+  if (own.length > 0) return own;
+  return firstLine(taskOf(job)).trim();
 }
 
 function formatTokens(n: number): string {
@@ -289,26 +296,88 @@ function windowIndices(n: number, selIdx: number, max: number): { start: number;
   return { start, end };
 }
 
+/** The `    why <goal>` second line of a helper row; selected text is bold, others dim. */
+function buildWhyLine(goalText: string, width: number, selected: boolean): Line {
+  const label = "    why";
+  const prefix = `${label} `;
+  if (width <= 0) return [];
+  if (width <= displayWidth(label)) return [span(truncate(label, width), "accent")];
+  if (width <= displayWidth(prefix)) return [span(label, "accent")];
+  const avail = width - displayWidth(prefix);
+  return [
+    span("    "),
+    span("why", "accent"),
+    span(" "),
+    span(truncate(goalText, avail), selected ? "bold" : "dim"),
+  ];
+}
+
+interface HelperRegion {
+  lines: Line[];
+  selectedWhyShown: boolean;
+}
+
+/**
+ * Windowed helper rows (each 1 line, plus an optional `why` line) that fit in
+ * `lineBudget` lines. When space is tight, unselected `why` lines are dropped first,
+ * then the selected one; `+N more` indicators are only kept when they fit.
+ */
+function helperRegion(
+  input: ViewInput,
+  selIdx: number,
+  o: { maxBaseLines: number; lineBudget: number; width: number },
+): HelperRegion {
+  const rows = input.rows;
+  const budget = Number.isFinite(o.lineBudget) ? Math.max(0, Math.floor(o.lineBudget)) : 0;
+  if (rows.length === 0 || budget === 0) return { lines: [], selectedWhyShown: false };
+  const selInRange = selIdx >= 0 && selIdx < rows.length;
+  const selWhy = selInRange ? goalOf(rows[selIdx].job) : "";
+  let baseCap = Math.min(Math.max(1, Math.floor(o.maxBaseLines)), budget);
+  if (selWhy && budget >= 2) baseCap = Math.min(baseCap, budget - 1);
+  baseCap = Math.max(1, baseCap);
+  const { start, end } = windowIndices(rows.length, selIdx, baseCap);
+  const selectedInWindow = selInRange && selIdx >= start && selIdx < end;
+  const reserveWhy = selectedInWindow && selWhy && budget >= 2 ? 1 : 0;
+  let before = start > 0;
+  let after = end < rows.length;
+  while ((end - start) + (before ? 1 : 0) + (after ? 1 : 0) + reserveWhy > budget) {
+    if (after) after = false;
+    else if (before) before = false;
+    else break;
+  }
+  const baseLines = (end - start) + (before ? 1 : 0) + (after ? 1 : 0);
+  let remaining = Math.max(0, budget - baseLines);
+  const whyIndices = new Set<number>();
+  if (selectedInWindow && selWhy && remaining > 0) {
+    whyIndices.add(selIdx);
+    remaining--;
+  }
+  for (let i = start; i < end && remaining > 0; i++) {
+    if (i === selIdx) continue;
+    if (goalOf(rows[i].job)) {
+      whyIndices.add(i);
+      remaining--;
+    }
+  }
+  const out: Line[] = [];
+  if (before) out.push([span(`+${start} more`, "dim")]);
+  for (let i = start; i < end; i++) {
+    const row = rows[i];
+    const selected = row.job.id === input.selected;
+    out.push(buildRow(row, { selected, width: o.width, now: input.now, stallMs: input.stallMs }));
+    if (whyIndices.has(i)) out.push(buildWhyLine(goalOf(row.job), o.width, selected));
+  }
+  if (after) out.push([span(`+${rows.length - end} more`, "dim")]);
+  return { lines: out, selectedWhyShown: selInRange && whyIndices.has(selIdx) };
+}
+
 function helperLinesForTierA(
   input: ViewInput,
   selIdx: number,
   max: number,
   width: number,
 ): Line[] {
-  const rows = input.rows;
-  const { start, end } = windowIndices(rows.length, selIdx, max);
-  const out: Line[] = [];
-  if (start > 0) out.push([span(`+${start} more`, "dim")]);
-  for (let i = start; i < end; i++) {
-    out.push(buildRow(rows[i], {
-      selected: rows[i].job.id === input.selected,
-      width,
-      now: input.now,
-      stallMs: input.stallMs,
-    }));
-  }
-  if (end < rows.length) out.push([span(`+${rows.length - end} more`, "dim")]);
-  return out;
+  return helperRegion(input, selIdx, { maxBaseLines: max, lineBudget: max, width }).lines;
 }
 
 function headerLine(input: ViewInput, width: number): Line {
@@ -340,6 +409,34 @@ function taskRuleLine(input: ViewInput, width: number): Line {
   const headW = displayWidth(head);
   if (headW >= width) return [span(head, "dim")];
   return [span(head + "─".repeat(width - headW), "dim")];
+}
+
+function selectedRuleLine(selectedRow: HelperRow | undefined, width: number): Line {
+  if (!selectedRow) return [span("─".repeat(Math.max(1, width)), "dim")];
+  const tail = safeText(shortId(selectedRow.job.id));
+  const role = safeText(selectedRow.job.role).trim();
+  const head = `── ${tail} · ${role} `;
+  const headW = displayWidth(head);
+  if (headW >= width) return [span(head, "dim")];
+  return [span(head + "─".repeat(width - headW), "dim")];
+}
+
+/** `GOAL  <text>` lines: hanging indent 6, wrapped to the width, at most 3 lines, last cut with `…`. */
+function goalBlockLines(goalText: string, width: number, maxLines = 3): Line[] {
+  const clean = safeText(goalText).trim();
+  if (!clean || width <= 0) return [];
+  const label = "GOAL";
+  const indentWidth = displayWidth(`${label}  `);
+  if (width <= indentWidth) return [[span(truncate(label, width), "accent")]];
+  const avail = width - indentWidth;
+  const wrapped = wrap(clean, avail);
+  const shown = wrapped.slice(0, maxLines);
+  if (wrapped.length > maxLines && maxLines > 0) {
+    shown[maxLines - 1] = truncate(wrapped.slice(maxLines - 1).join(" "), avail);
+  }
+  return shown.map((text, i) => i === 0
+    ? [span(label, "accent"), span("  "), span(text)]
+    : [span(" ".repeat(indentWidth)), span(text)]);
 }
 
 function inputLine(raw: string, tail: string | undefined, width: number): Line {
@@ -381,7 +478,7 @@ interface Computed {
   transcriptRows: number;
   helperLines: Line[];
   header?: Line;
-  taskRule?: Line;
+  separatorLines: Line[];
   bottomRule: boolean;
   showInput: boolean;
   showNotice: boolean;
@@ -408,6 +505,7 @@ function compute(input: ViewInput): Computed {
     transcript: [],
     transcriptRows: 0,
     helperLines: [],
+    separatorLines: [],
     bottomRule: false,
     showInput: false,
     showNotice: false,
@@ -431,9 +529,36 @@ function compute(input: ViewInput): Computed {
   const hasNotice = notice !== undefined && notice.length > 0;
 
   if (height >= 12) {
-    const maxHelpers = Math.min(6, Math.floor(height / 4));
-    const helperLines = helperLinesForTierA(input, selIdx, maxHelpers, width);
-    const transcriptRows = Math.max(0, height - 5 - helperLines.length);
+    const fixed = 4; // header, closing rule, input, hint/notice
+    const maxBaseLines = Math.min(6, Math.floor(height / 4));
+    const selWhy = goalOf(selectedRow.job);
+    const ruleLine = selectedRuleLine(selectedRow, width);
+    const goalLines = selWhy ? goalBlockLines(selWhy, width, 3) : [];
+    const fullSep = [ruleLine, ...goalLines];
+    const collapsedSep = [taskRuleLine(input, width)];
+    let sep = collapsedSep;
+    let region: HelperRegion | undefined;
+    if (goalLines.length > 0) {
+      const win = windowIndices(input.rows.length, selIdx, maxBaseLines);
+      const baseWindowLines = (win.end - win.start) + (win.start > 0 ? 1 : 0) + (win.end < input.rows.length ? 1 : 0);
+      const budgetFull = height - fixed - fullSep.length - 1;
+      if (budgetFull >= baseWindowLines + (selWhy ? 1 : 0)) {
+        const candidate = helperRegion(input, selIdx, { maxBaseLines, lineBudget: budgetFull, width });
+        if (candidate.selectedWhyShown) {
+          sep = fullSep;
+          region = candidate;
+        }
+      }
+    }
+    if (!region) {
+      const budget = Math.max(1, height - fixed - collapsedSep.length - 1);
+      region = helperRegion(input, selIdx, { maxBaseLines, lineBudget: budget, width });
+      sep = collapsedSep;
+      // No GOAL text to show: keep the role rule line.
+      if (goalLines.length === 0) sep = [ruleLine];
+    }
+    const helperLines = region.lines;
+    const transcriptRows = Math.max(0, height - fixed - sep.length - helperLines.length);
     return {
       ...base,
       tier: "A",
@@ -443,7 +568,7 @@ function compute(input: ViewInput): Computed {
       transcriptRows,
       helperLines,
       header: headerLine(input, width),
-      taskRule: taskRuleLine(input, width),
+      separatorLines: sep,
       bottomRule: true,
       showInput: true,
       showHint: true,
@@ -459,13 +584,15 @@ function compute(input: ViewInput): Computed {
       now: input.now,
       stallMs: input.stallMs,
     })];
+    const selWhy = goalOf(selectedRow.job);
+    if (selWhy) helperLines.push(buildWhyLine(selWhy, width, true));
     return {
       ...base,
       tier: "B",
       selIdx,
       selectedRow,
       transcript,
-      transcriptRows: Math.max(0, height - 3),
+      transcriptRows: Math.max(0, height - 2 - helperLines.length),
       helperLines,
       showInput: true,
       showHint: true,
@@ -529,7 +656,7 @@ export function renderView(input: ViewInput): string[] {
   if (c.tier === "A") {
     if (c.header) lines.push(c.header);
     lines.push(...c.helperLines);
-    if (c.taskRule) lines.push(c.taskRule);
+    lines.push(...c.separatorLines);
     lines.push(...body);
     lines.push([span("─".repeat(Math.max(1, c.width)), "dim")]);
     const selected = c.selectedRow;

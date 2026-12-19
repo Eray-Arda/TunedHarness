@@ -44,6 +44,8 @@ export interface Job {
   ownBase?: string;
   branch: string;
   worktree: string;
+  /** One sentence: why this helper was started / what it is for. Shown on `harness watch`. */
+  goal?: string;
   state: JobState;
   pid?: number;
   /** Process id of the current helper (a detached process group leader). */
@@ -155,6 +157,15 @@ export type RevertResult =
   };
 
 const JOB_STATES: JobState[] = ["queued", "running", "done", "failed", "cancelled", "merged"];
+export const MAX_GOAL_CHARS = 300;
+
+/** Trim a dispatch goal; blank/whitespace becomes absent and long goals are capped. */
+export function normalizeGoal(goal: unknown): string | undefined {
+  if (typeof goal !== "string") return undefined;
+  const trimmed = goal.trim();
+  if (trimmed.length === 0) return undefined;
+  return trimmed.length > MAX_GOAL_CHARS ? trimmed.slice(0, MAX_GOAL_CHARS).trimEnd() : trimmed;
+}
 
 function assertEffort(value: unknown): void {
   if (value === undefined) return;
@@ -557,10 +568,12 @@ export class JobManager {
 
   async dispatch(i: {
     role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged"; effort?: Effort;
+    goal?: string;
   }): Promise<{
     jobId: string; state: JobState; queuePosition?: number; blockedBy?: string[]; error?: string;
   }> {
     assertEffort(i.effort);
+    const goal = normalizeGoal(i.goal);
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
     const effort = resolveEffort(cfg.roles[i.role], profile, i.effort);
@@ -595,7 +608,7 @@ export class JobManager {
     const dir = this.dir(id);
     const job: Job = {
       id, role: i.role, profileName, model: profile.model, effort,
-      task: i.task, baseRef, branch: wt.branch, worktree: wt.path,
+      task: i.task, ...(goal !== undefined ? { goal } : {}), baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
       ...(dependsOn.length > 0 && dependsOnMode === "merged" ? { dependsOnMode } : {}),

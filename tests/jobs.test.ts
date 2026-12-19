@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
-import { JobManager, jobTotals, patchJob, type Job } from "../src/jobs.js";
+import { JobManager, jobTotals, normalizeGoal, patchJob, type Job } from "../src/jobs.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -798,6 +798,22 @@ worktree:
     const slow = await m.dispatch({ role: "coder", task: "slow" });
     await expect(m.followUp(slow.jobId, "more")).rejects.toMatchObject({ code: "NOT_FOLLOWABLE" });
     m.cancel(slow.jobId);
+  });
+
+  it("stores a trimmed goal on dispatch and keeps it through followUp", async () => {
+    expect(normalizeGoal("  keep the build green  ")).toBe("keep the build green");
+    expect(normalizeGoal("   ")).toBeUndefined();
+    expect(normalizeGoal("x".repeat(400))).toBe("x".repeat(300));
+    const m = mgr(makeRepo());
+    const { jobId } = await m.dispatch({ role: "coder", task: "first task", goal: "  keep the build green  " });
+    expect(m.status(jobId)[0].goal).toBe("keep the build green");
+    await m.wait([jobId], 20);
+    await m.followUp(jobId, "second task");
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    expect(job.goal).toBe("keep the build green");
+    expect(job.task).toBe("second task");
+    expect(job.taskHistory).toEqual(["first task"]);
   });
 
   it("prefers whole-session token totals from modelUsage when present", async () => {

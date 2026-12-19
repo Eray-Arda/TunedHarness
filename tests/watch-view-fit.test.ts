@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderView, type ViewInput } from "../src/watch-view.js";
 import { renderLine, transcriptLines } from "../src/watch-format.js";
+import { displayWidth } from "../src/text.js";
 import type { Job } from "../src/jobs.js";
 
 const now = Date.parse("2026-12-16T12:10:00Z");
@@ -59,5 +60,32 @@ describe("watch row and hint fit", () => {
     expect(out[0]).toMatch(/1 line$/);
     const start = out.findIndex((l) => l.startsWith("  - one"));
     expect(out[start + 1]).toMatch(/^    \S/);
+  });
+
+  it("counts why lines in the helper window so many helpers still fit the height", () => {
+    const rows = Array.from({ length: 12 }, (_, i) => ({
+      job: job({
+        id: `20261216-120000-${String(i).padStart(4, "0")}`,
+        task: `task ${i}`,
+        goal: `Why helper ${i} exists in this long running effort`,
+        state: "running",
+        endedAt: undefined,
+        tokens: undefined,
+        startedAt: "2026-12-16T12:00:00Z",
+        lastActivityAt: "2026-12-16T12:05:00Z",
+      }),
+      activity: "Reading src/watch-view.ts",
+      filesRead: 2,
+    }));
+    for (const [width, height] of [[50, 12], [50, 24], [80, 12], [30, 9]] as const) {
+      const lines = renderView({
+        rows, selected: rows[5].job.id, open: true, entries: [], messages: [],
+        truncated: false, expanded: false, scroll: 0, input: "", color: false,
+        width, height, now, stallMs: 900_000,
+      });
+      expect(lines.length).toBeLessThanOrEqual(height);
+      for (const line of lines) expect(displayWidth(line)).toBeLessThanOrEqual(width);
+      expect(lines.join("\n")).toContain("Why helper 5");
+    }
   });
 });
