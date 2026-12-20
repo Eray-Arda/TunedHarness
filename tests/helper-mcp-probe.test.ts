@@ -1,0 +1,170 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { probeServer } from "../src/helper-mcp/probe.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const FAKE = join(ROOT, "tests", "fixtures", "fake-mcp-server.mjs");
+
+let dirs: string[] = [];
+
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+function tmp(): string {
+  const dir = mkdtempSync(join(tmpdir(), "harness-mcp-probe-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await new Promise((done) => setTimeout(done, 20));
+  }
+  return check();
+}
+
+describe("probeServer", () => {
+  it("lists the fake server's tools on success", async () => {
+    const r = await probeServer({ command: process.execPath, args: [FAKE], env: [] }, {});
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.tools.map((t) => t.name).sort()).toEqual(["empty", "fail", "search", "summarize"]);
+      expect(r.tools.find((t) => t.name === "search")?.description).toBe("Fake search");
+      expect(typeof r.ms).toBe("number");
+      expect(r.ms).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("reports missing keys without spawning the server", async () => {
+    const dir = tmp();
+    const log = join(dir, "calls.log");
+    const r = await probeServer(
+      { command: process.execPath, args: [FAKE], env: ["FAKE_MCP_LOG", "BRAVE_API_KEY"] },
+      { FAKE_MCP_LOG: log },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("missing-keys");
+      expect(r.missing).toEqual(["BRAVE_API_KEY"]);
+      expect(r.message).toContain("BRAVE_API_KEY");
+      expect(r.stderrTail).toBe("");
+    }
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it("treats an empty listed env value as missing", async () => {
+    const r = await probeServer(
+      { command: process.execPath, args: [FAKE], env: ["BRAVE_API_KEY"] },
+      { BRAVE_API_KEY: "" },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("missing-keys");
+      expect(r.missing).toEqual(["BRAVE_API_KEY"]);
+    }
+  });
+
+  it("maps a nonexistent command to stage spawn", async () => {
+    const r = await probeServer(
+      { command: "harness-mcp-probe-no-such-command-xyz", args: [] },
+      {},
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("spawn");
+      expect(r.message.length).toBeGreaterThan(0);
+      expect(typeof r.stderrTail).toBe("string");
+    }
+  });
+
+  it("fails with the child's stderr when the server exits at start", async () => {
+    const r = await probeServer(
+      { command: process.execPath, args: [FAKE], env: ["FAKE_MCP_EXIT_AT_START"] },
+      { FAKE_MCP_EXIT_AT_START: "1" },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("initialize");
+      expect(r.stderrTail).toContain("fake-mcp-server: exiting at start");
+    }
+  });
+
+  it("maps a tools/list failure to stage listTools", async () => {
+    const dir = tmp();
+    const marker = join(dir, "fail-once");
+    const r = await probeServer(
+      { command: process.execPath, args: [FAKE], env: ["FAKE_MCP_FAIL_LIST_ONCE"] },
+      { FAKE_MCP_FAIL_LIST_ONCE: marker },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("listTools");
+      expect(r.message).toContain("injected tools/list failure");
+    }
+  });
+
+  it("fails without hanging when the server prints junk to stdout", async () => {
+    const script =
+      'process.stderr.write("junk-server: bad output\\n"); process.stdout.write("this is not json\\n");';
+    const started = Date.now();
+    const r = await probeServer({ command: process.execPath, args: ["-e", script] }, {}, { timeoutMs: 3000 });
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(["spawn", "initialize", "listTools"]).toContain(r.stage);
+      expect(r.stderrTail).toContain("junk-server: bad output");
+    }
+  });
+
+  it("times out a slow server within 2 s and leaves no child process behind", async () => {
+    const dir = tmp();
+    const pidFile = join(dir, "pid");
+    // `exec` keeps the shell's pid, so the pid file names the server process.
+    const script = `echo $$ > ${JSON.stringify(pidFile)}; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE)}`;
+    const started = Date.now();
+    const r = await probeServer(
+      {
+        command: "/bin/sh",
+        args: ["-c", script],
+        env: ["FAKE_MCP_START_DELAY_MS"],
+      },
+      { FAKE_MCP_START_DELAY_MS: "5000" },
+      { timeoutMs: 500 },
+    );
+    const elapsed = Date.now() - started;
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("timeout");
+      expect(r.message).toContain("timed out");
+    }
+    expect(elapsed).toBeLessThan(2000);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(pid).toBeGreaterThan(0);
+    expect(await waitFor(() => !alive(pid), 500)).toBe(true);
+  });
+
+  it("keeps stderrTail to the last 2000 characters", async () => {
+    const payload = `${"a".repeat(5000)}ENDMARK`;
+    const script = `process.stderr.write(${JSON.stringify(payload)}, () => process.exit(1));`;
+    const r = await probeServer({ command: process.execPath, args: ["-e", script] }, {});
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stderrTail.length).toBe(2000);
+      expect(r.stderrTail.endsWith("ENDMARK")).toBe(true);
+    }
+  });
+});

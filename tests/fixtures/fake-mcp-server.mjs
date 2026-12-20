@@ -5,7 +5,8 @@
 //   FAKE_MCP_DELAY_MS        delay each search call (default 0)
 //   FAKE_MCP_START_DELAY_MS  delay before connecting the stdio transport (default 0)
 //   FAKE_MCP_FAIL_LIST_ONCE  if this path does not exist, create it and fail tools/list once
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+//   FAKE_MCP_EXIT_AT_START   if "1", write a stderr line and exit 3 before serving
+import { appendFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -19,6 +20,11 @@ const record = (line) => {
 
 record("start");
 process.stderr.write("fake-mcp-server: started\n");
+
+if (process.env.FAKE_MCP_EXIT_AT_START === "1") {
+  writeSync(2, "fake-mcp-server: exiting at start\n");
+  process.exit(3);
+}
 
 const delayMs = () => Number(process.env.FAKE_MCP_DELAY_MS ?? 0);
 const wait = async () => {
