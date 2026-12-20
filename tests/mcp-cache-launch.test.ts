@@ -18,6 +18,7 @@ function build(
   return buildHelperLaunch({
     profileName: name,
     profile,
+    role: "coder",
     worktree: "/wt/a b",
     prompt,
     env: { HARNESS_HOME: home, ...env } as NodeJS.ProcessEnv,
@@ -110,6 +111,6 @@ describe("buildHelperLaunch cache-enabled MCP config", () => {
         },
       },
     });
-    expect(readdirSync(join(home, "profiles")).sort()).toEqual(["p1.json", "p1.mcp.json"]);
+    expect(readdirSync(join(home, "profiles")).sort()).toEqual(["p1.coder.mcp.json", "p1.json"]);
   });
 });

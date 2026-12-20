@@ -10,6 +10,7 @@ import { JobManager, jobsDir, patchJob, readJob, resumePatch, type Job } from ".
 import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
+import { launchEnv } from "./helper-mcp/keys.js";
 import { buildHelperLaunch } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
@@ -155,7 +156,7 @@ async function main(): Promise<void> {
         : [job.task, ...wrappedPending].join("\n\n");
     // The token comes from our inherited environment only; nothing is persisted.
     const launch = buildHelperLaunch({
-      profileName, profile, worktree: job.worktree, prompt: promptBody, env: process.env,
+      profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: launchEnv(cfg.helper),
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
       findings: roleFindings(cfg.roles[job.role]),
       roleInstructions: cfg.roles[job.role].instructions,

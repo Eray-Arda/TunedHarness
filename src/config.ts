@@ -34,6 +34,15 @@ export interface McpCacheConfig {
   ignoreCaseArgs: string[];
 }
 
+export interface HelperMcpServer {
+  command: string;
+  args?: string[];
+  env?: string[];
+  /** Roles that get this server; absent means every role. */
+  roles?: string[];
+  cache?: McpCacheConfig;
+}
+
 export const DEFAULT_CACHE_TTL_HOURS = 168;
 
 export function toolTtlHours(cache: McpCacheConfig, tool: string): number {
@@ -59,8 +68,8 @@ export interface HarnessConfig {
     web: boolean;
     /** Let sandboxed Bash listen on / connect to localhost (needed by dev servers and some tests). */
     allowLocalBinding: boolean;
-    /** Extra MCP servers passed to every helper; env lists variable names whose values stay in the server's env. */
-    mcpServers: Record<string, { command: string; args?: string[]; env?: string[]; cache?: McpCacheConfig }>;
+    /** Extra MCP servers passed to helpers; env lists variable names whose values stay in the server's env. */
+    mcpServers: Record<string, HelperMcpServer>;
   };
   /** Optional user command run when a helper job reaches done, failed or stalled. */
   notify?: NotifyConfig;
@@ -116,6 +125,18 @@ export function mcpEnvNames(
   const servers = helper?.mcpServers;
   if (!servers) return [];
   return [...new Set(Object.values(servers).flatMap((s) => s.env ?? []))];
+}
+
+/** MCP servers a given role gets: unscoped servers plus those whose `roles` list includes it. */
+export function serversForRole(
+  helper: HarnessConfig["helper"],
+  role: string,
+): HarnessConfig["helper"]["mcpServers"] {
+  const out: HarnessConfig["helper"]["mcpServers"] = {};
+  for (const [name, server] of Object.entries(helper?.mcpServers ?? {})) {
+    if (!server.roles || server.roles.includes(role)) out[name] = server;
+  }
+  return out;
 }
 
 const mcpEnvNameSchema = z
@@ -184,6 +205,7 @@ const configSchema = z.object({
             command: z.string().trim().min(1),
             args: z.array(z.string()).optional(),
             env: z.array(mcpEnvNameSchema).optional(),
+            roles: z.array(z.string().min(1)).min(1).optional(),
             cache: mcpCacheSchema,
           }),
         )
@@ -238,6 +260,11 @@ export function loadConfig(repoRoot: string): HarnessConfig {
   } catch (e) {
     throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${(e as Error).message}`);
   }
+  return parseConfig(raw, file);
+}
+
+/** Validate an already-parsed config document (schema, role/profile links and MCP server roles). */
+export function parseConfig(raw: unknown, file: string): HarnessConfig {
   const parsed = configSchema.safeParse(raw);
   if (!parsed.success) {
     const detail = parsed.error.issues
@@ -252,6 +279,16 @@ export function loadConfig(repoRoot: string): HarnessConfig {
         "BAD_CONFIG",
         `${file}: role '${role}' refers to unknown profile '${profile}' (profiles: ${Object.keys(cfg.profiles).join(", ") || "none"})`,
       );
+    }
+  }
+  for (const [server, entry] of Object.entries(cfg.helper.mcpServers)) {
+    for (const role of entry.roles ?? []) {
+      if (!Object.hasOwn(cfg.roles, role)) {
+        throw new HarnessError(
+          "BAD_CONFIG",
+          `${file}: MCP server '${server}' refers to unknown role '${role}' (roles: ${Object.keys(cfg.roles).join(", ") || "none"})`,
+        );
+      }
     }
   }
   return cfg;

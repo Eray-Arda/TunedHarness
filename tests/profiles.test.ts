@@ -21,6 +21,7 @@ function build(
   return buildHelperLaunch({
     profileName: name,
     profile,
+    role: "coder",
     worktree: "/wt/a b",
     prompt,
     env: { HARNESS_HOME: home, ...env } as NodeJS.ProcessEnv,

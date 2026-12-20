@@ -219,7 +219,7 @@ describe("findings config and preamble", () => {
     const home = mkdtempSync(join(tmpdir(), "harness-findings-home-"));
     const profile = { backend: "opencode-go" as const, model: "m1" };
     const launch = (opts: { readOnly?: boolean; findings?: boolean }) => buildHelperLaunch({
-      profileName: "p", profile, worktree: "/wt/x", prompt: "review it",
+      profileName: "p", profile, role: "coder", worktree: "/wt/x", prompt: "review it",
       env: { HARNESS_HOME: home, OPENCODE_API_KEY: "k" } as NodeJS.ProcessEnv,
       effort: "high",
       ...opts,

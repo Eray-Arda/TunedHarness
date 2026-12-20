@@ -19,6 +19,7 @@ function build(
   return buildHelperLaunch({
     profileName: name,
     profile,
+    role: "coder",
     worktree: "/wt/a b",
     prompt,
     env: { HARNESS_HOME: home, ...env } as NodeJS.ProcessEnv,
@@ -81,7 +82,7 @@ describe("buildHelperLaunch MCP config", () => {
     expect(l2.args).not.toContain("--mcp-config");
   });
 
-  it("brave configured -> --mcp-config points at profiles/<name>.mcp.json whose JSON has command, args and env {BRAVE_API_KEY: \"${BRAVE_API_KEY}\"}", () => {
+  it("brave configured -> --mcp-config points at profiles/<name>.<role>.mcp.json whose JSON has command, args and env {BRAVE_API_KEY: \"${BRAVE_API_KEY}\"}", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k", BRAVE_API_KEY: "test-key-123" }, "do it", "p1", {
       helper: helperWith(),
     });
@@ -90,7 +91,7 @@ describe("buildHelperLaunch MCP config", () => {
     expect(strict).toBeGreaterThan(-1);
     expect(mcp).toBe(strict + 1);
     const file = l.args[mcp + 1];
-    expect(file).toBe(join(home, "profiles", "p1.mcp.json"));
+    expect(file).toBe(join(home, "profiles", "p1.coder.mcp.json"));
     const text = readFileSync(file, "utf8");
     expect(JSON.parse(text)).toEqual({
       mcpServers: {
@@ -101,7 +102,7 @@ describe("buildHelperLaunch MCP config", () => {
         },
       },
     });
-    expect(readdirSync(join(home, "profiles")).sort()).toEqual(["p1.json", "p1.mcp.json"]);
+    expect(readdirSync(join(home, "profiles")).sort()).toEqual(["p1.coder.mcp.json", "p1.json"]);
   });
 
   it("mcp file text does not contain the key value", () => {
@@ -161,7 +162,7 @@ describe("buildHelperLaunch MCP config", () => {
     );
     const mcp = l.args.indexOf("--mcp-config");
     expect(mcp).toBe(l.args.indexOf("--strict-mcp-config") + 1);
-    expect(l.args[mcp + 1]).toBe(join(home, "profiles", "p1.mcp.json"));
+    expect(l.args[mcp + 1]).toBe(join(home, "profiles", "p1.coder.mcp.json"));
     expect(l.args).toContain("--resume");
   });
 
