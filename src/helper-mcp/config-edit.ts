@@ -1,0 +1,212 @@
+import { chmodSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { isMap, parseDocument, type Document } from "yaml";
+import { parseConfig, type McpCacheConfig } from "../config.js";
+import { HarnessError } from "../errors.js";
+import { withLockSync } from "../lock.js";
+
+export type ServerEntry = {
+  command: string;
+  args?: string[];
+  env?: string[];
+  roles?: string[];
+  /** `true`/`false` or a full cache config, as accepted in `.harness/config.yaml`. */
+  cache?: McpCacheConfig | boolean;
+};
+
+type ParsedDoc = Document.Parsed;
+
+const SERVER_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+
+/** True when `name` is a usable server name: lowercase, not "harness". */
+export function validServerName(name: string): boolean {
+  return SERVER_NAME.test(name) && name !== "harness";
+}
+
+function assertServerName(name: string): void {
+  if (!validServerName(name)) {
+    throw new HarnessError(
+      "BAD_ARGS",
+      `Invalid MCP server name '${name}'. Use lowercase letters, digits, '-' and '_' starting with a letter or digit; 'harness' is reserved.`,
+    );
+  }
+}
+
+function configFile(repoRoot: string): string {
+  return join(repoRoot, ".harness", "config.yaml");
+}
+
+function lockFile(repoRoot: string): string {
+  return join(repoRoot, ".harness", "config.yaml.lock");
+}
+
+function readConfigText(repoRoot: string): { file: string; text: string } {
+  const file = configFile(repoRoot);
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    throw new HarnessError("NO_CONFIG", `No config at ${file}. Run \`harness init\` to create one.`);
+  }
+  return { file, text };
+}
+
+function parseYamlDoc(text: string, file: string): ParsedDoc {
+  let doc: ParsedDoc;
+  try {
+    doc = parseDocument(text);
+  } catch (e) {
+    throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${(e as Error).message}`);
+  }
+  if (doc.errors.length > 0) {
+    throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${doc.errors[0]!.message}`);
+  }
+  return doc;
+}
+
+function docRaw(doc: ParsedDoc): unknown {
+  return doc.contents === null ? null : doc.toJS();
+}
+
+function rawServers(raw: unknown): Record<string, ServerEntry> {
+  if (raw === null || typeof raw !== "object") return {};
+  const helper = (raw as { helper?: unknown }).helper;
+  if (helper === null || typeof helper !== "object") return {};
+  const servers = (helper as { mcpServers?: unknown }).mcpServers;
+  if (servers === null || typeof servers !== "object") return {};
+  return servers as Record<string, ServerEntry>;
+}
+
+function cleanEntry(entry: ServerEntry): Record<string, unknown> {
+  const out: Record<string, unknown> = { command: entry.command };
+  if (entry.args !== undefined) out.args = [...entry.args];
+  if (entry.env !== undefined) out.env = [...entry.env];
+  if (entry.roles !== undefined) out.roles = [...entry.roles];
+  if (entry.cache !== undefined) {
+    const value: unknown = entry.cache;
+    if (typeof value === "boolean" || value === null) {
+      out.cache = value;
+    } else if (typeof value === "object") {
+      const source = value as Partial<McpCacheConfig>;
+      const cache: Record<string, unknown> = {};
+      if (source.ttlHours !== undefined) cache.ttlHours = source.ttlHours;
+      if (source.tools !== undefined) cache.tools = { ...source.tools };
+      if (source.ignoreCaseArgs !== undefined) cache.ignoreCaseArgs = [...source.ignoreCaseArgs];
+      out.cache = cache;
+    }
+  }
+  return out;
+}
+
+function pruneEmptyBlockMap(doc: ParsedDoc, path: string[]): void {
+  const node = doc.getIn(path, true);
+  if (!isMap(node) || node.flow || node.items.length > 0) return;
+  doc.deleteIn(path);
+}
+
+function writeAtomic(file: string, text: string): void {
+  let mode: number | undefined;
+  try {
+    mode = statSync(file).mode & 0o777;
+  } catch {
+    mode = undefined;
+  }
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
+    if (mode !== undefined) chmodSync(tmp, mode);
+    renameSync(tmp, file);
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup failure */
+    }
+    throw e;
+  }
+}
+
+/** Configured helper MCP servers in file order, read from `.harness/config.yaml`. */
+export function listServers(repoRoot: string): { name: string; entry: ServerEntry }[] {
+  const { file, text } = readConfigText(repoRoot);
+  const doc = parseYamlDoc(text, file);
+  const raw = docRaw(doc);
+  parseConfig(raw ?? {}, file);
+  return Object.entries(rawServers(raw)).map(([name, entry]) => ({ name, entry }));
+}
+
+/**
+ * Add or replace one `helper.mcpServers.<name>` entry. Comments and unrelated keys are kept;
+ * the whole result must validate before it is written atomically under the config lock.
+ */
+export function upsertServer(
+  repoRoot: string,
+  name: string,
+  entry: ServerEntry,
+  opts: { replace?: boolean } = {},
+): void {
+  assertServerName(name);
+  withLockSync(lockFile(repoRoot), () => {
+    const { file, text } = readConfigText(repoRoot);
+    const doc = parseYamlDoc(text, file);
+    const raw = docRaw(doc);
+    parseConfig(raw ?? {}, file);
+    if (Object.hasOwn(rawServers(raw), name) && !opts.replace) {
+      throw new HarnessError(
+        "EXISTS",
+        `MCP server '${name}' already exists in ${file}. Use --force/--replace to overwrite it.`,
+      );
+    }
+    if ((raw ?? null) === null && doc.contents !== null && !isMap(doc.contents)) {
+      // A YAML null document (~ or null) is an empty config; replace it with a mapping.
+      (doc as unknown as { contents: null }).contents = null;
+    }
+    doc.setIn(["helper", "mcpServers", name], doc.createNode(cleanEntry(entry)));
+    parseConfig(docRaw(doc) ?? {}, file);
+    writeAtomic(file, doc.toString());
+  });
+}
+
+/** Remove one `helper.mcpServers.<name>` entry, keeping all other keys and comments. */
+export function removeServer(repoRoot: string, name: string): void {
+  assertServerName(name);
+  withLockSync(lockFile(repoRoot), () => {
+    const { file, text } = readConfigText(repoRoot);
+    const doc = parseYamlDoc(text, file);
+    const raw = docRaw(doc);
+    parseConfig(raw ?? {}, file);
+    if (!Object.hasOwn(rawServers(raw), name)) {
+      throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
+    }
+    doc.deleteIn(["helper", "mcpServers", name]);
+    pruneEmptyBlockMap(doc, ["helper", "mcpServers"]);
+    pruneEmptyBlockMap(doc, ["helper"]);
+    parseConfig(docRaw(doc) ?? {}, file);
+    writeAtomic(file, doc.toString());
+  });
+}
+
+/** Set a server's roles, or remove its `roles` key (every role) when `roles` is undefined. */
+export function setServerRoles(repoRoot: string, name: string, roles: string[] | undefined): void {
+  assertServerName(name);
+  withLockSync(lockFile(repoRoot), () => {
+    const { file, text } = readConfigText(repoRoot);
+    const doc = parseYamlDoc(text, file);
+    const raw = docRaw(doc);
+    parseConfig(raw ?? {}, file);
+    const servers = rawServers(raw);
+    if (!Object.hasOwn(servers, name)) {
+      throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
+    }
+    if (roles === undefined) {
+      if (servers[name]!.roles === undefined) return;
+      doc.deleteIn(["helper", "mcpServers", name, "roles"]);
+    } else {
+      if (JSON.stringify(servers[name]!.roles) === JSON.stringify(roles)) return;
+      doc.setIn(["helper", "mcpServers", name, "roles"], doc.createNode([...roles]));
+    }
+    parseConfig(docRaw(doc) ?? {}, file);
+    writeAtomic(file, doc.toString());
+  });
+}
