@@ -20,6 +20,7 @@ import {
   addMessage, listMessages, MAX_MESSAGE_CHARS, MESSAGE_PREVIEW_CHARS, messageLabel, pendingMessages, type MessageFrom,
 } from "./messages.js";
 import { notifyJob } from "./notify.js";
+import { launchEnv } from "./helper-mcp/keys.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
 import { peekPage } from "./transcript.js";
 import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
@@ -580,7 +581,7 @@ export class JobManager {
     // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
     // the runner rebuilds it from its own inherited environment, so no token touches disk.
     buildHelperLaunch({
-      profileName, profile, worktree: this.repoRoot, prompt: i.task, env: process.env,
+      profileName, profile, worktree: this.repoRoot, prompt: i.task, role: i.role, env: launchEnv(cfg.helper),
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
       findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
@@ -659,7 +660,7 @@ export class JobManager {
           const cfg = loadConfig(this.repoRoot);
           const { profileName, profile } = resolveRole(cfg, job.role);
           buildHelperLaunch({
-            profileName, profile, worktree: job.worktree, prompt: task, env: process.env,
+            profileName, profile, worktree: job.worktree, prompt: task, role: job.role, env: launchEnv(cfg.helper),
             helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
             findings: roleFindings(cfg.roles[job.role]),
             roleInstructions: cfg.roles[job.role].instructions,
@@ -872,7 +873,7 @@ export class JobManager {
     try {
       const c = cfg ?? loadConfig(this.repoRoot);
       const { profile } = resolveRole(c, job.role);
-      return missingLaunchEnv(profile, c.helper, process.env);
+      return missingLaunchEnv(profile, c.helper, launchEnv(c.helper), job.role);
     } catch {
       return [];
     }

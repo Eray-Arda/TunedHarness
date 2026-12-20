@@ -200,6 +200,7 @@ describe("config and launch hardening", () => {
     const l = buildHelperLaunch({
       profileName: "p1",
       profile: { backend: "opencode-go", model: "m" },
+      role: "coder",
       worktree: "/wt",
       prompt: "do it",
       env: { HARNESS_HOME: home, OPENCODE_API_KEY: "k", BRAVE_API_KEY: "test-key-123" } as NodeJS.ProcessEnv,

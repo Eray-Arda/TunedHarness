@@ -1,7 +1,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, type Effort, type HarnessConfig, type Profile } from "./config.js";
+import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
 import type { McpCacheProxyConfig } from "./mcp-cache.js";
@@ -74,6 +74,7 @@ export function missingLaunchEnv(
   profile: Profile,
   helper: HarnessConfig["helper"],
   env: NodeJS.ProcessEnv,
+  role?: string,
 ): string[] {
   const missing: string[] = [];
   const need = (name: string | undefined) => {
@@ -82,7 +83,8 @@ export function missingLaunchEnv(
   if (profile.backend !== "anthropic") {
     need(profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv);
   }
-  for (const server of Object.values(helper?.mcpServers ?? {})) {
+  const servers = role !== undefined ? serversForRole(helper, role) : (helper?.mcpServers ?? {});
+  for (const server of Object.values(servers)) {
     for (const name of server.env ?? []) need(name);
   }
   return missing;
@@ -91,6 +93,8 @@ export function missingLaunchEnv(
 export function buildHelperLaunch(input: {
   profileName: string;
   profile: Profile;
+  /** Role the helper runs as; selects which `helper.mcpServers` entries it gets. */
+  role: string;
   worktree: string;
   prompt: string;
   env: NodeJS.ProcessEnv;
@@ -107,11 +111,11 @@ export function buildHelperLaunch(input: {
   /** Resume this Claude Code session instead of starting a fresh one. */
   resumeSessionId?: string;
 }): HelperLaunch {
-  const { profileName, profile, worktree, prompt } = input;
+  const { profileName, profile, worktree, prompt, role } = input;
   const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, stallMinutes: 0, allowLocalBinding: false, mcpServers: {} };
   const readOnly = input.readOnly ?? false;
   const home = harnessHome(input.env);
-  const mcpServers = helper.mcpServers ?? {};
+  const mcpServers = serversForRole(helper, role);
   const mcpEnvVarNames = mcpEnvNames(helper);
   for (const [name, server] of Object.entries(mcpServers)) {
     for (const varName of server.env ?? []) {
@@ -251,7 +255,7 @@ export function buildHelperLaunch(input: {
         ),
       ),
     };
-    mcpConfigFile = join(profilesDir, `${profileName}.mcp.json`);
+    mcpConfigFile = join(profilesDir, `${profileName}.${role}.mcp.json`);
     // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
     const tmpMcpFile = `${mcpConfigFile}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmpMcpFile, JSON.stringify(mcpConfig, null, 2) + "\n");

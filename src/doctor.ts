@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { loadConfig, mcpEnvNames, roleFindings } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
+import { keyStatus } from "./helper-mcp/keys.js";
 import { getMode } from "./state.js";
 import { harnessHome } from "./paths.js";
 import { verifySandboxAvailable } from "./verify.js";
@@ -50,6 +51,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     const required = new Set<string>();
     const missing = new Set<string>();
     const mcpNames = mcpEnvNames(cfg.helper);
+    const mcpStatus = new Map(keyStatus(mcpNames, env).map((s) => [s.name, s] as const));
     for (const profile of Object.values(cfg.profiles)) {
       const name = profile.backend === "opencode-go" ? "OPENCODE_API_KEY"
         : profile.backend === "custom" ? profile.tokenEnv : undefined;
@@ -59,7 +61,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     }
     for (const name of mcpNames) {
       required.add(name);
-      if (!env[name]) missing.add(name);
+      if (!mcpStatus.get(name)?.set) missing.add(name);
     }
     if (missing.size > 0) {
       const who = mcpNames.length > 0 ? "helpers and MCP servers" : "helpers using those profiles";
@@ -77,6 +79,22 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
         entry.instructions ? "instructions" : "",
       ].filter(Boolean);
       out(`     role ${role}: ${flags.join(", ")}`);
+    }
+    for (const [serverName, server] of Object.entries(cfg.helper.mcpServers)) {
+      const names = server.env ?? [];
+      if (names.length === 0) {
+        out(`     mcp ${serverName}: no keys required`);
+        continue;
+      }
+      const parts = keyStatus(names, env).map((s) =>
+        s.set
+          ? `${s.name} set (${s.source})`
+          : `${s.name} missing (run \`harness mcp key set ${s.name}\`)`,
+      );
+      out(`     mcp ${serverName}: ${parts.join(", ")}`);
+    }
+    if (Object.keys(cfg.helper.mcpServers).length > 0) {
+      out("     mcp: test a server with `harness mcp test <name>`");
     }
     if (cfg.verify) {
       if (verifySandboxAvailable()) ok("verify", `sandbox available for '${cfg.verify.command}'`);
