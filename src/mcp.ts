@@ -7,8 +7,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
+import { loadConfig } from "./config.js";
 import { stripFindingsBlock } from "./findings.js";
 import { readCurrentActivity } from "./activity.js";
+import { buildAddEntry, redactEnvValues } from "./helper-mcp/cli-commands.js";
+import { listServers, removeServer, setServerRoles, upsertServer } from "./helper-mcp/config-edit.js";
+import { keyStatus, launchEnv } from "./helper-mcp/keys.js";
+import { probeServer } from "./helper-mcp/probe.js";
+import { serverRows } from "./helper-mcp/view.js";
 import { repoRootOf } from "./git.js";
 import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
 import { listMessages, MESSAGE_PREVIEW_CHARS, messageLabel, type MessageFrom } from "./messages.js";
@@ -26,6 +32,8 @@ function taskPreview(task: string): string {
 const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
   "messages.js", "transcript.js", "text.js",
+  "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
+  "helper-mcp/probe.js", "helper-mcp/view.js",
 ];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
@@ -422,6 +430,130 @@ export function createServer(
       inputSchema: { jobId: z.string().describe("Job id.") },
     },
     runWith(async (a: { jobId: string }) => ({ job: view(jobs.cancel(a.jobId)) })),
+  );
+
+  server.registerTool(
+    "mcpList",
+    {
+      description:
+        "List helper MCP servers configured in .harness/config.yaml: name, command and args, roles (all roles when unscoped), " +
+        "each env key name with set/missing and source (store or env; values are never returned), and whether the shared search cache is on. " +
+        "Read-only. Changes made with the other mcp tools apply from the next helper launch.",
+      inputSchema: {},
+    },
+    run(() => ({ servers: serverRows(repoRoot, process.env) })),
+  );
+
+  server.registerTool(
+    "mcpAdd",
+    {
+      description:
+        "Add a helper MCP server to .harness/config.yaml, or replace one with `replace: true`. Pass either a built-in preset " +
+        "(`brave`, `context7`) or a custom `command` and `args`. `roles` limits the server to those roles (omit for every role). " +
+        "`env` lists environment variable NAMES the server needs (never values). Returns the saved `entry`, `missingKeys` and a `hint`: " +
+        "the user must enter missing keys themselves with `harness mcp key set <NAME>` or `harness mcp` (this tool never accepts or " +
+        "returns a key value). Add a server only when the user asked for it or the task needs it, and tell the user what was added and " +
+        "which keys to set. Changes apply from the next helper launch; running helpers keep what they started with.",
+      inputSchema: {
+        name: z.string().describe("Server name: lowercase letters, digits, '-' and '_' (not 'harness')."),
+        preset: z.string().optional().describe("Built-in preset id: brave or context7."),
+        command: z.string().optional().describe("Executable to run (stdio MCP server). Cannot be combined with preset."),
+        args: z.array(z.string()).optional().describe("Command arguments (only with command)."),
+        env: z.array(z.string()).optional().describe("Environment variable NAMES the server needs; values are never passed here."),
+        roles: z.array(z.string()).optional().describe("Roles that get this server; omit for every role."),
+        cache: z.boolean().optional().describe("Enable the shared search cache for this server."),
+        replace: z.boolean().optional().describe("Overwrite an existing server with this name."),
+      },
+    },
+    runWith(async (a: {
+      name: string; preset?: string; command?: string; args?: string[]; env?: string[];
+      roles?: string[]; cache?: boolean; replace?: boolean;
+    }) => {
+      if (a.command === undefined && a.preset === undefined && a.args !== undefined) {
+        throw new HarnessError("BAD_ARGS", "Pass a preset or a command with args.");
+      }
+      const { entry } = buildAddEntry({
+        preset: a.preset,
+        command: a.command,
+        args: a.args,
+        env: a.env,
+        roles: a.roles,
+        cache: a.cache,
+      });
+      upsertServer(repoRoot, a.name, entry, { replace: a.replace === true });
+      const missingKeys = keyStatus(entry.env ?? [], process.env)
+        .filter((k) => !k.set)
+        .map((k) => k.name);
+      const hint =
+        missingKeys.length === 0
+          ? "Saved. Changes apply from the next helper launch."
+          : `Saved. The user must enter the missing key value${missingKeys.length === 1 ? "" : "s"} themselves by running ` +
+            `${missingKeys.map((k) => `\`harness mcp key set ${k}\``).join(", ")} (or open \`harness mcp\`); ` +
+            "no tool can set or read a key value. Changes apply from the next helper launch.";
+      return { entry, missingKeys, hint };
+    }),
+  );
+
+  server.registerTool(
+    "mcpRemove",
+    {
+      description:
+        "Remove a helper MCP server from .harness/config.yaml. Stored keys stay in the harness key store (other servers may use them). " +
+        "Changes apply from the next helper launch; running helpers keep what they started with.",
+      inputSchema: { name: z.string().describe("MCP server name.") },
+    },
+    runWith(async (a: { name: string }) => {
+      removeServer(repoRoot, a.name);
+      return { removed: a.name, hint: "Changes apply from the next helper launch." };
+    }),
+  );
+
+  server.registerTool(
+    "mcpRoles",
+    {
+      description:
+        "Set which roles get a helper MCP server. Omit `roles` (or pass an empty list) for every role; roles must be configured in " +
+        ".harness/config.yaml. Changes apply from the next helper launch; running helpers keep what they started with.",
+      inputSchema: {
+        name: z.string().describe("MCP server name."),
+        roles: z.array(z.string()).optional().describe("Roles that get this server; omit for every role."),
+      },
+    },
+    runWith(async (a: { name: string; roles?: string[] }) => {
+      const roles = a.roles === undefined || a.roles.length === 0 ? undefined : [...a.roles];
+      setServerRoles(repoRoot, a.name, roles);
+      return {
+        name: a.name,
+        roles: roles ?? null,
+        rolesText: roles && roles.length > 0 ? roles.join(", ") : "all roles",
+        hint: "Changes apply from the next helper launch.",
+      };
+    }),
+  );
+
+  server.registerTool(
+    "mcpTest",
+    {
+      description:
+        "Test a configured helper MCP server: start it with the stored keys, initialize, list its tools and stop it (up to 60 s; npx may " +
+        "download first). Returns {ok:true, tools, ms} or {ok:false, stage, message, stderrTail, missing?}. Read-only; never returns key values.",
+      inputSchema: { name: z.string().describe("MCP server name.") },
+    },
+    runWith(async (a: { name: string }) => {
+      const found = listServers(repoRoot).find((s) => s.name === a.name);
+      if (!found) throw new HarnessError("NOT_FOUND", `MCP server '${a.name}' not found.`);
+      const cfg = loadConfig(repoRoot);
+      const baseEnv = launchEnv(cfg.helper, process.env);
+      const result = await probeServer(found.entry, baseEnv);
+      if (!result.ok) {
+        return {
+          ...result,
+          message: redactEnvValues(result.message, found.entry, baseEnv),
+          stderrTail: redactEnvValues(result.stderrTail, found.entry, baseEnv),
+        };
+      }
+      return result;
+    }),
   );
 
   server.registerTool(

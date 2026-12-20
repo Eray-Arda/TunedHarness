@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, followUp, status, wait, result, diff, merge, revert, cancel, peek, message, get_mode).
+description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, followUp, status, wait, result, diff, merge, revert, cancel, peek, message, get_mode, mcpList, mcpAdd, mcpRemove, mcpRoles, mcpTest).
 ---
 
 # Orchestrating work with TunedHarness helpers
@@ -55,7 +55,7 @@ before the first dispatch. In autonomous mode you may proceed directly.
 
 ## Run
 
-If the harness tools are not loaded (only listed as deferred tools), load them with the host's tool search first, e.g. in Claude Code `ToolSearch` with `select:mcp__harness__dispatch,mcp__harness__followUp,mcp__harness__status,mcp__harness__wait,mcp__harness__result,mcp__harness__diff,mcp__harness__merge,mcp__harness__revert,mcp__harness__cancel,mcp__harness__peek,mcp__harness__message,mcp__harness__get_mode`.
+If the harness tools are not loaded (only listed as deferred tools), load them with the host's tool search first, e.g. in Claude Code `ToolSearch` with `select:mcp__harness__dispatch,mcp__harness__followUp,mcp__harness__status,mcp__harness__wait,mcp__harness__result,mcp__harness__diff,mcp__harness__merge,mcp__harness__revert,mcp__harness__cancel,mcp__harness__peek,mcp__harness__message,mcp__harness__get_mode,mcp__harness__mcpList,mcp__harness__mcpAdd,mcp__harness__mcpRemove,mcp__harness__mcpRoles,mcp__harness__mcpTest`.
 
 1. `dispatch` every independent task first (they run in parallel, up to the configured limit). After the first dispatch, mention to the user that `harness watch` in a terminal panel beside the chat shows live helper activity.
 2. Call `wait` on the job ids; use `status` to check progress (queued jobs show `queuePosition`;
@@ -128,6 +128,13 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
 - The user can message and stop helpers from `harness watch`. `status`, `wait` and `result` list a
   job's `messages`; check them when reviewing, because the user may have changed what was asked.
 - `merge` refuses `UNDELIVERED_MESSAGE` while a message is still waiting; `followUp` delivers it.
+
+## Giving helpers MCP servers
+
+- Manage helper MCP servers only with the `mcpList`, `mcpAdd`, `mcpRemove`, `mcpRoles` and `mcpTest` tools. Never edit `.harness/` (including `.harness/config.yaml`) or key files yourself.
+- Add a server only when the user asked for it or the task clearly needs one. Prefer a built-in preset (`brave`, `context7`) or the user's exact command; use `mcpRoles` when only some roles need it, and `mcpTest` to check it lists its tools before helpers use it.
+- Changes apply from the next helper launch; running helpers keep what they started with.
+- You cannot set or read key values, and no tool accepts one. `mcpAdd` returns `missingKeys` and a `hint`: tell the user what you added and exactly which keys they must set themselves with `harness mcp key set <NAME>` (or by opening `harness mcp`). Never ask the user to paste a key into chat and never put a key in a config file.
 
 ## Rules
 
