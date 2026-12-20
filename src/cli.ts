@@ -25,6 +25,7 @@ import {
   mcpTestCmd,
 } from "./helper-mcp/cli-commands.js";
 import { PRESETS } from "./helper-mcp/presets.js";
+import { runMcpConsole } from "./mcp-console-app.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -453,8 +454,12 @@ export async function cacheClearCmd(expiredOnly: boolean, out: Out = console.log
   out(skippedLocked > 0 ? `${removedText}; kept ${skippedLocked} in use` : removedText);
 }
 
-/** Bare `harness mcp`: the interactive console in a terminal; for now it lists the servers. */
+/** Bare `harness mcp`: the interactive console in a terminal, otherwise the plain list. */
 export async function mcpConsoleOrList(): Promise<void> {
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    await runMcpConsole({ repoRoot: repoRootOf(process.cwd()) });
+    return;
+  }
   await mcpListCmd(process.cwd(), {}, console.log);
 }
 
