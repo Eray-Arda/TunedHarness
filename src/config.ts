@@ -343,11 +343,11 @@ profiles:                   # how a helper is run
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch (and WebSearch on the anthropic backend only); false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
-#   mcpServers:             # extra MCP servers given to every helper; env lists variable NAMES (values stay out of the file)
-#     brave:                # tools appear to the helper as mcp__brave__*
+#   mcpServers:             # extra MCP servers given to every helper; manage with `harness mcp` / `harness mcp add ...`; env lists variable NAMES
+#     brave:                # tools appear to the helper as mcp__brave__*; optional `roles: [explorer, reviewer]` limits it (absent = every role)
 #       command: npx
 #       args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
-#       env: [BRAVE_API_KEY]
+#       env: [BRAVE_API_KEY] # values come from `harness mcp key set BRAVE_API_KEY` ($HARNESS_HOME/secrets.env) or the environment
 #       cache:                 # optional; answer repeated searches from a machine-wide cache
 #         ttlHours: 168        # default cache lifetime in hours for this server's tools
 #         tools:               # optional per-tool overrides (0 = never cache)

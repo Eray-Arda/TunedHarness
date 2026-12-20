@@ -15,6 +15,16 @@ import { doctorCmd } from "./doctor.js";
 import { watchCmd } from "./watch.js";
 import { cacheSummary, clearCache, readStats } from "./mcp-cache-store.js";
 import { harnessHome } from "./paths.js";
+import {
+  mcpAddCmd,
+  mcpKeySetCmd,
+  mcpKeyUnsetCmd,
+  mcpListCmd,
+  mcpRemoveCmd,
+  mcpRolesCmd,
+  mcpTestCmd,
+} from "./helper-mcp/cli-commands.js";
+import { PRESETS } from "./helper-mcp/presets.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -443,10 +453,19 @@ export async function cacheClearCmd(expiredOnly: boolean, out: Out = console.log
   out(skippedLocked > 0 ? `${removedText}; kept ${skippedLocked} in use` : removedText);
 }
 
+/** Bare `harness mcp`: the interactive console in a terminal; for now it lists the servers. */
+export async function mcpConsoleOrList(): Promise<void> {
+  await mcpListCmd(process.cwd(), {}, console.log);
+}
+
+function collect(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
 export function buildProgram(): Command {
   const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees");
   const run = (fn: () => Promise<void>) => fn().catch((e) => {
-    console.error(e instanceof HarnessError ? `Error: ${e.message}` : e);
+    console.error(e instanceof HarnessError ? `Error: ${e.message} (${e.code})` : e);
     process.exitCode = 1;
   });
   p.command("init").description("set up TunedHarness in this repo").action(() => run(() => initCmd(process.cwd())));
@@ -481,6 +500,66 @@ export function buildProgram(): Command {
   cache.command("clear").description("remove cached entries and stale locks (stats are kept)")
     .option("--expired", "remove only expired or unreadable entries")
     .action((o: { expired?: boolean }) => run(() => cacheClearCmd(o.expired === true, console.log)));
+
+  const mcp = p.command("mcp").description("manage helper MCP servers and their keys (interactive console in a terminal; otherwise list)")
+    .action(() => run(() => mcpConsoleOrList()));
+  mcp.command("list").description("list helper MCP servers with roles, key status and cache")
+    .option("--json", "print the list as JSON")
+    .action((o: { json?: boolean }) => run(async () => {
+      await mcpListCmd(process.cwd(), { json: o.json === true }, console.log);
+    }));
+  mcp.command("add <name>")
+    .description("add a helper MCP server from a built-in preset or a command after --")
+    .option("--preset <id>", `use a built-in preset (${PRESETS.map((x) => x.id).join(", ")})`)
+    .option("--env <name>", "environment variable NAME the server needs (repeatable; never pass values)", collect, [] as string[])
+    .option("--role <role>", "limit the server to this role (repeatable; default every role)", collect, [] as string[])
+    .option("--cache", "enable the shared search cache for this server")
+    .option("--force", "replace an existing server with this name")
+    .argument("[command...]", "command to run and its arguments (after --)")
+    .action((
+      name: string,
+      command: string[],
+      o: { preset?: string; env: string[]; role: string[]; cache?: boolean; force?: boolean },
+      cmd: Command,
+    ) => run(async () => {
+      // Tokens after `--` are literal operands; use the parsed command args as a fallback if the
+      // optional variadic argument did not receive them.
+      const rawArgs = Array.isArray(cmd.args) ? (cmd.args as string[]) : [];
+      const tokens =
+        Array.isArray(command) && command.length > 0
+          ? command
+          : rawArgs[0] === name
+            ? rawArgs.slice(1)
+            : [];
+      await mcpAddCmd(process.cwd(), name, {
+        preset: o.preset,
+        command: tokens,
+        env: o.env,
+        roles: o.role,
+        cache: o.cache === true ? true : undefined,
+        force: o.force === true,
+      }, console.log);
+    }));
+  mcp.command("remove <name>").description("remove a helper MCP server")
+    .action((name: string) => run(async () => {
+      mcpRemoveCmd(process.cwd(), name, console.log);
+    }));
+  mcp.command("test <name>").description("start a helper MCP server, list its tools and stop it (exit 1 on failure)")
+    .action((name: string) => run(async () => {
+      const result = await mcpTestCmd(process.cwd(), name, console.log);
+      if (!result.ok) process.exitCode = 1;
+    }));
+  mcp.command("roles <name> [roles...]").description("set the roles a helper MCP server is given (no roles = every role)")
+    .action((name: string, roles: string[] | undefined) => run(async () => {
+      mcpRolesCmd(process.cwd(), name, roles, console.log);
+    }));
+  const mcpKey = mcp.command("key").description("manage keys for helper MCP servers in the harness key store");
+  mcpKey.command("set <NAME>").description("store a key value (hidden prompt on a TTY, else one line from stdin)")
+    .action((name: string) => run(() => mcpKeySetCmd(name, console.log)));
+  mcpKey.command("unset <NAME>").description("remove a key from the harness key store")
+    .action((name: string) => run(async () => {
+      mcpKeyUnsetCmd(name, console.log);
+    }));
   return p;
 }
 
