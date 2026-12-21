@@ -7,6 +7,7 @@ export type Mode = "supervised" | "autonomous";
 
 export const HARNESS_TOOLS = [
   "dispatch", "followUp", "status", "wait", "result", "diff", "merge", "revert", "cancel", "peek", "message", "get_mode",
+  "mcpList", "mcpAdd", "mcpRemove", "mcpRoles", "mcpTest",
 ] as const;
 export const ALWAYS_ALLOWED = ["status", "wait", "result", "diff", "peek", "get_mode"] as const;
 

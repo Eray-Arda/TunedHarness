@@ -62,12 +62,13 @@ export function applyCodexPermissions(repoRoot: string, mode: Mode): { perTool: 
   const server = (servers.harness ??= {});
   server.default_tools_approval_mode = "prompt";
   const approved = new Set<string>(mode === "autonomous" ? HARNESS_TOOLS : ALWAYS_ALLOWED);
-  // Keep unrelated tool entries and extra fields on existing entries intact.
+  // Rewrite only the managed harness tool entries; keep extra fields on known tools and all
+  // unrelated server/config settings. Unknown harness tool entries are dropped (not authorized).
   const existingTools: Record<string, any> =
     server.tools && typeof server.tools === "object" && !Array.isArray(server.tools)
       ? (server.tools as Record<string, any>)
       : {};
-  const tools: Record<string, any> = { ...existingTools };
+  const tools: Record<string, any> = {};
   for (const t of HARNESS_TOOLS) {
     const prev = existingTools[t];
     const entry: Record<string, any> =

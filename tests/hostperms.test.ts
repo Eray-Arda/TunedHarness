@@ -9,6 +9,11 @@ import { HARNESS_TOOLS, ALWAYS_ALLOWED } from "../src/state.js";
 const mkRepo = () => mkdtempSync(join(tmpdir(), "harness-repo-"));
 const claudeFile = (r: string) => join(r, ".claude", "settings.local.json");
 const readClaude = (r: string) => JSON.parse(readFileSync(claudeFile(r), "utf8"));
+const MCP_MANAGEMENT_TOOLS = ["mcpList", "mcpAdd", "mcpRemove", "mcpRoles", "mcpTest"] as const;
+const REGISTERED_TOOLS = [
+  "dispatch", "followUp", "status", "wait", "result", "diff", "merge", "revert", "cancel", "peek", "message", "get_mode",
+  ...MCP_MANAGEMENT_TOOLS,
+] as const;
 
 describe("applyClaudePermissions", () => {
   it("creates the file when absent", () => {
@@ -61,6 +66,21 @@ describe("applyClaudePermissions", () => {
     applyClaudePermissions(r, "autonomous");
     expect(readClaude(r).permissions.allow.length).toBe(HARNESS_TOOLS.length);
   });
+  it("supervised drops previously allowed MCP management tools; autonomous approves all registered tools", () => {
+    const r = mkRepo();
+    mkdirSync(join(r, ".claude"));
+    writeFileSync(
+      claudeFile(r),
+      JSON.stringify({ permissions: { allow: MCP_MANAGEMENT_TOOLS.map((t) => `mcp__harness__${t}`) } }),
+    );
+    applyClaudePermissions(r, "supervised");
+    const supervised = readClaude(r).permissions.allow as string[];
+    for (const t of MCP_MANAGEMENT_TOOLS) expect(supervised).not.toContain(`mcp__harness__${t}`);
+    applyClaudePermissions(r, "autonomous");
+    const autonomous = readClaude(r).permissions.allow as string[];
+    for (const t of REGISTERED_TOOLS) expect(autonomous).toContain(`mcp__harness__${t}`);
+    expect([...HARNESS_TOOLS].sort()).toEqual([...REGISTERED_TOOLS].sort());
+  });
 });
 
 describe("applyCodexPermissions", () => {
@@ -80,6 +100,7 @@ describe("applyCodexPermissions", () => {
     applyCodexPermissions(r, "autonomous");
     const h = read(r).mcp_servers.harness;
     for (const t of HARNESS_TOOLS) expect(h.tools[t].approval_mode).toBe("approve");
+    for (const t of MCP_MANAGEMENT_TOOLS) expect(ALWAYS_ALLOWED as readonly string[]).not.toContain(t);
   });
   it("preserves other keys and other servers; autonomous->supervised revokes", () => {
     const r = mkRepo();
@@ -93,19 +114,36 @@ describe("applyCodexPermissions", () => {
     expect(c.mcp_servers.harness.command).toBe("harness-mcp");
     expect(c.mcp_servers.harness.tools.dispatch?.approval_mode).not.toBe("approve");
   });
-  it("preserves unrelated harness server fields and tool entries", () => {
+  it("preserves unrelated harness server fields and extra fields on known tools", () => {
     const r = mkRepo();
     mkdirSync(join(r, ".codex"));
     writeFileSync(
       file(r),
-      '[mcp_servers.harness]\ncommand = "keep-me"\n[mcp_servers.harness.tools.custom_tool]\napproval_mode = "approve"\n',
+      '[mcp_servers.harness]\ncommand = "keep-me"\n'
+      + '[mcp_servers.harness.tools.dispatch]\napproval_mode = "approve"\nnote = "keep-extra"\n'
+      + '[mcp_servers.harness.tools.custom_tool]\napproval_mode = "approve"\n',
     );
     applyCodexPermissions(r, "supervised");
     const c = read(r);
     expect(c.mcp_servers.harness.command).toBe("keep-me");
-    expect(c.mcp_servers.harness.tools.custom_tool.approval_mode).toBe("approve");
+    expect(c.mcp_servers.harness.tools.custom_tool).toBeUndefined();
     expect(c.mcp_servers.harness.tools.dispatch.approval_mode).toBe("prompt");
+    expect(c.mcp_servers.harness.tools.dispatch.note).toBe("keep-extra");
     expect(c.mcp_servers.harness.tools.status.approval_mode).toBe("approve");
+  });
+  it("supervised prompts previously approved MCP management tools; autonomous approves all registered tools", () => {
+    const r = mkRepo();
+    mkdirSync(join(r, ".codex"));
+    const tables = MCP_MANAGEMENT_TOOLS
+      .map((t) => `[mcp_servers.harness.tools.${t}]\napproval_mode = "approve"\n`)
+      .join("");
+    writeFileSync(file(r), `[mcp_servers.harness]\ncommand = "harness-mcp"\n${tables}`);
+    applyCodexPermissions(r, "supervised");
+    const supervised = read(r).mcp_servers.harness;
+    for (const t of MCP_MANAGEMENT_TOOLS) expect(supervised.tools[t].approval_mode).toBe("prompt");
+    applyCodexPermissions(r, "autonomous");
+    const autonomous = read(r).mcp_servers.harness;
+    for (const t of REGISTERED_TOOLS) expect(autonomous.tools[t].approval_mode).toBe("approve");
   });
   it("never writes outside the repo", () => {
     const r = mkRepo();

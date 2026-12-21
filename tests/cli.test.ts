@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, existsSync, realpathSync,
+  mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { getMode, HARNESS_TOOLS } from "../src/state.js";
+import { getMode, HARNESS_TOOLS, repoKey } from "../src/state.js";
 import {
   initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd, revertCmd, buildProgram, renderEvent,
 } from "../src/cli.js";
@@ -244,16 +244,21 @@ describe("mode", () => {
 describe("mode failure consistency", () => {
   const claude = (r: string) => JSON.parse(readFileSync(join(r, ".claude", "settings.local.json"), "utf8"));
   const codex = (r: string) => parse(readFileSync(join(r, ".codex", "config.toml"), "utf8"));
+  /** Deterministically fail an atomic write without relying on directory permissions (root-safe). */
+  const obstructTemp = (file: string): string => {
+    const tmp = `${file}.${process.pid}.tmp`;
+    mkdirSync(tmp);
+    return tmp;
+  };
 
   it("keeps autonomous state and permissions when the Claude host write fails", async () => {
     const r = makeRepo();
     await modeCmd(r, "autonomous", out);
-    const dir = join(r, ".claude");
-    chmodSync(dir, 0o555);
+    const obstruction = obstructTemp(join(r, ".claude", "settings.local.json"));
     try {
       await expect(modeCmd(r, "supervised", out)).rejects.toThrow();
     } finally {
-      chmodSync(dir, 0o755);
+      rmSync(obstruction, { recursive: true, force: true });
     }
     expect(getMode(r)).toBe("autonomous");
     expect(claude(r).permissions.allow).toContain("mcp__harness__merge");
@@ -273,11 +278,11 @@ describe("mode failure consistency", () => {
     const codexDir = join(r, ".codex");
     const codexFile = join(codexDir, "config.toml");
     const codexBefore = readFileSync(codexFile, "utf8");
-    chmodSync(codexDir, 0o555);
+    const obstruction = obstructTemp(codexFile);
     try {
       await expect(modeCmd(r, "supervised", out)).rejects.toThrow();
     } finally {
-      chmodSync(codexDir, 0o755);
+      rmSync(obstruction, { recursive: true, force: true });
     }
 
     expect(getMode(r)).toBe("autonomous");
@@ -293,12 +298,12 @@ describe("mode failure consistency", () => {
   it("rolls back both host files when writing mode state fails", async () => {
     const r = makeRepo();
     await modeCmd(r, "autonomous", out);
-    const stateDir = join(process.env.HARNESS_HOME!, "state");
-    chmodSync(stateDir, 0o555);
+    const stateFile = join(process.env.HARNESS_HOME!, "state", `${repoKey(r)}.json`);
+    const obstruction = obstructTemp(stateFile);
     try {
       await expect(modeCmd(r, "supervised", out)).rejects.toThrow();
     } finally {
-      chmodSync(stateDir, 0o755);
+      rmSync(obstruction, { recursive: true, force: true });
     }
     expect(getMode(r)).toBe("autonomous");
     expect(claude(r).permissions.allow).toContain("mcp__harness__merge");
