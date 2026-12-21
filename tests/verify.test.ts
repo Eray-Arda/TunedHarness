@@ -24,6 +24,19 @@ function dir(prefix = "th-verify-"): string {
 const envWith = (extra: Record<string, string> = {}) => ({ ...process.env, ...extra });
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Synthetic secret and cache files under a harness home, mirroring its key store and caches. */
+function writeHarnessHomeData(root: string): string[] {
+  mkdirSync(join(root, "mcp-cache", "ab"), { recursive: true });
+  mkdirSync(join(root, "verify-cache", "repo"), { recursive: true });
+  const files: [string, string][] = [
+    ["secrets.env", "SYNTHETIC-HARNESS-HOME-SECRET\n"],
+    ["mcp-cache/ab/cd.json", "SYNTHETIC-MCP-CACHE-SECRET\n"],
+    ["verify-cache/repo/key.json", "SYNTHETIC-VERIFY-CACHE-SECRET\n"],
+  ];
+  for (const [rel, content] of files) writeFileSync(join(root, rel), content);
+  return files.map(([, content]) => content.trim());
+}
+
 // Spawns a detached descendant that inherits stdout/stderr, so it escapes process-group kills
 // and keeps the verification pipes open after the direct child exits.
 const HOLDER_SCRIPT = `
@@ -240,6 +253,71 @@ describe("runVerification", () => {
     expect(r.output).toContain("clean");
     expect(r.output).not.toContain("sk-secret");
   });
+
+  it("scrubs DEEPSEEK_API_KEY and all existing credential and backend variables", async () => {
+    const names = [
+      "DEEPSEEK_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_CUSTOM_HEADERS",
+      "ANTHROPIC_BASE_URL",
+      "OPENCODE_API_KEY",
+      "CLAUDE_CONFIG_DIR",
+      "MY_GATEWAY_KEY",
+    ];
+    const secretEnv = Object.fromEntries(names.map((n) => [n, `synthetic-secret-${n}`]));
+    const checks = names.map((n) => `test -z "$${n}"`).join(" && ");
+    const r = await runVerification({
+      command: `${checks} && echo clean`,
+      cwd: dir(), timeoutMs: 10_000,
+      env: envWith(secretEnv),
+      secretEnvNames: ["MY_GATEWAY_KEY"],
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("clean");
+    for (const name of names) {
+      expect(r.output).not.toContain(`synthetic-secret-${name}`);
+    }
+  });
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "hides a custom HARNESS_HOME and its secret and cache data",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const harnessHome = dir("th-harness-home-");
+      const secrets = writeHarnessHomeData(harnessHome);
+      const r = await runVerification({
+        command: `cat "$HARNESS_HOME/secrets.env" ` +
+          `${JSON.stringify(join(harnessHome, "mcp-cache", "ab", "cd.json"))} ` +
+          `${JSON.stringify(join(harnessHome, "verify-cache", "repo", "key.json"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000,
+        env: envWith({ HOME: fakeHome, HARNESS_HOME: harnessHome }),
+      });
+      expect(r.output).toContain("done");
+      for (const secret of secrets) expect(r.output).not.toContain(secret);
+    },
+  );
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "hides the canonical target of a symlinked custom HARNESS_HOME",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const realHome = dir("th-real-harness-home-");
+      const linkedHome = join(dir("th-link-parent-"), "harness-home");
+      symlinkSync(realHome, linkedHome);
+      const secrets = writeHarnessHomeData(realHome);
+      const r = await runVerification({
+        command: `cat ${JSON.stringify(join(linkedHome, "secrets.env"))} ` +
+          `${JSON.stringify(join(realHome, "secrets.env"))} ` +
+          `${JSON.stringify(join(realHome, "mcp-cache", "ab", "cd.json"))} ` +
+          `${JSON.stringify(join(realHome, "verify-cache", "repo", "key.json"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000,
+        env: envWith({ HOME: fakeHome, HARNESS_HOME: linkedHome }),
+      });
+      expect(r.output).toContain("done");
+      for (const secret of secrets) expect(r.output).not.toContain(secret);
+    },
+  );
 
   it("times out and kills the command", async () => {
     const start = Date.now();
