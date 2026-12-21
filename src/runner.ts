@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
@@ -11,7 +11,7 @@ import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
-import { buildHelperLaunch } from "./profiles.js";
+import { buildHelperLaunch, removeHelperLaunchConfig } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
@@ -96,6 +96,7 @@ async function main(): Promise<void> {
     return next;
   };
 
+  let launchConfigDir: string | undefined;
   try {
     const job = readJob(jobDir);
     const cfg = loadConfig(repoRoot);
@@ -154,10 +155,9 @@ async function main(): Promise<void> {
       : resumed
         ? [...wrappedPending, job.task].join("\n\n")
         : [job.task, ...wrappedPending].join("\n\n");
-    // The token comes from our inherited environment only; nothing is persisted. Runtime config
-    // lives under the job dir and stays until the next run replaces it (or the job dir is cleaned).
-    const runtimeRoot = join(jobDir, "runtime");
-    try { rmSync(runtimeRoot, { recursive: true, force: true }); } catch { /* best effort */ }
+    // The token comes from our inherited environment only; nothing is persisted. Every launch gets
+    // its own immutable runtime config dir under the job dir; a follow-up or restart must not
+    // remove an older launch's dir while a previous helper might still be shutting down.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: launchEnv(cfg.helper),
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
@@ -165,8 +165,9 @@ async function main(): Promise<void> {
       roleInstructions: cfg.roles[job.role].instructions,
       effort: job.effort ?? resolveEffort(cfg.roles[job.role], profile),
       resumeSessionId: resumed ? job.sessionId : undefined,
-      configRoot: runtimeRoot,
+      configRoot: join(jobDir, "runtime"),
     });
+    launchConfigDir = launch.configDir;
 
     const streamFile = join(jobDir, "stream.jsonl");
     const stderrFile = join(jobDir, "stderr.log");
@@ -515,6 +516,9 @@ async function main(): Promise<void> {
     }
   } catch (e) {
     finish({ state: "failed", error: (e as Error).message });
+  } finally {
+    // The helper has exited; remove only this launch's config dir (job prune/clean handles crashes).
+    if (launchConfigDir) removeHelperLaunchConfig({ configDir: launchConfigDir });
   }
 }
 

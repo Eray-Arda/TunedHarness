@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -88,7 +88,52 @@ beforeEach(() => {
   process.env.FAKE_MODE = "ok";
 });
 
-afterEach(() => {
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/** Fixture runner/helper pids recorded under a temp repo or side dir, so teardown waits for them. */
+function fixturePids(dir: string): number[] {
+  const pids: number[] = [];
+  const jobsRoot = join(dir, "my repo", ".harness", "jobs");
+  if (existsSync(jobsRoot)) {
+    for (const e of readdirSync(jobsRoot, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      try {
+        const job = JSON.parse(readFileSync(join(jobsRoot, e.name, "job.json"), "utf8")) as {
+          pid?: number; helperPid?: number;
+        };
+        for (const pid of [job.pid, job.helperPid]) {
+          if (typeof pid === "number" && Number.isFinite(pid)) pids.push(pid);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  const sideRoot = join(dir, "side");
+  if (existsSync(sideRoot)) {
+    for (const e of readdirSync(sideRoot, { withFileTypes: true })) {
+      if (!e.isDirectory()) continue;
+      try {
+        const pid = Number(readFileSync(join(sideRoot, e.name, "helper.pid"), "utf8"));
+        if (Number.isFinite(pid)) pids.push(pid);
+      } catch { /* ignore */ }
+    }
+  }
+  return pids;
+}
+
+afterEach(async () => {
+  for (let round = 0; round < 3; round++) {
+    const pids = tmpDirs.flatMap(fixturePids).filter(alive);
+    if (pids.length === 0) break;
+    for (const pid of pids) {
+      try { process.kill(-pid, "SIGKILL"); } catch {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline && pids.some(alive)) await new Promise((r) => setTimeout(r, 20));
+  }
   while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
