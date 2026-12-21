@@ -189,6 +189,9 @@ async function main(): Promise<void> {
         emit(frame);
       }
     }
+    // The runtime may report idle before the settled turn/end event; flush once
+    // the terminal result is available instead of waiting for another idle frame.
+    flushResult();
   }, frame => {
     if (frame.sessionId !== config.sessionId) return;
     const event = typeof frame.text === "string"
@@ -245,8 +248,18 @@ async function main(): Promise<void> {
           flushResult();
         }
       } else if (frame?.type === "control_request" && record(frame.request)?.subtype === "interrupt") {
-        await peer.control("interrupt", { sessionId: config.sessionId });
-        emit({ type: "control_response", response: { subtype: "success", request_id: frame.request_id } });
+        let response: RecordValue;
+        try {
+          await peer.control("interrupt", { sessionId: config.sessionId });
+          response = { subtype: "success", request_id: frame.request_id };
+        } catch (error) {
+          response = {
+            subtype: "error",
+            request_id: frame.request_id,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+        emit({ type: "control_response", response });
       }
     }).catch(fail);
   });

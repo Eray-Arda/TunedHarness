@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Effort, type HarnessConfig, type Profile, serversForRole } from "../config.js";
+import { isReservedMcpEnvName, type Effort, type HarnessConfig, type Profile, serversForRole } from "../config.js";
 import { HarnessError } from "../errors.js";
 import { harnessHome } from "../paths.js";
 import type { HelperLaunch } from "../profiles.js";
@@ -50,6 +50,18 @@ export interface NativeLaunchInput {
 
 const modulePath = (name: string) => fileURLToPath(new URL(name, import.meta.url));
 const runtimeMissing = (message: string) => new HarnessError("NATIVE_RUNTIME_UNAVAILABLE", message);
+
+const CONTROLLED_NATIVE_ENV_NAMES = new Set([
+  "HOME", "PATH", "TMPDIR", "TMP", "TEMP", "PWD", "OLDPWD",
+  "LANG", "TERM", "TZ", "USER", "LOGNAME", "SHELL",
+]);
+
+/** True when an MCP server env name could override a launch-controlled native variable. */
+function isControlledNativeEnvName(name: string): boolean {
+  return CONTROLLED_NATIVE_ENV_NAMES.has(name) || isReservedMcpEnvName(name) ||
+    name.startsWith("DSH_") || name.startsWith("HARNESS_") || name.startsWith("LC_") ||
+    name.startsWith("NODE_") || name.startsWith("CLAUDE_") || name.startsWith("XDG_");
+}
 
 export function resolveNativeInstallation(env: NodeJS.ProcessEnv): { node: string; dshBin: string } {
   const root = join(harnessHome(env), "native-runtime", "node_modules");
@@ -133,6 +145,9 @@ export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
   for (const [name, server] of Object.entries(servers)) {
     for (const key of server.env ?? []) {
       if (key === credential) throw new HarnessError("BAD_CONFIG", `MCP server '${name}' cannot receive the inference credential.`);
+      if (isControlledNativeEnvName(key)) {
+        throw new HarnessError("BAD_CONFIG", `MCP server '${name}' cannot override controlled native environment variable ${key}.`);
+      }
       if (!input.env[key]) throw new HarnessError("MISSING_MCP_ENV", `MCP server '${name}' needs ${key}.`);
     }
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(name) || name === "tuned_workspace" || name === "tuned_web") {

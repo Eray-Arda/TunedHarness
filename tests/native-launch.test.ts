@@ -78,6 +78,21 @@ describe("native launches", () => {
     expect(() => buildNativeLaunch({ ...input, helper: { ...input.helper, allowedDomains: ["example.com"] } })).toThrow("network-disabled");
     expect(() => buildNativeLaunch({ ...input, env: { ...input.env, OPENCODE_API_KEY: undefined } })).toThrow("OPENCODE_API_KEY");
   });
+  it("refuses MCP env names that would override controlled native variables", () => {
+    const reserved = [
+      "HOME", "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "SHELL", "USER",
+      "DSH_HOME", "DSH_SYSTEM_PROMPT", "DSH_CUSTOM",
+      "HARNESS_WORKTREE", "HARNESS_HOME", "HARNESS_CUSTOM",
+      "NODE_OPTIONS", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR",
+      "OPENCODE_API_KEY", "DEEPSEEK_API_KEY",
+    ];
+    for (const name of reserved) {
+      const input = fixture();
+      input.helper = { ...input.helper, mcpServers: { web: { command: "server", env: [name] } } };
+      input.env = { ...input.env, [name]: "untrusted-value" };
+      expect(() => buildNativeLaunch(input), name).toThrow(/controlled native environment|cannot receive the inference credential/);
+    }
+  });
   it("pins a session's runtime, model and role but permits effort overrides", () => {
     const input = fixture();
     const binding = bindRuntime(input.profileName, input.profile, false);
