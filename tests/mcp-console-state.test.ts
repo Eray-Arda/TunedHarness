@@ -521,3 +521,75 @@ describe("console helpers", () => {
     expect(r.state.status?.text).toMatch(/no keys/);
   });
 });
+
+describe("console legacy server names", () => {
+  it("edit flow retains existing legacy names and saves with replace", () => {
+    for (const name of ["Legacy.Server", "harness", "HARNESS"]) {
+      const entry: ServerEntry = { command: "npx", roles: ["coder"] };
+      let s = initialConsoleState([server(name, entry)], ["coder", "explorer"]);
+      const r0 = reduce(s, ch("e"), unset);
+      expect(r0.state.screen).toMatchObject({
+        kind: "wizard",
+        flow: "edit",
+        step: "name",
+        name,
+        originalName: name,
+      });
+      s = reduce(r0.state, enter, unset).state;
+      expect(s.screen).toMatchObject({ kind: "wizard", step: "command" });
+      s = reduce(s, enter, unset).state; // command -> env
+      expect(s.screen).toMatchObject({ kind: "wizard", step: "env" });
+      s = reduce(s, enter, unset).state; // env -> roles
+      expect(s.screen).toMatchObject({ kind: "wizard", step: "roles" });
+      s = reduce(s, enter, unset).state; // roles -> confirm
+      expect(s.screen).toMatchObject({ kind: "wizard", step: "confirm" });
+      const done = reduce(s, enter, allSet);
+      expect(done.effects).toEqual([
+        { type: "save", name, entry, replace: true },
+        { type: "reload" },
+      ]);
+      expect(done.state.screen).toEqual({ kind: "offer", serverName: name });
+    }
+  });
+
+  it("edit flow still rejects a new invalid name while keeping legacy original", () => {
+    let s = reduce(
+      initialConsoleState([server("Legacy.Server", { command: "npx" })], ["coder"]),
+      ch("e"),
+      unset,
+    ).state;
+    s = typeKeys(s, "x");
+    const r = reduce(s, enter, unset);
+    expect(r.effects).toEqual([]);
+    expect(r.state.screen).toMatchObject({ kind: "wizard", step: "name" });
+    if (r.state.screen.kind === "wizard") expect(r.state.screen.error).toMatch(/Invalid server name/);
+  });
+
+  it("roles and delete screens emit effects for legacy names", () => {
+    const s0 = initialConsoleState(
+      [
+        server("Legacy.Server", { command: "npx" }),
+        server("harness", { command: "node" }),
+      ],
+      ["coder"],
+    );
+    const roles = reduce(s0, ch("r"), unset);
+    let s = roles.state;
+    expect(s.screen).toMatchObject({ kind: "roles", serverName: "Legacy.Server" });
+    const roleResult = reduce(s, enter, unset);
+    expect(roleResult.effects).toEqual([
+      { type: "setRoles", name: "Legacy.Server", roles: undefined },
+      { type: "reload" },
+    ]);
+
+    s = reduce(s0, down, unset).state;
+    expect(s.selected).toBe("harness");
+    const delScreen = reduce(s, ch("d"), unset).state;
+    expect(delScreen.screen).toEqual({ kind: "delete", serverName: "harness" });
+    const del = reduce(delScreen, ch("y"), unset);
+    expect(del.effects).toEqual([
+      { type: "remove", name: "harness" },
+      { type: "reload" },
+    ]);
+  });
+});

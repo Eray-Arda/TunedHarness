@@ -1,6 +1,7 @@
 import { isReservedMcpEnvName } from "./config.js";
 import { parseCommandLine } from "./helper-mcp/command-line.js";
 import {
+  validExistingServerName,
   validServerName,
   type ServerEntry,
 } from "./helper-mcp/config-edit.js";
@@ -483,7 +484,8 @@ function reduceWizard(s: ConsoleState, w: WizardState, k: Key, ctx: ConsoleConte
   if (w.step === "name") {
     if (isEnter(k)) {
       const name = w.name.trim();
-      if (!validServerName(name)) {
+      const keepingLegacy = w.flow === "edit" && name === w.originalName && validExistingServerName(name);
+      if (!validServerName(name) && !keepingLegacy) {
         const error = `Invalid server name '${name}'. Use lowercase letters, digits, '-' and '_'; 'harness' is reserved.`;
         return { state: { ...s, screen: { ...w, error } }, effects };
       }

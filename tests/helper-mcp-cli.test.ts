@@ -354,6 +354,42 @@ describe("harness mcp CLI commands", { timeout: 30_000 }, () => {
     expect(JSON.stringify(bad)).not.toContain(secret);
   });
 
+  it("manages existing legacy-named entries through the CLI commands", async () => {
+    writeFileSync(
+      join(repo, ".harness", "config.yaml"),
+      `roles:
+  coder: { profile: p }
+  explorer: { profile: p, readOnly: true }
+profiles:
+  p: { backend: anthropic, model: m }
+helper:
+  mcpServers:
+    Legacy.Server:
+      command: npx
+      args: ["-y", "legacy@1"]
+    harness:
+      command: npx
+`,
+    );
+    mcpRolesCmd(repo, "Legacy.Server", ["coder"], out);
+    expect(loadConfig(repo).helper.mcpServers["Legacy.Server"]!.roles).toEqual(["coder"]);
+
+    await expect(
+      mcpAddCmd(repo, "Legacy.Server", { command: ["node", "new.js"] }, out),
+    ).rejects.toMatchObject({ code: "EXISTS" });
+
+    await mcpAddCmd(repo, "harness", { command: ["node", "harness.js"], force: true }, out);
+    expect(loadConfig(repo).helper.mcpServers.harness!.command).toBe("node");
+
+    await expect(
+      mcpAddCmd(repo, "New.Bad", { command: ["node"] }, out),
+    ).rejects.toMatchObject({ code: "BAD_ARGS" });
+
+    mcpRemoveCmd(repo, "Legacy.Server", out);
+    expect(loadConfig(repo).helper.mcpServers["Legacy.Server"]).toBeUndefined();
+    expect(loadConfig(repo).helper.mcpServers.harness).toBeDefined();
+  });
+
   it("registers the mcp commands and exports mcpConsoleOrList", () => {
     const mcp = buildProgram().commands.find((c) => c.name() === "mcp");
     expect(mcp).toBeDefined();

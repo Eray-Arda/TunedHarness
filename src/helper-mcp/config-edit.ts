@@ -18,19 +18,40 @@ export type ServerEntry = {
 type ParsedDoc = Document.Parsed;
 
 const SERVER_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+const UNSAFE_SERVER_NAMES = new Set(["__proto__", "prototype", "constructor"]);
+const EXISTING_SERVER_NAME_MAX = 256;
 
-/** True when `name` is a usable server name: lowercase, not "harness". */
+/** True when `name` is a usable server name: lowercase, not "harness" or a prototype key. */
 export function validServerName(name: string): boolean {
-  return SERVER_NAME.test(name) && name !== "harness";
+  return SERVER_NAME.test(name) && name !== "harness" && !UNSAFE_SERVER_NAMES.has(name);
+}
+
+/**
+ * True when a name already present in the config can be managed safely, including legacy names
+ * such as uppercase, dotted or reserved "harness" entries. Rejects prototype keys and path-like names.
+ */
+export function validExistingServerName(name: string): boolean {
+  if (name.length === 0 || name.length > EXISTING_SERVER_NAME_MAX) return false;
+  if (UNSAFE_SERVER_NAMES.has(name)) return false;
+  if (name === "." || name === ".." || name.includes("..")) return false;
+  if (/[\\/]/.test(name)) return false;
+  if (/[\u0000-\u001f\u007f]/.test(name)) return false;
+  return true;
+}
+
+function invalidServerName(name: string): HarnessError {
+  return new HarnessError(
+    "BAD_ARGS",
+    `Invalid MCP server name '${name}'. Use lowercase letters, digits, '-' and '_' starting with a letter or digit; 'harness' is reserved.`,
+  );
 }
 
 function assertServerName(name: string): void {
-  if (!validServerName(name)) {
-    throw new HarnessError(
-      "BAD_ARGS",
-      `Invalid MCP server name '${name}'. Use lowercase letters, digits, '-' and '_' starting with a letter or digit; 'harness' is reserved.`,
-    );
-  }
+  if (!validServerName(name)) throw invalidServerName(name);
+}
+
+function assertExistingServerName(name: string): void {
+  if (!validExistingServerName(name)) throw invalidServerName(name);
 }
 
 function configFile(repoRoot: string): string {
@@ -146,17 +167,21 @@ export function upsertServer(
   entry: ServerEntry,
   opts: { replace?: boolean } = {},
 ): void {
-  assertServerName(name);
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
     parseConfig(raw ?? {}, file);
-    if (Object.hasOwn(rawServers(raw), name) && !opts.replace) {
-      throw new HarnessError(
-        "EXISTS",
-        `MCP server '${name}' already exists in ${file}. Use --force/--replace to overwrite it.`,
-      );
+    if (Object.hasOwn(rawServers(raw), name)) {
+      assertExistingServerName(name);
+      if (!opts.replace) {
+        throw new HarnessError(
+          "EXISTS",
+          `MCP server '${name}' already exists in ${file}. Use --force/--replace to overwrite it.`,
+        );
+      }
+    } else {
+      assertServerName(name);
     }
     if ((raw ?? null) === null && doc.contents !== null && !isMap(doc.contents)) {
       // A YAML null document (~ or null) is an empty config; replace it with a mapping.
@@ -170,15 +195,16 @@ export function upsertServer(
 
 /** Remove one `helper.mcpServers.<name>` entry, keeping all other keys and comments. */
 export function removeServer(repoRoot: string, name: string): void {
-  assertServerName(name);
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
     parseConfig(raw ?? {}, file);
     if (!Object.hasOwn(rawServers(raw), name)) {
+      assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
     }
+    assertExistingServerName(name);
     doc.deleteIn(["helper", "mcpServers", name]);
     pruneEmptyBlockMap(doc, ["helper", "mcpServers"]);
     pruneEmptyBlockMap(doc, ["helper"]);
@@ -189,7 +215,6 @@ export function removeServer(repoRoot: string, name: string): void {
 
 /** Set a server's roles, or remove its `roles` key (every role) when `roles` is undefined. */
 export function setServerRoles(repoRoot: string, name: string, roles: string[] | undefined): void {
-  assertServerName(name);
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
@@ -197,8 +222,10 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
     parseConfig(raw ?? {}, file);
     const servers = rawServers(raw);
     if (!Object.hasOwn(servers, name)) {
+      assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
     }
+    assertExistingServerName(name);
     if (roles === undefined) {
       if (servers[name]!.roles === undefined) return;
       doc.deleteIn(["helper", "mcpServers", name, "roles"]);
