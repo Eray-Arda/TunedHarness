@@ -33,7 +33,7 @@ const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
   "messages.js", "transcript.js", "text.js",
   "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
-  "helper-mcp/probe.js", "helper-mcp/redact.js", "helper-mcp/view.js",
+  "helper-mcp/probe.js", "helper-mcp/probe-transport.js", "helper-mcp/redact.js", "helper-mcp/view.js",
 ];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */

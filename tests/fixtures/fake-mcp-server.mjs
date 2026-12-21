@@ -7,6 +7,8 @@
 //   FAKE_MCP_FAIL_LIST_ONCE  if this path does not exist, create it and fail tools/list once
 //   FAKE_MCP_EXIT_AT_START   if "1", write a stderr line and exit 3 before serving
 //   FAKE_PROBE_LEAK_SECRET   if set, echo this value in stderr, a tool name/description and list failures
+//   FAKE_MCP_IGNORE_TERM     if "1", ignore SIGTERM (tests TERM -> KILL escalation)
+//   FAKE_MCP_KEEPALIVE_MS    if > 0, keep the event loop alive with an interval
 import { appendFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -20,6 +22,9 @@ const record = (line) => {
 };
 
 const secret = process.env.FAKE_PROBE_LEAK_SECRET;
+if (process.env.FAKE_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
+const keepaliveMs = Number(process.env.FAKE_MCP_KEEPALIVE_MS ?? 0);
+if (Number.isFinite(keepaliveMs) && keepaliveMs > 0) setInterval(() => {}, keepaliveMs);
 record("start");
 process.stderr.write("fake-mcp-server: started\n");
 if (secret) writeSync(2, `fake-mcp-server: secret=${secret}\n`);
