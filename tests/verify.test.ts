@@ -22,6 +22,41 @@ function dir(prefix = "th-verify-"): string {
   return d;
 }
 const envWith = (extra: Record<string, string> = {}) => ({ ...process.env, ...extra });
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// Spawns a detached descendant that inherits stdout/stderr, so it escapes process-group kills
+// and keeps the verification pipes open after the direct child exits.
+const HOLDER_SCRIPT = `
+  import { spawn } from "node:child_process";
+  import { writeFileSync } from "node:fs";
+  console.log("holder-started");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    detached: true,
+    stdio: "inherit",
+  });
+  child.unref();
+  writeFileSync("detached.pid", String(child.pid));
+  setInterval(() => {}, 1000);
+`;
+
+function readDetachedPid(cwd: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(join(cwd, "detached.pid"), "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function killDetached(pid: number): Promise<void> {
+  try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+  const end = Date.now() + 3000;
+  while (Date.now() < end) {
+    try { process.kill(pid, 0); } catch { return; }
+    await sleep(25);
+  }
+  try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+}
 
 describe("runVerification", () => {
   it("runs a passing command in the worktree and captures output", async () => {
@@ -154,6 +189,64 @@ describe("runVerification", () => {
     expect(r.ok).toBe(false);
     expect(r.timedOut).toBe(true);
     expect(Date.now() - start).toBeLessThan(4000);
+  });
+
+  it("settles bounded on timeout when a detached descendant keeps the pipes open", { timeout: 15_000 }, async () => {
+    const cwd = dir();
+    writeFileSync(join(cwd, "holder.mjs"), HOLDER_SCRIPT);
+    const start = Date.now();
+    try {
+      const r = await runVerification({ command: "node holder.mjs", cwd, timeoutMs: 400, env: envWith() });
+      expect(r.ok).toBe(false);
+      expect(r.timedOut).toBe(true);
+      expect(r.output).toContain("holder-started");
+      expect(Date.now() - start).toBeLessThan(4000);
+    } finally {
+      const pid = readDetachedPid(cwd);
+      if (pid !== undefined) await killDetached(pid);
+    }
+  });
+
+  it("settles bounded on abort when a detached descendant keeps the pipes open", { timeout: 15_000 }, async () => {
+    const cwd = dir();
+    writeFileSync(join(cwd, "holder.mjs"), HOLDER_SCRIPT);
+    const controller = new AbortController();
+    const pending = runVerification({
+      command: "node holder.mjs", cwd, timeoutMs: 10_000, env: envWith(), signal: controller.signal,
+    });
+    try {
+      const waitEnd = Date.now() + 5000;
+      while (Date.now() < waitEnd && readDetachedPid(cwd) === undefined) await sleep(25);
+      expect(readDetachedPid(cwd)).toBeDefined();
+      const abortStart = Date.now();
+      controller.abort();
+      const r = await pending;
+      expect(Date.now() - abortStart).toBeLessThan(1500);
+      expect(r.ok).toBe(false);
+      expect(r.timedOut).toBe(false);
+      expect(r.signal).toBe("SIGKILL");
+    } finally {
+      controller.abort();
+      const pid = readDetachedPid(cwd);
+      if (pid !== undefined) await killDetached(pid);
+      await pending.catch(() => {});
+    }
+  });
+
+  it("settles immediately when the abort signal is already aborted", async () => {
+    const cwd = dir();
+    const controller = new AbortController();
+    controller.abort();
+    const start = Date.now();
+    const r = await runVerification({
+      command: "touch should-not-run", cwd, timeoutMs: 10_000, env: envWith(), signal: controller.signal,
+    });
+    expect(r.ok).toBe(false);
+    expect(r.timedOut).toBe(false);
+    expect(r.signal).toBeNull();
+    expect(r.output).toBe("verification aborted");
+    expect(existsSync(join(cwd, "should-not-run"))).toBe(false);
+    expect(Date.now() - start).toBeLessThan(500);
   });
 });
 
