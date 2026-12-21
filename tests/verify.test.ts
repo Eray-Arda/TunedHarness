@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync,
+  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync, chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -525,6 +525,34 @@ verify:
     m.cancel(jobId);
     expect(await until(() => !alive(pid), 6000)).toBe(true);
     expect(readJob(dir).state).toBe("cancelled");
+  });
+
+  it("cancel records cancelled before signalling even when runner identity checks are slow", async () => {
+    const repo = makeRepo();
+    writeConfig(repo, "touch verify-started; echo $$ > verify.pid; sleep 30");
+    const slowBin = dir("th-slow-ps-");
+    const fakePs = join(slowBin, "ps");
+    writeFileSync(fakePs, "#!/bin/sh\nsleep 0.3\nexec /bin/ps \"$@\"\n");
+    chmodSync(fakePs, 0o755);
+    const savedPath = process.env.PATH;
+    const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 50 });
+    managers.push(m);
+    try {
+      const { jobId } = await m.dispatch({ role: "coder", task: "long verify" });
+      const dirInner = join(repo, ".harness", "jobs", jobId);
+      const worktree = join(repo, ".harness", "worktrees", jobId);
+      expect(await until(() => existsSync(join(worktree, "verify.pid")), 10_000)).toBe(true);
+      const pid = Number(readFileSync(join(worktree, "verify.pid"), "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      process.env.PATH = `${slowBin}:${savedPath ?? ""}`;
+      m.cancel(jobId);
+      expect(readJob(dirInner).state).toBe("cancelled");
+      expect(await until(() => !alive(pid), 6000)).toBe(true);
+      expect(readJob(dirInner).state).toBe("cancelled");
+    } finally {
+      process.env.PATH = savedPath;
+      if (process.env.PATH === undefined) delete process.env.PATH;
+    }
   });
 
   it("stopping during dependency pre-verification kills the detached verify process before helper startup", async () => {
