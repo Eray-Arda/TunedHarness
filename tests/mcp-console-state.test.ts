@@ -524,7 +524,15 @@ describe("console helpers", () => {
 
 describe("console legacy server names", () => {
   it("edit flow retains existing legacy names and saves with replace", () => {
-    for (const name of ["Legacy.Server", "harness", "HARNESS"]) {
+    for (const name of [
+      "Legacy.Server",
+      "harness",
+      "HARNESS",
+      "  Padded.Legacy  ",
+      "foo..bar",
+      "team/server",
+      "constructor",
+    ]) {
       const entry: ServerEntry = { command: "npx", roles: ["coder"] };
       let s = initialConsoleState([server(name, entry)], ["coder", "explorer"]);
       const r0 = reduce(s, ch("e"), unset);

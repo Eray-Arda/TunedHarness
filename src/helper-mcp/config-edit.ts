@@ -19,24 +19,10 @@ type ParsedDoc = Document.Parsed;
 
 const SERVER_NAME = /^[a-z0-9][a-z0-9_-]*$/;
 const UNSAFE_SERVER_NAMES = new Set(["__proto__", "prototype", "constructor"]);
-const EXISTING_SERVER_NAME_MAX = 256;
 
-/** True when `name` is a usable server name: lowercase, not "harness" or a prototype key. */
+/** True when `name` is a usable name for a new server: lowercase, not "harness" or a prototype key. */
 export function validServerName(name: string): boolean {
   return SERVER_NAME.test(name) && name !== "harness" && !UNSAFE_SERVER_NAMES.has(name);
-}
-
-/**
- * True when a name already present in the config can be managed safely, including legacy names
- * such as uppercase, dotted or reserved "harness" entries. Rejects prototype keys and path-like names.
- */
-export function validExistingServerName(name: string): boolean {
-  if (name.length === 0 || name.length > EXISTING_SERVER_NAME_MAX) return false;
-  if (UNSAFE_SERVER_NAMES.has(name)) return false;
-  if (name === "." || name === ".." || name.includes("..")) return false;
-  if (/[\\/]/.test(name)) return false;
-  if (/[\u0000-\u001f\u007f]/.test(name)) return false;
-  return true;
 }
 
 function invalidServerName(name: string): HarnessError {
@@ -50,8 +36,21 @@ function assertServerName(name: string): void {
   if (!validServerName(name)) throw invalidServerName(name);
 }
 
-function assertExistingServerName(name: string): void {
-  if (!validExistingServerName(name)) throw invalidServerName(name);
+/** Own entry lookup that never falls through to Object.prototype properties. */
+function ownServerEntry(
+  servers: Record<string, ServerEntry>,
+  name: string,
+): ServerEntry | undefined {
+  const desc = Object.getOwnPropertyDescriptor(servers, name);
+  if (!desc || !("value" in desc)) return undefined;
+  return desc.value as ServerEntry | undefined;
+}
+
+/** True when helper.mcpServers has an own entry named `name` (exact YAML mapping key). */
+function hasServer(doc: ParsedDoc, raw: unknown, name: string): boolean {
+  if (Object.hasOwn(rawServers(raw), name)) return true;
+  if (!isMap(doc.contents)) return false;
+  return doc.getIn(["helper", "mcpServers", name], true) !== undefined;
 }
 
 function configFile(repoRoot: string): string {
@@ -172,8 +171,8 @@ export function upsertServer(
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
     parseConfig(raw ?? {}, file);
-    if (Object.hasOwn(rawServers(raw), name)) {
-      assertExistingServerName(name);
+    if (hasServer(doc, raw, name)) {
+      // Existing entries are addressed by exact YAML mapping key, so any legacy name may be replaced.
       if (!opts.replace) {
         throw new HarnessError(
           "EXISTS",
@@ -200,11 +199,10 @@ export function removeServer(repoRoot: string, name: string): void {
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
     parseConfig(raw ?? {}, file);
-    if (!Object.hasOwn(rawServers(raw), name)) {
+    if (!hasServer(doc, raw, name)) {
       assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
     }
-    assertExistingServerName(name);
     doc.deleteIn(["helper", "mcpServers", name]);
     pruneEmptyBlockMap(doc, ["helper", "mcpServers"]);
     pruneEmptyBlockMap(doc, ["helper"]);
@@ -221,16 +219,16 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
     const raw = docRaw(doc);
     parseConfig(raw ?? {}, file);
     const servers = rawServers(raw);
-    if (!Object.hasOwn(servers, name)) {
+    if (!hasServer(doc, raw, name)) {
       assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
     }
-    assertExistingServerName(name);
     if (roles === undefined) {
-      if (servers[name]!.roles === undefined) return;
+      if (doc.getIn(["helper", "mcpServers", name, "roles"], true) === undefined) return;
       doc.deleteIn(["helper", "mcpServers", name, "roles"]);
     } else {
-      if (JSON.stringify(servers[name]!.roles) === JSON.stringify(roles)) return;
+      const current = ownServerEntry(servers, name)?.roles;
+      if (current !== undefined && JSON.stringify(current) === JSON.stringify(roles)) return;
       doc.setIn(["helper", "mcpServers", name, "roles"], doc.createNode([...roles]));
     }
     parseConfig(docRaw(doc) ?? {}, file);

@@ -10,7 +10,6 @@ import {
   removeServer,
   setServerRoles,
   upsertServer,
-  validExistingServerName,
   validServerName,
 } from "../src/helper-mcp/config-edit.js";
 import { parseCommandLine } from "../src/helper-mcp/command-line.js";
@@ -540,6 +539,7 @@ describe("legacy MCP server names", () => {
       "a/b",
       "a\\b",
       "..",
+      "  padded  ",
     ]) {
       const e = codeOf(() => upsertServer(repo, name, { command: "npx" }));
       expect(e.code).toBe("BAD_ARGS");
@@ -549,12 +549,7 @@ describe("legacy MCP server names", () => {
     expect(validServerName("constructor")).toBe(false);
     expect(validServerName("prototype")).toBe(false);
     expect(validServerName("__proto__")).toBe(false);
-    expect(validExistingServerName("Legacy.Server")).toBe(true);
-    expect(validExistingServerName("harness")).toBe(true);
-    expect(validExistingServerName("HARNESS")).toBe(true);
-    for (const name of ["__proto__", "constructor", "prototype", "../escape", "a/b", "a\\b", "..", "."]) {
-      expect(validExistingServerName(name)).toBe(false);
-    }
+    expect(validServerName("a/b")).toBe(false);
 
     expect(codeOf(() => removeServer(repo, "Bad.Name")).code).toBe("BAD_ARGS");
     expect(codeOf(() => setServerRoles(repo, "Bad.Name", ["coder"])).code).toBe("BAD_ARGS");
@@ -562,7 +557,20 @@ describe("legacy MCP server names", () => {
     expect(codeOf(() => setServerRoles(repo, "missing", ["coder"])).code).toBe("NOT_FOUND");
   });
 
-  it("does not manage unsafe legacy entries with path traversal names", () => {
+  it("manages every exact existing legacy key, including path-like, long and padded names", () => {
+    const names = [
+      "../escape",
+      "foo..bar",
+      "team/server",
+      "  Padded.Legacy  ",
+      "Bad Name",
+      "constructor",
+      "prototype",
+      "long-" + "x".repeat(300),
+    ];
+    const serversYaml = names
+      .map((name) => `    ${JSON.stringify(name)}:\n      command: npx\n`)
+      .join("");
     const yaml = `roles:
   coder: { profile: p }
 profiles:
@@ -571,32 +579,24 @@ profiles:
     model: m1
 helper:
   mcpServers:
-    "../escape":
-      command: npx
-`;
+${serversYaml}`;
     const repo = makeRepo(yaml);
-    expect(listServers(repo).map((s) => s.name)).toEqual(["../escape"]);
-    expect(codeOf(() => removeServer(repo, "../escape")).code).toBe("BAD_ARGS");
-    expect(codeOf(() => setServerRoles(repo, "../escape", undefined)).code).toBe("BAD_ARGS");
-    expect(
-      codeOf(() => upsertServer(repo, "../escape", { command: "node" }, { replace: true })).code,
-    ).toBe("BAD_ARGS");
-    expect(readFileSync(configPath(repo), "utf8")).toBe(yaml);
+    expect(listServers(repo).map((s) => s.name)).toEqual(names);
 
-    const weird = makeRepo(`roles:
-  coder: { profile: p }
-profiles:
-  p:
-    backend: opencode-go
-    model: m1
-helper:
-  mcpServers:
-    "Bad Name":
-      command: npx
-`);
-    setServerRoles(weird, "Bad Name", ["coder"]);
-    expect(loadConfig(weird).helper.mcpServers["Bad Name"]!.roles).toEqual(["coder"]);
-    removeServer(weird, "Bad Name");
-    expect(listServers(weird)).toEqual([]);
+    for (const name of names) {
+      setServerRoles(repo, name, ["coder"]);
+      expect(loadConfig(repo).helper.mcpServers[name]!.roles).toEqual(["coder"]);
+    }
+    for (const name of names) {
+      upsertServer(repo, name, { command: "node", args: ["edited.js"] }, { replace: true });
+      expect(loadConfig(repo).helper.mcpServers[name]!.command).toBe("node");
+    }
+    expect(listServers(repo).map((s) => s.name)).toEqual(names);
+
+    for (const name of names) {
+      removeServer(repo, name);
+    }
+    expect(listServers(repo)).toEqual([]);
+    expect(existsSync(lockPath(repo))).toBe(false);
   });
 });
