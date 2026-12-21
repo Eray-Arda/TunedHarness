@@ -214,7 +214,7 @@ async function main(): Promise<void> {
       active: () => readJob(jobDir).state === "running",
     });
     try {
-      delivery.start(launch.prompt, { messageIds: includedMessageIds });
+      delivery.start(launch.prompt, includedMessageIds);
     } catch { /* delivery trouble must never fail the job */ }
     const pollTimer = setInterval(() => {
       try { delivery.poll(); } catch { /* delivery trouble must never fail the job */ }

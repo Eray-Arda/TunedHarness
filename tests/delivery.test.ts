@@ -105,7 +105,7 @@ describe("delivery", () => {
     const lines = collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin });
     const m = addMessage(dir, "user", "early");
-    d.start(`task\n\n${wrapMessage(m)}`, { messageIds: [m.id] });
+    d.start(`task\n\n${wrapMessage(m)}`, [m.id]);
     await tick();
     expect(lines).toHaveLength(1);
     expect(lines[0].message?.content).toContain("[harness-message");
@@ -120,7 +120,7 @@ describe("delivery", () => {
     const included = addMessage(dir, "user", "included note");
     const unrelated = addMessage(dir, "user", "not in prompt");
     const prompt = `task with literal [harness-message ${unrelated.id}]\n\n${wrapMessage(included)}`;
-    d.start(prompt, { messageIds: [included.id] });
+    d.start(prompt, [included.id]);
     await tick();
     expect(lines.map((l) => l.message?.content)).toEqual([prompt]);
     expect(listMessages(dir).map((m) => m.state)).toEqual(["sent", "queued"]);
@@ -196,7 +196,7 @@ describe("delivery", () => {
     expect(setMessageState(dir, retry.id, "sent")).toBe(true);
     expect(setMessageState(dir, retry.id, "unconfirmed")).toBe(true);
     const prompt = `${wrapMessage(retry)}\n\nfollow-up task`;
-    d.start(prompt, { messageIds: [retry.id] });
+    d.start(prompt, [retry.id]);
     await tick();
     expect(lines[0].message?.content).toBe(prompt);
     expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "sent"]);

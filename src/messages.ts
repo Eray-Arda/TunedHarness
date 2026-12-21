@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { HarnessError } from "./errors.js";
+import { withLockSync } from "./lock.js";
 import type { JobState } from "./jobs.js";
 
 export type MessageFrom = "user" | "orchestrator";
@@ -43,6 +44,15 @@ function messagesDir(jobDir: string): string {
   return join(jobDir, "messages");
 }
 
+/**
+ * Per-job lock serializing message id allocation and per-message state transitions across processes.
+ * Lock order: when the jobs lock is also needed (jobs.ts adds messages while holding it), this lock
+ * is always acquired after it; no path acquires the jobs lock while holding this one.
+ */
+export function messagesLockPath(jobDir: string): string {
+  return join(messagesDir(jobDir), ".lock");
+}
+
 function readMessage(file: string, id: string): JobMessage | undefined {
   let parsed: unknown;
   try {
@@ -79,9 +89,16 @@ function readMessage(file: string, id: string): JobMessage | undefined {
 function writeMessage(dir: string, m: JobMessage): void {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${m.id}.json`);
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify(m) + "\n");
-  renameSync(tmp, file);
+  // Unique temp name per writer: a fixed `${file}.tmp` would let concurrent writers collide even
+  // outside the state lock (for example a retry's rewrite against a stale owner's rewrite).
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(m) + "\n");
+    renameSync(tmp, file);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* already renamed or never created */ }
+    throw e;
+  }
 }
 
 export function addMessage(
@@ -97,29 +114,31 @@ export function addMessage(
     throw new HarnessError("BAD_MESSAGE", `message text is longer than ${MAX_MESSAGE_CHARS} characters`);
   }
   const dir = messagesDir(jobDir);
-  mkdirSync(dir, { recursive: true });
-  // Keep ids in send order even when several messages are added within the same millisecond.
-  let ms = Date.now();
-  for (const existing of listMessages(jobDir)) {
-    const stamp = Number.parseInt(existing.id.slice(0, 13), 10);
-    if (Number.isFinite(stamp) && stamp >= ms) ms = stamp + 1;
-  }
-  let id = "";
-  for (;;) {
-    id = `${String(ms).padStart(13, "0")}-${randomBytes(3).toString("hex")}`;
-    if (!existsSync(join(dir, `${id}.json`))) break;
-    ms += 1;
-  }
-  const message: JobMessage = {
-    id,
-    from,
-    text,
-    createdAt: new Date().toISOString(),
-    state: "queued",
-    ...(o.interrupt === true ? { interrupt: true as const } : {}),
-  };
-  writeMessage(dir, message);
-  return message;
+  return withLockSync(messagesLockPath(jobDir), () => {
+    mkdirSync(dir, { recursive: true });
+    // Keep ids in send order even when several messages are added within the same millisecond.
+    let ms = Date.now();
+    for (const existing of listMessages(jobDir)) {
+      const stamp = Number.parseInt(existing.id.slice(0, 13), 10);
+      if (Number.isFinite(stamp) && stamp >= ms) ms = stamp + 1;
+    }
+    let id = "";
+    for (;;) {
+      id = `${String(ms).padStart(13, "0")}-${randomBytes(3).toString("hex")}`;
+      if (!existsSync(join(dir, `${id}.json`))) break;
+      ms += 1;
+    }
+    const message: JobMessage = {
+      id,
+      from,
+      text,
+      createdAt: new Date().toISOString(),
+      state: "queued",
+      ...(o.interrupt === true ? { interrupt: true as const } : {}),
+    };
+    writeMessage(dir, message);
+    return message;
+  });
 }
 
 export function listMessages(jobDir: string): JobMessage[] {
@@ -151,12 +170,8 @@ export function queuedMessages(jobDir: string): JobMessage[] {
   return listMessages(jobDir).filter((m) => m.state === "queued");
 }
 
-/**
- * Apply an explicit state transition. Returns false (leaving the stored message untouched) for
- * unknown ids and disallowed transitions, notably any attempt to leave the terminal `delivered` state.
- */
-export function setMessageState(jobDir: string, id: string, state: MessageState): boolean {
-  const dir = messagesDir(jobDir);
+/** Read and transition one message while the caller holds the messages lock. */
+function transitionLocked(dir: string, id: string, state: MessageState): boolean {
   const m = readMessage(join(dir, `${id}.json`), id);
   if (!m) return false;
   if (m.state === state) return true;
@@ -169,13 +184,26 @@ export function setMessageState(jobDir: string, id: string, state: MessageState)
   return true;
 }
 
+/**
+ * Apply an explicit state transition atomically under the messages lock, re-reading the current
+ * state there. Returns false (leaving the stored message untouched) for unknown ids and disallowed
+ * transitions, notably any attempt to leave the terminal `delivered` state.
+ */
+export function setMessageState(jobDir: string, id: string, state: MessageState): boolean {
+  const dir = messagesDir(jobDir);
+  return withLockSync(messagesLockPath(jobDir), () => transitionLocked(dir, id, state));
+}
+
 export function markUnconfirmed(jobDir: string): void {
   const dir = messagesDir(jobDir);
-  for (const m of listMessages(jobDir)) {
-    if (m.state !== "sent") continue;
-    m.state = "unconfirmed";
-    writeMessage(dir, m);
-  }
+  withLockSync(messagesLockPath(jobDir), () => {
+    for (const m of listMessages(jobDir)) {
+      if (m.state !== "sent") continue;
+      // Re-read under the lock through the guarded transition, so a concurrent delivery that won
+      // first is never overwritten with a stale `unconfirmed` snapshot.
+      transitionLocked(dir, m.id, "unconfirmed");
+    }
+  });
 }
 
 export function wrapMessage(m: JobMessage): string {

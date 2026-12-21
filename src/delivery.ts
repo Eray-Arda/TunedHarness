@@ -5,7 +5,7 @@ export interface Delivery {
    * Write the initial prompt. `messageIds` are the exact messages included in it; only those are
    * recorded as sent, never ids that merely appear as marker text inside user-controlled content.
    */
-  start(prompt: string, o?: { messageIds?: readonly string[] } | readonly string[]): void;
+  start(prompt: string, messageIds?: readonly string[]): void;
   handle(ev: unknown): void;
   poll(): void;
   close(): void;
@@ -57,19 +57,6 @@ function replayContentCandidates(ev: Record<string, unknown>): string[] {
 interface ExpectedFrame {
   content: string;
   messageIds: string[];
-}
-
-function normalizeMessageIds(o: { messageIds?: readonly string[] } | readonly string[] | undefined): string[] {
-  let raw: unknown = o;
-  if (o && typeof o === "object" && !Array.isArray(o)) {
-    raw = (o as { messageIds?: unknown }).messageIds;
-  }
-  if (!Array.isArray(raw)) return [];
-  const ids: string[] = [];
-  for (const id of raw) {
-    if (typeof id === "string" && id.length > 0 && !ids.includes(id)) ids.push(id);
-  }
-  return ids;
 }
 
 export function createDelivery(o: {
@@ -204,11 +191,11 @@ export function createDelivery(o: {
   };
 
   return {
-    start(prompt: string, o?: { messageIds?: readonly string[] } | readonly string[]): void {
+    start(prompt: string, messageIds: readonly string[] = []): void {
       if (!writeText(prompt)) return;
-      const messageIds = normalizeMessageIds(o);
-      expectedFrames.push({ content: prompt, messageIds });
-      for (const id of messageIds) setMessageState(jobDir, id, "sent");
+      const ids = [...new Set(messageIds.filter((id) => typeof id === "string" && id.length > 0))];
+      expectedFrames.push({ content: prompt, messageIds: ids });
+      for (const id of ids) setMessageState(jobDir, id, "sent");
     },
 
     handle(ev: unknown): void {
