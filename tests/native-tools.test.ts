@@ -508,6 +508,26 @@ describe("shell sandbox policy and plan builders", () => {
       expect(tools.toolNames).not.toContain("bash");
     }
   });
+
+  it("canonicalizes the self-test probe directory when TMPDIR is a noncanonical alias", () => {
+    const previousTmpdir = process.env.TMPDIR;
+    const alias = join(base, "tmp-alias");
+    symlinkSync(tempDir, alias);
+    // Cold probe lives under tempDir via a noncanonical alias, so only canonicalization detects overlap.
+    process.env.TMPDIR = alias;
+    try {
+      const vetting = vetShellSandbox(cfg());
+      if (HAS_NATIVE_SANDBOX) {
+        expect(vetting).toMatchObject({ available: true });
+      } else if (!vetting.available) {
+        expect((vetting as { reason: string }).reason).not.toContain("did not deny reads/writes outside the workspace");
+        expect((vetting as { reason: string }).reason).not.toContain("could not create an isolated probe directory");
+      }
+    } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
 });
 
 describe("shell environment and command policy", () => {

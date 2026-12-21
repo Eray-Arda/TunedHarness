@@ -1350,7 +1350,14 @@ export function vetShellSandbox(config: NativeToolsConfig): ShellSandboxVetting 
     let chosen: string | undefined;
     for (const parent of tryDirs) {
       try {
-        const candidate = mkdtempSync(join(parent, "tuned-workspace-probe-"));
+        const created = mkdtempSync(join(parent, "tuned-workspace-probe-"));
+        let candidate: string;
+        try {
+          candidate = realpathSync(created);
+        } catch {
+          rmSync(created, { recursive: true, force: true });
+          continue;
+        }
         if (pathsOverlap(candidate, config.worktree) || pathsOverlap(candidate, config.tempDir)) {
           rmSync(candidate, { recursive: true, force: true });
           continue;
