@@ -5,7 +5,9 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
-import { commitLeftovers, headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
+import {
+  commitLeftovers, dirtyFiles, headSha, isRegisteredWorktree, mergeDependencyBranches, mergeMainHead, prepareWorktree,
+} from "./git.js";
 import { createDelivery } from "./delivery.js";
 import { JobManager, assertJobOwned, isValidJobId, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
 import { withLockSync } from "./lock.js";
@@ -17,6 +19,8 @@ import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
 const HELPER_KILL_GRACE_MS = 5000;
+/** After the helper exits, wait at most this long for stdout/stderr to close before settling. */
+const PIPE_SETTLE_GRACE_MS = 1000;
 
 function describeEvent(ev: any): string | undefined {
   if (ev?.type === "assistant" && Array.isArray(ev.message?.content)) {
@@ -33,8 +37,19 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
+/** True when a dirty path is one of the configured worktree.link paths (or inside one). */
+function isLinkedPath(file: string, links: string[]): boolean {
+  const norm = (p: string) => p.replace(/^\/+/, "").replace(/\/+$/, "");
+  const f = norm(file);
+  return links.some((link) => {
+    const l = norm(link);
+    return l !== "" && (f === l || f.startsWith(`${l}/`));
+  });
+}
+
 /** Best-effort leftover commit for a failed or timed-out helper: never masks the original error. */
-function commitLeftoversQuietly(worktree: string): void {
+function commitLeftoversQuietly(worktree: string, readOnly: boolean): void {
+  if (readOnly) return;
   try {
     commitLeftovers(worktree);
   } catch { /* keep the original error */ }
@@ -150,6 +165,7 @@ async function main(): Promise<void> {
   try {
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
+    const readOnly = cfg.roles[job.role].readOnly === true;
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
     const resumed = job.followUp === true;
     if (resumed) {
@@ -182,7 +198,7 @@ async function main(): Promise<void> {
       const ownBase = git(job.worktree, ["rev-parse", "HEAD"]).trim();
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
       // Several dependencies can break each other even though each passes alone: find out before spending a helper run.
-      if (job.dependsOn.length >= 2 && cfg.verify && !cfg.roles[job.role].readOnly) {
+      if (job.dependsOn.length >= 2 && cfg.verify && !readOnly) {
         await yieldToSignals();
         if (cancelled()) return;
         const { result: v, record } = await runConfiguredVerification(
@@ -198,6 +214,8 @@ async function main(): Promise<void> {
         }
       }
     }
+    // Expected HEAD after dependency prep; read-only roles must not move it or leave dirty files.
+    const expectedHead = readOnly ? git(job.worktree, ["rev-parse", "HEAD"]).trim() : undefined;
     await yieldToSignals();
     if (cancelled()) return;
     if (resumed) markUnconfirmed(jobDir);
@@ -218,7 +236,7 @@ async function main(): Promise<void> {
     // remove an older launch's dir while a previous helper might still be shutting down.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: launchEnv(cfg.helper),
-      helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
+      helper: cfg.helper, readOnly, gitCommonDir: commonGitDir,
       findings: roleFindings(cfg.roles[job.role]),
       roleInstructions: cfg.roles[job.role].instructions,
       effort: job.effort ?? resolveEffort(cfg.roles[job.role], profile),
@@ -465,10 +483,40 @@ async function main(): Promise<void> {
 
     let code: number | null;
     let signal: NodeJS.Signals | null;
+    let forcedSettle = false;
     try {
       ({ code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-        child.on("error", reject);
-        child.on("close", (code, signal) => resolve({ code, signal }));
+        let settled = false;
+        let exitCode: number | null = null;
+        let exitSignal: NodeJS.Signals | null = null;
+        let settleTimer: NodeJS.Timeout | undefined;
+        const settle = (c: number | null, s: NodeJS.Signals | null) => {
+          if (settled) return;
+          settled = true;
+          if (settleTimer !== undefined) clearTimeout(settleTimer);
+          resolve({ code: c, signal: s });
+        };
+        child.on("error", (e) => {
+          if (settled) return;
+          settled = true;
+          if (settleTimer !== undefined) clearTimeout(settleTimer);
+          reject(e);
+        });
+        child.on("exit", (c, s) => {
+          if (settled) return;
+          exitCode = c;
+          exitSignal = s;
+          // A descendant that escaped the helper's process group can inherit stdout/stderr and keep
+          // the pipes open after the helper exits, so "close" would never fire: settle after a bound.
+          settleTimer = setTimeout(() => {
+            forcedSettle = true;
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.stdin?.destroy();
+            settle(exitCode, exitSignal);
+          }, PIPE_SETTLE_GRACE_MS);
+        });
+        child.on("close", (c, s) => settle(c, s));
       }));
     } finally {
       clearTimeout(timeoutTimer);
@@ -507,7 +555,7 @@ async function main(): Promise<void> {
           + "a setting or environment variable is overriding the launch flags",
       });
     } else if (timedOut) {
-      commitLeftoversQuietly(job.worktree);
+      commitLeftoversQuietly(job.worktree, readOnly);
       finish({
         ...base,
         state: "failed",
@@ -515,23 +563,59 @@ async function main(): Promise<void> {
         error: failureError(`helper timed out after ${cfg.helper.timeoutMinutes} minutes`, detail, stderrFile),
       });
     } else if (stalled) {
-      commitLeftoversQuietly(job.worktree);
+      commitLeftoversQuietly(job.worktree, readOnly);
       finish({
         ...base,
         state: "failed",
         ...(code !== null ? { exitCode: code } : {}),
         error: failureError(`helper stalled: no output for ${cfg.helper.stallMinutes} minutes`, detail, stderrFile),
       });
+    } else if (forcedSettle) {
+      commitLeftoversQuietly(job.worktree, readOnly);
+      finish({
+        ...base,
+        state: "failed",
+        ...(code !== null ? { exitCode: code } : {}),
+        error: failureError(
+          "helper exited but a descendant still holds its stdout/stderr pipes open",
+          detail,
+          stderrFile,
+        ),
+      });
     } else if (code === 0 && !resultIsError && !cancelled()) {
-      try {
-        commitLeftovers(job.worktree);
-      } catch (e) {
-        finish({ ...base, state: "failed", exitCode: 0, error: `could not commit leftover changes: ${(e as Error).message}` });
-        return;
+      if (readOnly) {
+        const reject = (detail: string) => finish({
+          ...base,
+          state: "failed",
+          exitCode: 0,
+          error: `read-only helper changed its own branch or worktree: ${detail}`,
+        });
+        if (!isRegisteredWorktree(repoRoot, job.worktree, job.branch)) {
+          reject(`expected branch '${job.branch}' in worktree ${job.worktree}`);
+          return;
+        }
+        const headNow = git(job.worktree, ["rev-parse", "HEAD"]).trim();
+        if (headNow !== expectedHead) {
+          reject(`HEAD moved from ${(expectedHead ?? "?").slice(0, 12)} to ${headNow.slice(0, 12)}`);
+          return;
+        }
+        const dirty = dirtyFiles(job.worktree, { untracked: true })
+          .filter((f) => !isLinkedPath(f, cfg.worktree.link));
+        if (dirty.length > 0) {
+          reject(`left uncommitted changes (${dirty.slice(0, 10).join(", ")})`);
+          return;
+        }
+      } else {
+        try {
+          commitLeftovers(job.worktree);
+        } catch (e) {
+          finish({ ...base, state: "failed", exitCode: 0, error: `could not commit leftover changes: ${(e as Error).message}` });
+          return;
+        }
       }
       if (abortIfCancelled()) return;
       let verification: Job["verification"];
-      if (cfg.verify && !cfg.roles[job.role].readOnly) {
+      if (cfg.verify && !readOnly) {
         const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
           const { result: v, record } = await runConfiguredVerification(
@@ -567,10 +651,10 @@ async function main(): Promise<void> {
       finishSuccess({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
     } else if (code === 0 && !resultIsError) {
       // The helper exited cleanly while a stop was in flight: never report done after cancellation.
-      commitLeftoversQuietly(job.worktree);
+      commitLeftoversQuietly(job.worktree, readOnly);
       if (!jobNotRunning()) finish({ ...base, state: "failed", exitCode: 0, error: "helper cancelled" });
     } else {
-      commitLeftoversQuietly(job.worktree);
+      commitLeftoversQuietly(job.worktree, readOnly);
       const baseError = code !== null
         ? (code === 0 && resultIsError ? "helper reported an error" : `helper exited with code ${code}`)
         : `helper killed by ${signal}`;
