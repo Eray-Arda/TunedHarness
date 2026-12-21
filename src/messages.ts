@@ -23,6 +23,20 @@ export const MAX_MESSAGE_CHARS = 20_000;
 /** Longest message text shown in job listings and peek's pending list. */
 export const MESSAGE_PREVIEW_CHARS = 200;
 
+/**
+ * Explicit state machine for message delivery:
+ *   queued      -> sent (written to a helper's stdin), delivered (confirmed directly)
+ *   sent        -> delivered (replay matched the frame it was written in), unconfirmed (run ended first)
+ *   unconfirmed -> sent (retried on a resumed run), delivered
+ *   delivered   -> terminal; confirmed state never regresses
+ */
+const MESSAGE_TRANSITIONS: Record<MessageState, readonly MessageState[]> = {
+  queued: ["sent", "delivered"],
+  sent: ["delivered", "unconfirmed"],
+  unconfirmed: ["sent", "delivered"],
+  delivered: [],
+};
+
 const TERMINAL_JOB_STATES: JobState[] = ["done", "failed", "cancelled", "merged"];
 
 function messagesDir(jobDir: string): string {
@@ -127,19 +141,32 @@ export function listMessages(jobDir: string): JobMessage[] {
   return out;
 }
 
+/** Messages not yet confirmed read by a helper (queued, sent or unconfirmed). */
 export function pendingMessages(jobDir: string): JobMessage[] {
+  return listMessages(jobDir).filter((m) => m.state !== "delivered");
+}
+
+/** Messages never written to a helper yet; the only ones a live run may send. */
+export function queuedMessages(jobDir: string): JobMessage[] {
   return listMessages(jobDir).filter((m) => m.state === "queued");
 }
 
-export function setMessageState(jobDir: string, id: string, state: MessageState): void {
+/**
+ * Apply an explicit state transition. Returns false (leaving the stored message untouched) for
+ * unknown ids and disallowed transitions, notably any attempt to leave the terminal `delivered` state.
+ */
+export function setMessageState(jobDir: string, id: string, state: MessageState): boolean {
   const dir = messagesDir(jobDir);
   const m = readMessage(join(dir, `${id}.json`), id);
-  if (!m) return;
+  if (!m) return false;
+  if (m.state === state) return true;
+  if (!MESSAGE_TRANSITIONS[m.state].includes(state)) return false;
   const now = new Date().toISOString();
   m.state = state;
   if (state === "sent" && !m.sentAt) m.sentAt = now;
   if (state === "delivered" && !m.deliveredAt) m.deliveredAt = now;
   writeMessage(dir, m);
+  return true;
 }
 
 export function markUnconfirmed(jobDir: string): void {
@@ -161,6 +188,7 @@ export function wrapMessage(m: JobMessage): string {
   ].join("\n");
 }
 
+/** Extract wrapper markers for transcript display only; never use this to confirm delivery. */
 export function parseMessageIds(text: string): string[] {
   const ids: string[] = [];
   const re = /\[harness-message\s+([A-Za-z0-9-]+)\]/g;

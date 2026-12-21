@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MAX_MESSAGE_CHARS, addMessage, listMessages, markUnconfirmed, messageLabel, parseMessageIds, pendingMessages,
-  setMessageState, wrapMessage, type JobMessage,
+  queuedMessages, setMessageState, wrapMessage, type JobMessage,
 } from "../src/messages.js";
 import { HarnessError } from "../src/errors.js";
 
@@ -90,18 +90,55 @@ describe("messages", () => {
   it("tracks pending messages, stamps transitions and marks sent as unconfirmed", () => {
     const m = addMessage(dir, "user", "hello");
     expect(pendingMessages(dir).map((x) => x.id)).toEqual([m.id]);
-    setMessageState(dir, m.id, "sent");
+    expect(queuedMessages(dir).map((x) => x.id)).toEqual([m.id]);
+    expect(setMessageState(dir, m.id, "sent")).toBe(true);
     const sent = listMessages(dir)[0];
     expect(sent.state).toBe("sent");
     expect(sent.sentAt).toBeTruthy();
     expect(sent.deliveredAt).toBeUndefined();
-    expect(pendingMessages(dir)).toEqual([]);
+    // Sent is still undelivered (blocks merge and is retried), but no longer queued for a live run.
+    expect(pendingMessages(dir).map((x) => x.id)).toEqual([m.id]);
+    expect(queuedMessages(dir)).toEqual([]);
     markUnconfirmed(dir);
     expect(listMessages(dir)[0].state).toBe("unconfirmed");
-    expect(pendingMessages(dir)).toEqual([]);
-    setMessageState(dir, m.id, "delivered");
+    expect(pendingMessages(dir).map((x) => x.id)).toEqual([m.id]);
+    expect(queuedMessages(dir)).toEqual([]);
+    // Retrying an unconfirmed message moves it back to sent for the resumed run.
+    expect(setMessageState(dir, m.id, "sent")).toBe(true);
+    expect(listMessages(dir)[0].state).toBe("sent");
+    expect(listMessages(dir)[0].sentAt).toBe(sent.sentAt);
+    expect(setMessageState(dir, m.id, "delivered")).toBe(true);
     const delivered = listMessages(dir)[0];
     expect(delivered.state).toBe("delivered");
     expect(delivered.deliveredAt).toBeTruthy();
+    expect(pendingMessages(dir)).toEqual([]);
+    expect(queuedMessages(dir)).toEqual([]);
+  });
+
+  it("rejects invalid transitions and never regresses a confirmed message", () => {
+    const a = addMessage(dir, "user", "a");
+    // queued cannot become unconfirmed or roll back after sent.
+    expect(setMessageState(dir, a.id, "unconfirmed")).toBe(false);
+    expect(listMessages(dir)[0].state).toBe("queued");
+    expect(setMessageState(dir, a.id, "sent")).toBe(true);
+    expect(setMessageState(dir, a.id, "queued")).toBe(false);
+    expect(listMessages(dir)[0].state).toBe("sent");
+    // sent -> unconfirmed is legal, unconfirmed -> queued is not.
+    expect(setMessageState(dir, a.id, "unconfirmed")).toBe(true);
+    expect(setMessageState(dir, a.id, "queued")).toBe(false);
+    expect(listMessages(dir)[0].state).toBe("unconfirmed");
+
+    const b = addMessage(dir, "user", "b");
+    expect(setMessageState(dir, b.id, "sent")).toBe(true);
+    expect(setMessageState(dir, b.id, "delivered")).toBe(true);
+    const deliveredAt = listMessages(dir)[1].deliveredAt;
+    for (const state of ["queued", "sent", "unconfirmed"] as const) {
+      expect(setMessageState(dir, b.id, state)).toBe(false);
+      const now = listMessages(dir)[1];
+      expect(now.state).toBe("delivered");
+      expect(now.deliveredAt).toBe(deliveredAt);
+    }
+    markUnconfirmed(dir);
+    expect(listMessages(dir).find((m) => m.id === b.id)?.state).toBe("delivered");
   });
 });

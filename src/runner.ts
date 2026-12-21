@@ -8,7 +8,7 @@ import { commitLeftovers, headSha, mergeDependencyBranches, mergeMainHead, prepa
 import { createDelivery } from "./delivery.js";
 import { JobManager, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
 import { withLockSync } from "./lock.js";
-import { markUnconfirmed, pendingMessages, wrapMessage } from "./messages.js";
+import { markUnconfirmed, pendingMessages, queuedMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
 import { buildHelperLaunch, removeHelperLaunchConfig } from "./profiles.js";
@@ -147,7 +147,11 @@ async function main(): Promise<void> {
       }
     }
     if (resumed) markUnconfirmed(jobDir);
-    const wrappedPending = pendingMessages(jobDir).map(wrapMessage);
+    // Every message not yet confirmed delivered is (re)tried in this run: queued on a first run,
+    // and queued plus previously sent/unconfirmed on a resume. Confirmed (delivered) ones are left out.
+    const retryPending = pendingMessages(jobDir);
+    const wrappedPending = retryPending.map(wrapMessage);
+    const includedMessageIds = retryPending.map((m) => m.id);
     // First run: task then any messages queued before it started. Resumed run: waiting messages first,
     // then the follow-up instruction (a message restart has no task or instruction).
     const promptBody = job.messageRestart === true
@@ -210,7 +214,7 @@ async function main(): Promise<void> {
       active: () => readJob(jobDir).state === "running",
     });
     try {
-      delivery.start(launch.prompt);
+      delivery.start(launch.prompt, { messageIds: includedMessageIds });
     } catch { /* delivery trouble must never fail the job */ }
     const pollTimer = setInterval(() => {
       try { delivery.poll(); } catch { /* delivery trouble must never fail the job */ }
@@ -254,16 +258,18 @@ async function main(): Promise<void> {
     let lastModelUsage: Job["tokens"] | undefined;
 
     /**
-     * Success path: take the jobs lock and requeue with messageRestart if a message arrived while
-     * stdin was closed (commit/verify); otherwise write done and notify. The runner that writes done
-     * and a sender storing a message are serialised by this lock, so no message is lost either way.
+     * Success path: take the jobs lock and requeue with messageRestart if a queued message arrived
+     * while stdin was closed (commit/verify); otherwise write done and notify. Sent/unconfirmed
+     * messages are not auto-requeued: the terminal job stays merge-blocked until an explicit retry.
+     * The runner that writes done and a sender storing a message are serialised by this lock, so no
+     * message is lost either way.
      */
     const finishSuccess = (patch: Partial<Job>): void => {
       let applied = false;
       let requeued = false;
       let next: Job | undefined;
       withLockSync(join(jobsDir(repoRoot), ".lock"), () => {
-        const pending = pendingMessages(jobDir);
+        const pending = queuedMessages(jobDir);
         const shouldRequeue = pending.length > 0 && sessionId !== undefined;
         next = patchJob(jobDir, (j) => {
           if (j.state !== "running") return null;

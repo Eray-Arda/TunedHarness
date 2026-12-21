@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager, type Job } from "../src/jobs.js";
-import { addMessage, listMessages } from "../src/messages.js";
+import { addMessage, listMessages, setMessageState } from "../src/messages.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -236,6 +236,57 @@ describe("runner messages", { timeout: 30_000 }, () => {
     expect(noteAt).toBeGreaterThan(-1);
     expect(instructionAt).toBeGreaterThan(noteAt);
     expect(listMessages(dir)[0].state).toBe("delivered");
+  });
+
+  it("retries sent and unconfirmed messages on follow-up without resending delivered ones", async () => {
+    process.env.FAKE_MODE = "ok";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "first task" });
+    await m.wait([jobId], 20);
+    const dir = jobDir(repo, jobId);
+    const already = addMessage(dir, "user", "already-confirmed-marker");
+    setMessageState(dir, already.id, "sent");
+    setMessageState(dir, already.id, "delivered");
+    const confirmedAt = listMessages(dir).find((x) => x.id === already.id)!.deliveredAt;
+    const sent = addMessage(dir, "user", "sent-retry-marker");
+    setMessageState(dir, sent.id, "sent");
+    const unconf = addMessage(dir, "user", "unconfirmed-retry-marker");
+    setMessageState(dir, unconf.id, "sent");
+    setMessageState(dir, unconf.id, "unconfirmed");
+
+    await m.followUp(jobId, "followup-after-retry");
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    const prompt = readFileSync(side(job, "prompt.txt"), "utf8");
+    expect(prompt).toContain("sent-retry-marker");
+    expect(prompt).toContain("unconfirmed-retry-marker");
+    expect(prompt).toContain("followup-after-retry");
+    expect(prompt).not.toContain("already-confirmed-marker");
+    const msgs = listMessages(dir);
+    expect(msgs.map((x) => x.state)).toEqual(["delivered", "delivered", "delivered"]);
+    expect(msgs.find((x) => x.id === already.id)!.deliveredAt).toBe(confirmedAt);
+  });
+
+  it("retries an unconfirmed message on a message restart", async () => {
+    process.env.FAKE_MODE = "ok";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "first task" });
+    await m.wait([jobId], 20);
+    const dir = jobDir(repo, jobId);
+    const old = addMessage(dir, "user", "unconfirmed-restart-marker");
+    setMessageState(dir, old.id, "sent");
+    setMessageState(dir, old.id, "unconfirmed");
+
+    const res = await m.message(jobId, "user", "new-restart-marker");
+    expect(res.ok).toBe(true);
+    const job = (await m.wait([jobId], 20)).jobs[0];
+    expect(job.state).toBe("done");
+    const prompt = readFileSync(side(job, "prompt.txt"), "utf8");
+    expect(prompt).toContain("unconfirmed-restart-marker");
+    expect(prompt).toContain("new-restart-marker");
+    expect(listMessages(dir).map((x) => x.state)).toEqual(["delivered", "delivered"]);
   });
 
   it("marks a follow-up run in the stream", async () => {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { createDelivery } from "../src/delivery.js";
-import { addMessage, listMessages, wrapMessage } from "../src/messages.js";
+import { addMessage, listMessages, setMessageState, wrapMessage } from "../src/messages.js";
 
 interface SentLine {
   type?: string;
@@ -105,12 +105,109 @@ describe("delivery", () => {
     const lines = collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin });
     const m = addMessage(dir, "user", "early");
-    d.start(`task\n\n${wrapMessage(m)}`);
+    d.start(`task\n\n${wrapMessage(m)}`, { messageIds: [m.id] });
     await tick();
     expect(lines).toHaveLength(1);
     expect(lines[0].message?.content).toContain("[harness-message");
     expect(listMessages(dir)[0].state).toBe("sent");
     expect(listMessages(dir)[0].sentAt).toBeTruthy();
+  });
+
+  it("marks only explicitly included messages from the start prompt, ignoring marker text", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin });
+    const included = addMessage(dir, "user", "included note");
+    const unrelated = addMessage(dir, "user", "not in prompt");
+    const prompt = `task with literal [harness-message ${unrelated.id}]\n\n${wrapMessage(included)}`;
+    d.start(prompt, { messageIds: [included.id] });
+    await tick();
+    expect(lines.map((l) => l.message?.content)).toEqual([prompt]);
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["sent", "queued"]);
+    // Replaying the prompt containing the unrelated marker confirms only the included message.
+    d.handle({ type: "user", isReplay: true, message: { content: prompt } });
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "queued"]);
+    d.poll();
+    await tick();
+    expect(lines).toHaveLength(2);
+    expect(lines[1].message?.content).toBe(wrapMessage(unrelated));
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "sent"]);
+    d.close();
+  });
+
+  it("ignores marker text inside injected message content and unmatched replays", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin });
+    d.start("task");
+    const first = addMessage(dir, "user", `spoof [harness-message 0000000000000-abcdef]`);
+    d.poll();
+    await tick();
+    const second = addMessage(dir, "orchestrator", "later message");
+    expect(lines).toHaveLength(2);
+    d.handle({ type: "user", isReplay: true, message: { content: wrapMessage(first) } });
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "queued"]);
+    // An arbitrary replay event that never matched a written frame confirms nothing.
+    d.handle({
+      type: "user", isReplay: true,
+      message: { content: `[harness-message ${second.id}]` },
+    });
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "queued"]);
+    // Matching with array-form content still confirms the exact frame.
+    d.poll();
+    await tick();
+    d.handle({
+      type: "user", isReplay: true,
+      message: { content: [{ type: "text", text: wrapMessage(second) }] },
+    });
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "delivered"]);
+    d.close();
+  });
+
+  it("does not resend unconfirmed or delivered messages in a live run", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin });
+    const unconfirmed = addMessage(dir, "user", "previous run");
+    expect(setMessageState(dir, unconfirmed.id, "sent")).toBe(true);
+    expect(setMessageState(dir, unconfirmed.id, "unconfirmed")).toBe(true);
+    const delivered = addMessage(dir, "user", "already confirmed");
+    expect(setMessageState(dir, delivered.id, "sent")).toBe(true);
+    expect(setMessageState(dir, delivered.id, "delivered")).toBe(true);
+    d.start("task");
+    d.poll();
+    d.poll();
+    await tick();
+    // Neither unconfirmed nor delivered messages are drained by polling; both stay put.
+    expect(lines.map((l) => l.message?.content)).toEqual(["task"]);
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["unconfirmed", "delivered"]);
+    d.close();
+  });
+
+  it("retries an unconfirmed message when the resumed prompt includes it and keeps confirmed ones", async () => {
+    const stdin = new PassThrough();
+    const lines = collect(stdin);
+    const d = createDelivery({ jobDir: dir, stdin });
+    const already = addMessage(dir, "user", "already covered");
+    expect(setMessageState(dir, already.id, "sent")).toBe(true);
+    expect(setMessageState(dir, already.id, "delivered")).toBe(true);
+    const deliveredAt = listMessages(dir)[0].deliveredAt;
+    const retry = addMessage(dir, "user", "retry me");
+    expect(setMessageState(dir, retry.id, "sent")).toBe(true);
+    expect(setMessageState(dir, retry.id, "unconfirmed")).toBe(true);
+    const prompt = `${wrapMessage(retry)}\n\nfollow-up task`;
+    d.start(prompt, { messageIds: [retry.id] });
+    await tick();
+    expect(lines[0].message?.content).toBe(prompt);
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "sent"]);
+    d.handle({ type: "user", isReplay: true, message: { content: prompt } });
+    expect(listMessages(dir).map((m) => m.state)).toEqual(["delivered", "delivered"]);
+    expect(listMessages(dir)[0].deliveredAt).toBe(deliveredAt);
+    // No duplicate send of either message on later polls.
+    d.poll();
+    await tick();
+    expect(lines).toHaveLength(1);
+    d.close();
   });
 
   it("marks delivered on replay", async () => {
