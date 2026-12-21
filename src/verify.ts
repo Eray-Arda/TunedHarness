@@ -18,6 +18,10 @@ export interface VerifyResult {
 }
 
 const MAX_OUTPUT_CHARS = 20_000;
+/** Grace period between SIGTERM and SIGKILL after a timeout. */
+const KILL_GRACE_MS = 2000;
+/** After SIGKILL/abort, how long to wait for pipes (possibly held by escaped descendants) before forcing settlement. */
+const FORCE_SETTLE_MS = 250;
 const CREDENTIAL_VARS = [
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_API_KEY",
@@ -165,39 +169,89 @@ export async function runVerification(input: {
         });
         return;
       }
+      let settled = false;
       let timedOut = false;
+      let aborted = false;
+      let exited = false;
+      let exitCode: number | null = null;
+      let exitSignal: NodeJS.Signals | null = null;
+      let timer: NodeJS.Timeout | undefined;
       let killTimer: NodeJS.Timeout | undefined;
+      let forceTimer: NodeJS.Timeout | undefined;
+      let onAbort: () => void = () => {};
+      const clearTimers = () => {
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+        if (forceTimer) { clearTimeout(forceTimer); forceTimer = undefined; }
+      };
+      const detachAbort = () => input.signal?.removeEventListener("abort", onAbort);
+      const destroyPipes = () => {
+        try { child.stdout?.destroy(); } catch { /* already closed */ }
+        try { child.stderr?.destroy(); } catch { /* already closed */ }
+      };
+      const settle = (result: VerifyResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        detachAbort();
+        resolvePromise(result);
+      };
       const killGroup = (sig: NodeJS.Signals) => {
         if (child.pid === undefined) return;
         try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } }
       };
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killGroup("SIGTERM");
-        killTimer = setTimeout(() => killGroup("SIGKILL"), 2000);
-        killTimer.unref();
-      }, input.timeoutMs);
-      timer.unref();
-      const onAbort = () => killGroup("SIGKILL");
-      input.signal?.addEventListener("abort", onAbort, { once: true });
-      const detachAbort = () => input.signal?.removeEventListener("abort", onAbort);
+      // A detached descendant can inherit stdout/stderr and keep the pipes open after the command exits
+      // (and outlive its process group kill). Force settlement once the kill has had its chance.
+      const armForceSettle = (delayMs: number) => {
+        if (forceTimer || settled) return;
+        forceTimer = setTimeout(() => {
+          forceTimer = undefined;
+          if (settled) return;
+          const code = exited ? exitCode : null;
+          const signal = exited ? exitSignal : "SIGKILL";
+          settle({
+            ok: false,
+            exitCode: code,
+            signal,
+            timedOut,
+            output: output.trim(),
+            durationMs: Date.now() - started,
+          });
+          destroyPipes();
+          try { child.unref(); } catch { /* already exited */ }
+        }, delayMs);
+        forceTimer.unref();
+      };
+      onAbort = () => {
+        if (settled) return;
+        aborted = true;
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+        killGroup("SIGKILL");
+        armForceSettle(FORCE_SETTLE_MS);
+      };
       child.stdout?.on("data", append);
       child.stderr?.on("data", append);
+      child.on("exit", (code, signal) => {
+        exited = true;
+        exitCode = code;
+        exitSignal = signal;
+      });
       child.on("error", (e) => {
-        clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
-        detachAbort();
+        if (settled) return;
         append(e.message);
-        resolvePromise({
+        settle({
           ok: false, exitCode: null, signal: null, timedOut, output: output.trim(), durationMs: Date.now() - started,
         });
+        destroyPipes();
       });
       child.on("close", (code, signal) => {
-        clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
-        detachAbort();
-        resolvePromise({
-          ok: !timedOut && code === 0 && signal === null,
+        if (settled) return;
+        exited = true;
+        exitCode = code;
+        exitSignal = signal;
+        settle({
+          ok: !timedOut && !aborted && code === 0 && signal === null,
           exitCode: code,
           signal,
           timedOut,
@@ -205,6 +259,23 @@ export async function runVerification(input: {
           durationMs: Date.now() - started,
         });
       });
+      if (!settled) {
+        input.signal?.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (settled) return;
+          timedOut = true;
+          killGroup("SIGTERM");
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            if (settled) return;
+            killGroup("SIGKILL");
+            armForceSettle(FORCE_SETTLE_MS);
+          }, KILL_GRACE_MS);
+          killTimer.unref();
+        }, input.timeoutMs);
+        timer.unref();
+      }
     });
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
