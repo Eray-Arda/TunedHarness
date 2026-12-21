@@ -10,7 +10,7 @@ import { HarnessError } from "./errors.js";
 import { loadConfig } from "./config.js";
 import { stripFindingsBlock } from "./findings.js";
 import { readCurrentActivity } from "./activity.js";
-import { buildAddEntry, redactEnvValues } from "./helper-mcp/cli-commands.js";
+import { buildAddEntry } from "./helper-mcp/cli-commands.js";
 import { listServers, removeServer, setServerRoles, upsertServer } from "./helper-mcp/config-edit.js";
 import { keyStatus, launchEnv } from "./helper-mcp/keys.js";
 import { probeServer } from "./helper-mcp/probe.js";
@@ -33,7 +33,7 @@ const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
   "messages.js", "transcript.js", "text.js",
   "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
-  "helper-mcp/probe.js", "helper-mcp/view.js",
+  "helper-mcp/probe.js", "helper-mcp/redact.js", "helper-mcp/view.js",
 ];
 
 /** Content hash, not mtime: a rebuild rewrites every file even when nothing changed. */
@@ -545,13 +545,6 @@ export function createServer(
       const cfg = loadConfig(repoRoot);
       const baseEnv = launchEnv(cfg.helper, process.env);
       const result = await probeServer(found.entry, baseEnv);
-      if (!result.ok) {
-        return {
-          ...result,
-          message: redactEnvValues(result.message, found.entry, baseEnv),
-          stderrTail: redactEnvValues(result.stderrTail, found.entry, baseEnv),
-        };
-      }
       return result;
     }),
   );

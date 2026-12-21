@@ -9,6 +9,8 @@ import { PRESETS, findPreset } from "./presets.js";
 import { probeServer, type ProbeResult } from "./probe.js";
 import { serverRows, type ServerRow } from "./view.js";
 
+export { redactEnvValues } from "./redact.js";
+
 export type McpOut = (line: string) => void;
 
 export interface McpListOptions {
@@ -94,20 +96,6 @@ function missingKeysFor(entry: Pick<ServerEntry, "env">, env: NodeJS.ProcessEnv)
   return keyStatus(entry.env ?? [], env)
     .filter((k) => !k.set)
     .map((k) => k.name);
-}
-
-/** Replace any listed key value that a server echoed into text, so output never carries it. */
-export function redactEnvValues(
-  text: string,
-  entry: Pick<ServerEntry, "env">,
-  env: NodeJS.ProcessEnv,
-): string {
-  let out = text;
-  for (const name of entry.env ?? []) {
-    const value = env[name];
-    if (value) out = out.split(value).join("[redacted]");
-  }
-  return out;
 }
 
 function formatKey(row: { name: string; set: boolean; source: "store" | "env" | null }): string {
@@ -208,10 +196,6 @@ export async function mcpTestCmd(
   const cfg = loadConfig(root);
   const baseEnv = launchEnv(cfg.helper, env);
   const result = await probeServer(server.entry, baseEnv);
-  if (!result.ok) {
-    result.message = redactEnvValues(result.message, server.entry, baseEnv);
-    result.stderrTail = redactEnvValues(result.stderrTail, server.entry, baseEnv);
-  }
   if (result.ok) {
     const names = result.tools.map((t) => t.name);
     out(

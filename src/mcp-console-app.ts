@@ -7,7 +7,7 @@ import {
   upsertServer,
 } from "./helper-mcp/config-edit.js";
 import { keyStatus, launchEnv, setKey } from "./helper-mcp/keys.js";
-import { probeServer, type ProbeResult } from "./helper-mcp/probe.js";
+import { probeServer, redactProbeResult, type ProbeResult } from "./helper-mcp/probe.js";
 import {
   initialConsoleState,
   reduce,
@@ -240,7 +240,13 @@ export async function runMcpConsole(opts: {
       }
     };
     void probeServer(entry, env).then(apply, (e: unknown) => {
-      apply({ ok: false, stage: "spawn", message: errorText(e), stderrTail: "" });
+      apply(
+        redactProbeResult(
+          { ok: false, stage: "spawn", message: errorText(e), stderrTail: "" },
+          entry,
+          env,
+        ),
+      );
     });
   };
 

@@ -4,6 +4,7 @@ import {
   StdioClientTransport,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Readable } from "node:stream";
+import { redactEnvValues } from "./redact.js";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_LIMIT = 2000;
@@ -91,7 +92,31 @@ function looksLikeSpawnError(e: unknown): boolean {
   return /\bspawn\b.*(ENOENT|EACCES|ENOTDIR|EINVAL)|Failed to spawn/i.test(errorText(e));
 }
 
-export async function probeServer(
+/** Remove any configured key values from every user-visible probe field. */
+export function redactProbeResult(
+  result: ProbeResult,
+  entry: { env?: string[] },
+  env: NodeJS.ProcessEnv,
+): ProbeResult {
+  if (result.ok) {
+    return {
+      ...result,
+      tools: result.tools.map((tool) => {
+        const name = redactEnvValues(tool.name, entry, env);
+        return tool.description === undefined
+          ? { name }
+          : { name, description: redactEnvValues(tool.description, entry, env) };
+      }),
+    };
+  }
+  return {
+    ...result,
+    message: redactEnvValues(result.message, entry, env),
+    stderrTail: redactEnvValues(result.stderrTail, entry, env),
+  };
+}
+
+async function runProbeServer(
   entry: { command: string; args?: string[]; env?: string[] },
   env: NodeJS.ProcessEnv,
   opts?: { timeoutMs?: number },
@@ -282,4 +307,25 @@ export async function probeServer(
     };
   }
   return outcome;
+}
+
+export async function probeServer(
+  entry: { command: string; args?: string[]; env?: string[] },
+  env: NodeJS.ProcessEnv,
+  opts?: { timeoutMs?: number },
+): Promise<ProbeResult> {
+  try {
+    return redactProbeResult(await runProbeServer(entry, env, opts), entry, env);
+  } catch (e) {
+    return redactProbeResult(
+      {
+        ok: false,
+        stage: "spawn",
+        message: `Failed to spawn server: ${errorText(e)}`,
+        stderrTail: "",
+      },
+      entry,
+      env,
+    );
+  }
 }
