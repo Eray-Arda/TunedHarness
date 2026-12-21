@@ -1953,6 +1953,15 @@ export class JobManager {
     return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
       const job = this.get(id);
       if (job.state !== "queued" && job.state !== "running") return job;
+      // Record the cancelled state before signalling: a runner reacting to SIGTERM (e.g. aborting
+      // verify) must observe a non-running job so it cannot terminalize the record as failed first.
+      let changed = false;
+      const next = patchJob(this.dir(id), (j) => {
+        if (j.state !== "queued" && j.state !== "running") return null;
+        changed = true;
+        return { state: "cancelled", endedAt: new Date().toISOString() };
+      });
+      if (!changed) return next;
       const runnerOk = job.pid !== undefined && isRunnerPid(job.pid);
       if (runnerOk) {
         // The runner leads its own process group; its SIGTERM handler also stops the helper group.
@@ -1966,13 +1975,7 @@ export class JobManager {
           try { process.kill(job.helperPid, "SIGTERM"); } catch { /* already gone */ }
         }
       }
-      let changed = false;
-      const next = patchJob(this.dir(id), (j) => {
-        if (j.state !== "queued" && j.state !== "running") return null;
-        changed = true;
-        return { state: "cancelled", endedAt: new Date().toISOString() };
-      });
-      if (changed) this.failDeadDependencies(this.listAll());
+      this.failDeadDependencies(this.listAll());
       return next;
     });
   }
