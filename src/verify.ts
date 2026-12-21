@@ -2,7 +2,13 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { loadConfig, mcpEnvNames, type HarnessConfig } from "./config.js";
+import {
+  CREDENTIAL_ENV_NAMES,
+  SCRUBBED_ENV_NAMES,
+  loadConfig,
+  mcpEnvNames,
+  type HarnessConfig,
+} from "./config.js";
 import { HarnessError } from "./errors.js";
 import { readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
 
@@ -23,10 +29,10 @@ const KILL_GRACE_MS = 2000;
 /** After SIGKILL/abort, how long to wait for pipes (possibly held by escaped descendants) before forcing settlement. */
 const FORCE_SETTLE_MS = 250;
 const CREDENTIAL_VARS = [
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_API_KEY",
-  "OPENCODE_API_KEY",
+  ...CREDENTIAL_ENV_NAMES,
+  ...SCRUBBED_ENV_NAMES,
   "ANTHROPIC_CUSTOM_HEADERS",
+  "DEEPSEEK_API_KEY",
 ];
 const SENSITIVE_HOME_PATHS = [
   ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".claude", ".harness",
@@ -39,27 +45,48 @@ function sbpl(path: string): string {
 }
 
 /**
- * Paths whose reads the macOS profile must deny: each literal sensitive HOME path (so absent
- * paths and broken symlinks stay covered) plus the resolved target when the path is symlinked.
- * Every resolved target is denied, including broad ones such as HOME or the worktree; those
- * make verification fail closed rather than leaving the target readable.
+ * Harness-home locations that hold the key store, caches and helper state: a custom HARNESS_HOME
+ * (both the env passed to the command and the harness process's own), plus the default ~/.harness.
+ * Relative values are resolved against both the harness cwd and the verification cwd so neither
+ * interpretation can escape the deny.
  */
-function darwinSensitiveReadPaths(home: string): string[] {
+function harnessHomePaths(env: NodeJS.ProcessEnv, cwd: string): string[] {
   const paths = new Set<string>();
-  for (const rel of SENSITIVE_HOME_PATHS) {
-    const literal = resolve(home, rel);
-    paths.add(literal);
+  const add = (raw: string | undefined) => {
+    if (typeof raw !== "string" || raw.trim() === "") return;
+    paths.add(resolve(raw));
+    if (!isAbsolute(raw)) paths.add(resolve(cwd, raw));
+  };
+  add(env.HARNESS_HOME);
+  add(process.env.HARNESS_HOME);
+  paths.add(join(homedir(), ".harness"));
+  return [...paths];
+}
+
+/**
+ * Paths whose reads the macOS profile must deny: each literal sensitive HOME path (so absent
+ * paths and broken symlinks stay covered), every harness home and its resolved target, plus the
+ * resolved target when any path is symlinked. Every resolved target is denied, including broad
+ * ones such as HOME or the worktree; those make verification fail closed rather than leaving the
+ * target readable.
+ */
+function darwinSensitiveReadPaths(home: string, env: NodeJS.ProcessEnv, cwd: string): string[] {
+  const paths = new Set<string>();
+  const add = (path: string) => {
+    paths.add(path);
     try {
-      paths.add(realpathSync(literal));
+      paths.add(realpathSync(path));
     } catch {
       // Missing path, broken symlink, or unreadable component: the literal deny still applies.
     }
-  }
+  };
+  for (const rel of SENSITIVE_HOME_PATHS) add(resolve(home, rel));
+  for (const path of harnessHomePaths(env, cwd)) add(path);
   return [...paths];
 }
 
 /** macOS sandbox profile: no network, writes only in cwd/temp, reads blocked for sensitive HOME files. */
-function darwinProfile(cwd: string, tempDir: string, home: string): string {
+function darwinProfile(cwd: string, tempDir: string, home: string, env: NodeJS.ProcessEnv): string {
   const lines = [
     "(version 1)",
     "(allow default)",
@@ -74,29 +101,39 @@ function darwinProfile(cwd: string, tempDir: string, home: string): string {
       '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") ' +
       '(literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/fd"))',
   ];
-  for (const path of darwinSensitiveReadPaths(home)) {
+  for (const path of darwinSensitiveReadPaths(home, env, cwd)) {
     lines.push(`(deny file-read* (subpath ${sbpl(path)}))`);
   }
   return lines.join("\n");
 }
 
 /**
- * bwrap arguments that hide the sensitive HOME paths: an empty read-only tmpfs over a directory,
- * /dev/null over a file. Symlinks are resolved so the target is hidden too; absent paths are skipped
- * (there is nothing to read, and bwrap cannot create a mount point on the read-only root).
+ * bwrap arguments that hide the sensitive HOME paths and harness home: an empty read-only tmpfs
+ * over a directory, /dev/null over a file. Symlinks are resolved so the target is hidden too;
+ * absent paths are skipped (there is nothing to read, and bwrap cannot create a mount point on
+ * the read-only root).
  */
-function linuxMasks(home: string): string[] {
-  return SENSITIVE_HOME_PATHS.flatMap((rel) => {
+function linuxMasks(home: string, env: NodeJS.ProcessEnv, cwd: string): string[] {
+  const seen = new Set<string>();
+  const args: string[] = [];
+  const candidates = [
+    ...SENSITIVE_HOME_PATHS.map((rel) => resolve(home, rel)),
+    ...harnessHomePaths(env, cwd),
+  ];
+  for (const candidate of candidates) {
     let path: string;
     let isDir: boolean;
     try {
-      path = realpathSync(resolve(home, rel));
+      path = realpathSync(candidate);
       isDir = statSync(path).isDirectory();
     } catch {
-      return [];
+      continue;
     }
-    return isDir ? ["--tmpfs", path, "--remount-ro", path] : ["--ro-bind", "/dev/null", path];
-  });
+    if (seen.has(path)) continue;
+    seen.add(path);
+    args.push(...(isDir ? ["--tmpfs", path, "--remount-ro", path] : ["--ro-bind", "/dev/null", path]));
+  }
+  return args;
 }
 
 function commandForSandbox(command: string, cwd: string, tempDir: string, env: NodeJS.ProcessEnv): {
@@ -117,7 +154,7 @@ function commandForSandbox(command: string, cwd: string, tempDir: string, env: N
     }
     return {
       bin: "/usr/bin/sandbox-exec",
-      args: ["-p", darwinProfile(cwd, tempDir, home), "/bin/sh", "-c", command],
+      args: ["-p", darwinProfile(cwd, tempDir, home, env), "/bin/sh", "-c", command],
     };
   }
   const bwrap = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
@@ -128,7 +165,7 @@ function commandForSandbox(command: string, cwd: string, tempDir: string, env: N
         "--die-with-parent", "--unshare-net", "--proc", "/proc", "--dev", "/dev",
         "--ro-bind", "/", "/", "--bind", cwd, cwd, "--bind", tempDir, tempDir,
         // After the writable binds, so that none of them can re-expose a hidden path.
-        ...linuxMasks(env.HOME || homedir()),
+        ...linuxMasks(env.HOME || homedir(), env, cwd),
         "--chdir", cwd, "--", "/bin/sh", "-c", command,
       ],
     };
@@ -143,7 +180,7 @@ function scrubEnv(env: NodeJS.ProcessEnv, extraNames: string[] = []): Record<str
   const drop = new Set([...CREDENTIAL_VARS, ...extraNames]);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
-    if (v === undefined || drop.has(k)) continue;
+    if (v === undefined || drop.has(k) || k.startsWith("ANTHROPIC_")) continue;
     out[k] = v;
   }
   return out;
