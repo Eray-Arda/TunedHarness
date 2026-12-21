@@ -23,8 +23,9 @@ function send(
   seq: number,
   data: unknown = {},
   sessionId = SESSION,
+  time: number | string = 1,
 ): Record<string, unknown>[] {
-  return events.accept(notification(sessionId, type, seq, data));
+  return events.accept(notification(sessionId, type, seq, data, time));
 }
 
 function assistantData(content: unknown[], usage?: Record<string, unknown>): Record<string, unknown> {
@@ -523,5 +524,101 @@ describe("NativeEvents", () => {
         },
       },
     });
+  });
+
+  it("handles live upstream shapes: nested message.source.model, event.time duration, and write_file text alias", () => {
+    const events = new NativeEvents(SESSION);
+    expect(events.accept(notification(SESSION, "turn/start", 1, {}, 1000))).toHaveLength(1);
+    const assistant = events.accept(notification(SESSION, "assistant/message", 2, {
+      message: {
+        role: "assistant",
+        source: { model: "deepseek-v4.1-flash" },
+        content: [
+          { type: "reasoning", text: "private" },
+          { type: "text", text: "writing the file" },
+          {
+            type: "tool-call", id: "call_1", name: "mcp__tuned_workspace__write_file",
+            arguments: JSON.stringify({ path: "src/new.ts", text: "export const x = 1;\n" }),
+          },
+        ],
+      },
+      usage: { inputTokens: 12, outputTokens: 3, cacheReadTokens: 2, cacheWriteTokens: 1 },
+    }, 1200));
+    expect(assistant).toEqual([{
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "writing the file" },
+          {
+            type: "tool_use", id: "call_1", name: "Write",
+            input: { file_path: "src/new.ts", content: "export const x = 1;\n" },
+          },
+        ],
+      },
+    }]);
+    const [result] = events.accept(notification(SESSION, "turn/end", 3, {
+      reason: { kind: "completed" },
+    }, 1750));
+    expect(result).toEqual({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "writing the file",
+      session_id: SESSION,
+      duration_ms: 750,
+      num_turns: 1,
+      usage: {
+        input_tokens: 12,
+        output_tokens: 3,
+        cache_read_input_tokens: 2,
+        cache_creation_input_tokens: 1,
+      },
+      modelUsage: {
+        "deepseek-v4.1-flash": {
+          inputTokens: 12,
+          outputTokens: 3,
+          cacheReadInputTokens: 2,
+          costBasis: "unknown",
+        },
+      },
+    });
+  });
+
+  it("preserves explicit duration and falls back to the turn/start to turn/end event.time difference", () => {
+    const events = new NativeEvents(SESSION);
+    send(events, "turn/start", 1, {}, SESSION, 1000);
+    send(events, "assistant/message", 2, assistantData([{ type: "text", text: "first" }]), SESSION, 1100);
+    const [explicit] = send(events, "turn/end", 3, {
+      reason: { kind: "completed" },
+      durationMs: 42,
+    }, SESSION, 1500);
+    expect(explicit.duration_ms).toBe(42);
+
+    send(events, "turn/start", 4, {}, SESSION, "2026-12-21T10:00:00.000Z");
+    send(events, "assistant/message", 5, assistantData([{ type: "text", text: "second" }]), SESSION,
+      "2026-12-21T10:00:00.500Z");
+    const [fallback] = send(events, "turn/end", 6, {
+      reason: { kind: "completed" },
+    }, SESSION, "2026-12-21T10:00:02.000Z");
+    expect(fallback.duration_ms).toBe(2000);
+  });
+
+  it("omits usage and modelUsage when no usage was reported", () => {
+    const events = new NativeEvents(SESSION);
+    send(events, "turn/start", 1, {}, SESSION, 100);
+    expect(send(events, "assistant/message", 2, assistantData([
+      { type: "text", text: "done" },
+    ]), SESSION, 150)).toHaveLength(1);
+    const [result] = send(events, "turn/end", 3, { reason: { kind: "completed" } }, SESSION, 250);
+    expect(result).toMatchObject({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done",
+      duration_ms: 150,
+    });
+    expect(result).not.toHaveProperty("usage");
+    expect(result).not.toHaveProperty("modelUsage");
   });
 });

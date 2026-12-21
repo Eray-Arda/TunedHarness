@@ -47,7 +47,7 @@ function normalizeToolInput(name: string, input: JsonObject): JsonObject {
     renameAlias(out, ["path", "file", "filename", "filePath"], "file_path");
   }
   if (name === "Write") {
-    renameAlias(out, ["contents"], "content");
+    renameAlias(out, ["text", "contents"], "content");
   }
   if (name === "Edit") {
     renameAlias(out, ["old_text", "oldText", "old_str", "oldString"], "old_string");
@@ -115,12 +115,22 @@ function readUsage(value: unknown): Usage | undefined {
   };
 }
 
-function readDuration(data: JsonObject): number {
+function readDuration(data: JsonObject): number | undefined {
   for (const key of ["durationMs", "duration_ms", "duration", "elapsedMs", "elapsed_ms"]) {
     const value = data[key];
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
   }
-  return 0;
+  return undefined;
+}
+
+function readEventTime(event: JsonObject): number | undefined {
+  const time = event.time;
+  if (typeof time === "number" && Number.isFinite(time)) return time;
+  if (typeof time === "string") {
+    const parsed = Date.parse(time);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
 }
 
 function readReasonKind(data: JsonObject): string | undefined {
@@ -138,6 +148,7 @@ function modelFrom(value: unknown): string | undefined {
     const model = value[key];
     if (typeof model === "string" && model.length > 0) return model;
   }
+  if (isObject(value.source)) return modelFrom(value.source);
   return undefined;
 }
 
@@ -184,7 +195,10 @@ export class NativeEvents {
   private readonly seenCallIds = new Set<string>();
   private finalText = "";
   private pendingUsage: Usage = zeroUsage();
+  private pendingUsageSeen = false;
   private totalUsage: Usage = zeroUsage();
+  private totalUsageSeen = false;
+  private turnStartedAt: number | undefined;
   private model: string | undefined;
 
   constructor(sessionId: string) {
@@ -208,7 +222,7 @@ export class NativeEvents {
 
     switch (event.type) {
       case "turn/start":
-        return this.handleTurnStart();
+        return this.handleTurnStart(event);
       case "assistant/message":
         return this.handleAssistant(data);
       case "tool/call":
@@ -216,15 +230,17 @@ export class NativeEvents {
       case "tool/result":
         return this.handleToolResult(data);
       case "turn/end":
-        return this.handleTurnEnd(data);
+        return this.handleTurnEnd(data, event);
       default:
         return [];
     }
   }
 
-  private handleTurnStart(): Record<string, unknown>[] {
+  private handleTurnStart(event: JsonObject): Record<string, unknown>[] {
     this.finalText = "";
     this.pendingUsage = zeroUsage();
+    this.pendingUsageSeen = false;
+    this.turnStartedAt = readEventTime(event);
     this.seenCallIds.clear();
     return [{
       type: "system",
@@ -236,11 +252,13 @@ export class NativeEvents {
 
   private handleAssistant(data: JsonObject): Record<string, unknown>[] {
     const message = data.message;
-    if (!isObject(message) || !Array.isArray(message.content)) return [];
+    if (!isObject(message)) return [];
     this.noteModel(data);
     this.noteModel(message);
+    if (!Array.isArray(message.content)) return [];
     const usage = readUsage(data.usage);
     if (usage) {
+      this.pendingUsageSeen = true;
       this.pendingUsage = {
         input: this.pendingUsage.input + usage.input,
         output: this.pendingUsage.output + usage.output,
@@ -314,18 +332,29 @@ export class NativeEvents {
     }];
   }
 
-  private handleTurnEnd(data: JsonObject): Record<string, unknown>[] {
+  private handleTurnEnd(data: JsonObject, event: JsonObject): Record<string, unknown>[] {
     const kind = readReasonKind(data);
     if (kind === undefined) return [];
     this.noteModel(data);
     const explicit = readUsage(data.usage);
+    const turnUsageSeen = explicit !== undefined || this.pendingUsageSeen;
     const turn = explicit ?? this.pendingUsage;
-    this.totalUsage = {
-      input: this.totalUsage.input + turn.input,
-      output: this.totalUsage.output + turn.output,
-      cacheRead: this.totalUsage.cacheRead + turn.cacheRead,
-      cacheWrite: this.totalUsage.cacheWrite + turn.cacheWrite,
-    };
+    if (turnUsageSeen) {
+      this.totalUsage = {
+        input: this.totalUsage.input + turn.input,
+        output: this.totalUsage.output + turn.output,
+        cacheRead: this.totalUsage.cacheRead + turn.cacheRead,
+        cacheWrite: this.totalUsage.cacheWrite + turn.cacheWrite,
+      };
+      this.totalUsageSeen = true;
+    }
+    const explicitDuration = readDuration(data);
+    const endTime = readEventTime(event);
+    const durationMs = explicitDuration ?? (
+      this.turnStartedAt !== undefined && endTime !== undefined
+        ? Math.max(0, endTime - this.turnStartedAt)
+        : 0
+    );
     this.totalTurns += 1;
     this.lastReason = kind;
     const modelKey = this.model ?? "native";
@@ -335,25 +364,31 @@ export class NativeEvents {
       is_error: kind !== "completed",
       result: this.finalText,
       session_id: this.sessionId,
-      duration_ms: readDuration(data),
+      duration_ms: durationMs,
       num_turns: 1,
-      usage: {
+    };
+    if (turnUsageSeen) {
+      frame.usage = {
         input_tokens: turn.input,
         output_tokens: turn.output,
         cache_read_input_tokens: turn.cacheRead,
         cache_creation_input_tokens: turn.cacheWrite,
-      },
-      modelUsage: {
+      };
+    }
+    if (this.totalUsageSeen) {
+      frame.modelUsage = {
         [modelKey]: {
           inputTokens: this.totalUsage.input,
           outputTokens: this.totalUsage.output,
           cacheReadInputTokens: this.totalUsage.cacheRead,
           costBasis: "unknown",
         },
-      },
-    };
+      };
+    }
     this.finalText = "";
     this.pendingUsage = zeroUsage();
+    this.pendingUsageSeen = false;
+    this.turnStartedAt = undefined;
     this.seenCallIds.clear();
     return [frame];
   }
