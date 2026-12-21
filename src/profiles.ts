@@ -2,10 +2,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
+import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
 import type { McpCacheProxyConfig } from "./mcp-cache.js";
+import { buildNativeLaunch } from "./runtime/native-launch.js";
 
 export interface HelperLaunch {
   bin: string;
@@ -158,6 +159,18 @@ export function buildHelperLaunch(input: {
   const { profileName, profile, worktree, prompt, role } = input;
   const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, stallMinutes: 0, allowLocalBinding: false, mcpServers: {} };
   const readOnly = input.readOnly ?? false;
+  if (resolveRuntime(profile) === "deepseek-harness") {
+    const base = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE.replace(
+      "Commit all of your work on the current branch before you finish.",
+      "Leave your completed modifications in the current worktree. TunedHarness commits them after the run.",
+    );
+    const systemPrompt = [base.replace("For web lookups use WebFetch and the search tools in your tool list (named mcp__brave__...) when they are present.",
+      "Use the available workspace tools for file operations and Bash. Use configured MCP servers for web lookups when present."),
+      (input.findings ?? readOnly) ? FINDINGS_INSTRUCTIONS : "",
+      input.roleInstructions?.trim() ? `Role instructions:\n${input.roleInstructions.trim()}` : "",
+    ].filter(Boolean).join("\n\n");
+    return buildNativeLaunch({ ...input, helper, systemPrompt });
+  }
   const home = harnessHome(input.env);
   const mcpServers = serversForRole(helper, role);
   const mcpEnvVarNames = mcpEnvNames(helper);

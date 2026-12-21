@@ -116,7 +116,7 @@ function writeCodexServer(root: string): void {
   const nameOf = (e: any): string | undefined => (typeof e === "string" ? e : typeof e?.name === "string" ? e.name : undefined);
   const seen = new Set(existing.map(nameOf).filter((n): n is string => !!n));
   const merged = [...existing];
-  for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", ...tokenEnvs]) {
+  for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", "HARNESS_DSH_NODE", "HARNESS_DSH_BIN", ...tokenEnvs]) {
     if (!seen.has(n)) { seen.add(n); merged.push(n); }
   }
   server.env_vars = merged;

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { loadConfig, mcpEnvNames, type HarnessConfig, type NotifyEvent } from "./config.js";
+import { CREDENTIAL_ENV_NAMES, loadConfig, mcpEnvNames, type HarnessConfig, type NotifyEvent } from "./config.js";
 import type { Job } from "./jobs.js";
 
 export type { NotifyEvent };
@@ -29,7 +29,7 @@ function scrubEnv(
   profiles: HarnessConfig["profiles"],
   extraSecretNames: string[] = [],
 ): Record<string, string> {
-  const tokenNames = new Set<string>(extraSecretNames);
+  const tokenNames = new Set<string>([...extraSecretNames, ...CREDENTIAL_ENV_NAMES]);
   for (const profile of Object.values(profiles)) {
     if (profile.tokenEnv) tokenNames.add(profile.tokenEnv);
   }

@@ -22,12 +22,13 @@ import {
 import { notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
+import { assertRuntimeBinding, bindRuntime, type RuntimeBinding } from "./runtime/binding.js";
 import { peekPage } from "./transcript.js";
 import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "merged";
 
-export interface Job {
+export interface Job extends RuntimeBinding {
   id: string;
   role: string;
   profileName: string;
@@ -51,7 +52,8 @@ export interface Job {
   pid?: number;
   /** Process id of the current helper (a detached process group leader). */
   helperPid?: number;
-  /** Claude Code session id reported by the helper on its first run. */
+  helperProcessStart?: string;
+  /** Runtime-owned session id reported by the helper on its first run. */
   sessionId?: string;
   /** True while a follow-up run (resume) is queued or running. */
   followUp?: boolean;
@@ -195,6 +197,7 @@ export function resumePatch(job: Job, o: { instruction?: string; effort?: Effort
     endedAt: undefined,
     pid: undefined,
     helperPid: undefined,
+    helperProcessStart: undefined,
     exitCode: undefined,
     error: undefined,
     summary: undefined,
@@ -202,6 +205,7 @@ export function resumePatch(job: Job, o: { instruction?: string; effort?: Effort
     findingsError: undefined,
     verification: undefined,
     mergeVerification: undefined,
+    ...(job.runtime === "deepseek-harness" ? { costUsd: undefined, tokens: undefined, numTurns: undefined, durationMs: undefined } : {}),
     permissionDenials: undefined,
     lastActivity: "queued for follow-up",
   };
@@ -522,9 +526,19 @@ function isRunnerPid(pid: number): boolean {
 }
 
 /** True when `pid` looks like one of our helpers (launched with stream-json and a --settings file); guards against pid reuse. */
-function isHelperPid(pid: number): boolean {
+export function helperProcessStart(pid: number): string | undefined {
+  try {
+    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+  } catch { return undefined; }
+}
+
+function isHelperPid(pid: number, job: Job): boolean {
   try {
     const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    if (job.helperProcessStart && helperProcessStart(pid) !== job.helperProcessStart) return false;
+    if (job.runtime === "deepseek-harness") {
+      return cmd.includes("native-bridge.js") && cmd.includes("--native-launch") && cmd.includes(`/jobs/${job.id}/runtime/`);
+    }
     return cmd.includes("stream-json") && cmd.includes("--settings");
   } catch {
     // Never signal a helper we could not identify: without ps there is no identity check.
@@ -533,8 +547,9 @@ function isHelperPid(pid: number): boolean {
 }
 
 /** Stop the helper group left behind when its runner died; best effort. */
-function killOrphanedHelper(pid: number | undefined): void {
-  if (pid === undefined || !pidAlive(pid) || !isHelperPid(pid)) return;
+function killOrphanedHelper(job: Job): void {
+  const pid = job.helperPid;
+  if (pid === undefined || !pidAlive(pid) || !isHelperPid(pid, job)) return;
   try { process.kill(-pid, "SIGTERM"); } catch {
     try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
   }
@@ -630,6 +645,7 @@ export class JobManager {
     const dir = this.dir(id);
     const job: Job = {
       id, role: i.role, profileName, model: profile.model, effort,
+      ...bindRuntime(profileName, profile, cfg.roles[i.role].readOnly === true),
       task: i.task, ...(goal !== undefined ? { goal } : {}), baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
@@ -685,6 +701,7 @@ export class JobManager {
         validate: (job) => {
           const cfg = loadConfig(this.repoRoot);
           const { profileName, profile } = resolveRole(cfg, job.role);
+          assertRuntimeBinding(job, profileName, profile, cfg.roles[job.role].readOnly === true);
           buildHelperLaunch({
             profileName, profile, worktree: job.worktree, prompt: task, role: job.role, env: launchEnv(cfg.helper),
             helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
@@ -765,7 +782,7 @@ export class JobManager {
         continue;
       }
       // The runner is gone, but its detached helper group may still be editing the worktree.
-      killOrphanedHelper(job.helperPid);
+      killOrphanedHelper(job);
       // Re-check under the job lock: the runner may have written its final state meanwhile.
       let vanished = false;
       const next = patchJob(this.dir(job.id), (j) => {
@@ -971,9 +988,10 @@ export class JobManager {
   }
 
   /** True when the job's role is configured readOnly; an unusable config means not read-only (callers fail closed). */
-  private isReadOnlyRole(role: string): boolean {
+  private isReadOnlyRole(job: Job): boolean {
+    if (job.readOnly !== undefined) return job.readOnly;
     try {
-      return loadConfig(this.repoRoot).roles[role]?.readOnly === true;
+      return loadConfig(this.repoRoot).roles[job.role]?.readOnly === true;
     } catch {
       return false;
     }
@@ -1123,6 +1141,11 @@ export class JobManager {
       }
       const failure = this.permanentRestartRefusal(j);
       if (failure) return { kind: "refused", failure };
+      if (j.runtime || j.routeFingerprint) {
+        const cfg = loadConfig(this.repoRoot);
+        const { profileName, profile } = resolveRole(cfg, j.role);
+        assertRuntimeBinding(j, profileName, profile, cfg.roles[j.role].readOnly === true);
+      }
       o.validate?.(j);
       const messageId = o.message
         ? addMessage(this.dir(id), o.message.from, o.message.text, { interrupt: o.message.interrupt === true }).id
@@ -1143,7 +1166,7 @@ export class JobManager {
         },
       };
     }
-    if (job.state === "cancelled" && !this.isReadOnlyRole(job.role)) {
+    if (job.state === "cancelled" && !this.isReadOnlyRole(job)) {
       try {
         commitLeftovers(job.worktree);
       } catch (e) {
@@ -1386,7 +1409,7 @@ export class JobManager {
     const predicted = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
     const check = predicted ? { ...predicted, against: headSha(this.repoRoot).slice(0, 12) } : undefined;
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
-    const readOnly = this.isReadOnlyRole(job.role);
+    const readOnly = this.isReadOnlyRole(job);
     // findings/findingsError are returned at the top level only, not duplicated inside job.
     const { findings: _findings, findingsError: _findingsError, ...jobWithoutFindings } = job;
     return {
@@ -1508,7 +1531,7 @@ export class JobManager {
       }
       const files = dirtyFiles(this.repoRoot, { untracked: false });
       if (files.length > 0) return { ok: false as const, reason: "DIRTY" as const, files };
-      if (this.isReadOnlyRole(job.role)) {
+      if (this.isReadOnlyRole(job)) {
         const ownBase = job.ownBase ?? job.baseRef;
         const hasBranch = branchExists(this.repoRoot, job.branch);
         let basedOn = false;
@@ -1936,7 +1959,7 @@ export class JobManager {
         // (Skipped when the pid was recycled by an unrelated process.)
         try { process.kill(-job.pid!, "SIGTERM"); } catch { /* already gone */ }
       }
-      if (job.helperPid !== undefined && isHelperPid(job.helperPid)) {
+      if (job.helperPid !== undefined && isHelperPid(job.helperPid, job)) {
         // The helper is the leader of its own detached group; stop it even if the runner is dead or
         // its pid was recycled. The ps check guards against signalling an unrelated recycled pid.
         try { process.kill(-job.helperPid, "SIGTERM"); } catch {

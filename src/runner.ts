@@ -3,13 +3,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.js";
+import { loadConfig, resolveEffort, resolveRole, resolveRuntime, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
 import {
   commitLeftovers, dirtyFiles, headSha, isRegisteredWorktree, mergeDependencyBranches, mergeMainHead, prepareWorktree,
 } from "./git.js";
 import { createDelivery } from "./delivery.js";
-import { JobManager, assertJobOwned, isValidJobId, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
+import { JobManager, assertJobOwned, helperProcessStart, isValidJobId, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
+import { assertRuntimeBinding } from "./runtime/binding.js";
 import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, queuedMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
@@ -166,6 +167,8 @@ async function main(): Promise<void> {
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
     const readOnly = cfg.roles[job.role].readOnly === true;
+    assertRuntimeBinding(job, profileName, profile, readOnly);
+    const permissionMode = resolveRuntime(profile) === "deepseek-harness" ? "tuned-native" : "bypassPermissions";
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
     const resumed = job.followUp === true;
     if (resumed) {
@@ -283,7 +286,8 @@ async function main(): Promise<void> {
     });
     helperChild = child;
     if (child.pid !== undefined) {
-      patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid } : null));
+      const processStart = helperProcessStart(child.pid);
+      patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid, helperProcessStart: processStart } : null));
     }
     const delivery = createDelivery({
       jobDir, stdin: child.stdin!,
@@ -312,6 +316,7 @@ async function main(): Promise<void> {
     let buf = "";
     let timedOut = false;
     let wrongMode: string | undefined;
+    let nativeInitialized = false;
     let permissionDenials = 0;
     let usageInput = 0;
     let usageOutput = 0;
@@ -397,12 +402,13 @@ async function main(): Promise<void> {
       }
       // Without bypassPermissions a headless helper is refused every edit and command: stop it at once.
       if (ev.type === "system" && ev.subtype === "init" && typeof ev.permissionMode === "string"
-        && ev.permissionMode !== "bypassPermissions") {
+        && ev.permissionMode !== permissionMode) {
         if (wrongMode === undefined) {
           wrongMode = ev.permissionMode;
           killHelperGracefully();
         }
       }
+      if (ev.type === "system" && ev.subtype === "init" && ev.permissionMode === "tuned-native") nativeInitialized = true;
       if (ev.type === "result") {
         // Per-turn fields add up across turns; session running totals (cost, modelUsage) come from the last result.
         if (Array.isArray(ev.permission_denials)) permissionDenials += ev.permission_denials.length;
@@ -551,7 +557,7 @@ async function main(): Promise<void> {
       finish({
         ...base,
         state: "failed",
-        error: `helper started in permission mode '${wrongMode}', not bypassPermissions; `
+        error: `helper started in permission mode '${wrongMode}', not ${permissionMode}; `
           + "a setting or environment variable is overriding the launch flags",
       });
     } else if (timedOut) {
@@ -582,6 +588,8 @@ async function main(): Promise<void> {
           stderrFile,
         ),
       });
+    } else if (permissionMode === "tuned-native" && code === 0 && !cancelled() && (!nativeInitialized || resultSubtype === undefined)) {
+      finish({ ...base, state: "failed", error: "native helper exited without a validated initialization and terminal result" });
     } else if (code === 0 && !resultIsError && !cancelled()) {
       if (readOnly) {
         const reject = (detail: string) => finish({
