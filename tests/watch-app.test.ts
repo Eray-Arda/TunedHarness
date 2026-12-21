@@ -834,4 +834,55 @@ describe("watchCmd without interactive input", () => {
     expect(output).not.toMatch(/\x1b\[/);
     expect(output.endsWith("\n")).toBe(true);
   });
+
+  it("prints one plain frame when stdout is a TTY but stdin is missing or not a TTY", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "b4c5");
+    writeJob(repo, job);
+    for (const input of [undefined, new FakeInput(false)]) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 100);
+      const chunks: string[] = [];
+      try {
+        const io: WatchIO = {
+          write: (s: string) => { chunks.push(s); },
+          isTTY: true,
+          columns: 100,
+          input,
+          signal: controller.signal,
+        };
+        await watchCmd(repo, { interval: 10 }, io);
+      } finally {
+        clearTimeout(timer);
+      }
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toContain("b4c5");
+      expect(chunks[0]).not.toMatch(/\x1b\[/);
+      expect(chunks[0].endsWith("\n")).toBe(true);
+    }
+  });
+
+  it("runs the interactive app when stdin and stdout are TTYs", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "c6d7");
+    writeJob(repo, job);
+    const input = new FakeInput(true);
+    const chunks: string[] = [];
+    const controller = new AbortController();
+    const io: WatchIO = {
+      write: (s: string) => {
+        chunks.push(s);
+        if (s.includes(CLEAR_BELOW)) controller.abort();
+      },
+      isTTY: true,
+      columns: 100,
+      input,
+      signal: controller.signal,
+    };
+    await watchCmd(repo, { interval: 10 }, io);
+    const output = chunks.join("");
+    expect(output).toContain("\x1b[?1049h");
+    expect(output).toContain("\x1b[?1049l");
+    expect(input.raw).toEqual([true, false]);
+  });
 });

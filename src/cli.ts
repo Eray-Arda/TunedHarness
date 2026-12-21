@@ -10,7 +10,7 @@ import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob, runTeardown } from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
-import { getMode, repoKey, setMode, type Mode } from "./state.js";
+import { ALWAYS_ALLOWED, getMode, HARNESS_TOOLS, repoKey, setMode, type Mode } from "./state.js";
 import { withLock } from "./lock.js";
 import { cleanText, stripAnsi } from "./text.js";
 import { doctorCmd } from "./doctor.js";
@@ -199,9 +199,27 @@ function warnProjectAllows(root: string, out: Out): void {
     const a = JSON.parse(readFileSync(file, "utf8"))?.permissions?.allow;
     if (Array.isArray(a)) allow = a;
   } catch { return; }
-  const open = allow.filter(
-    (e): e is string => e === "mcp__harness" || e === "mcp__harness__dispatch" || e === "mcp__harness__merge",
-  );
+  const alwaysAllowed = new Set<string>(ALWAYS_ALLOWED);
+  const gated = HARNESS_TOOLS.filter((tool) => !alwaysAllowed.has(tool));
+  const serverName = "mcp__harness";
+  const fullName = (tool: string): string => `mcp__harness__${tool}`;
+  const globToRegExp = (rule: string): RegExp =>
+    new RegExp(`^${rule.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+  const opensGatedTool = (entry: string): boolean => {
+    if (!entry.includes("*")) {
+      if (entry === serverName) return true;
+      return gated.some((tool) => entry === fullName(tool));
+    }
+    const re = globToRegExp(entry);
+    return re.test(serverName) || gated.some((tool) => re.test(fullName(tool)));
+  };
+  const open: string[] = [];
+  for (const entry of allow) {
+    if (typeof entry !== "string") continue;
+    const rule = entry.trim();
+    if (rule === "" || open.includes(rule) || !opensGatedTool(rule)) continue;
+    open.push(rule);
+  }
   if (open.length > 0) {
     out(`Warning: ${file} allows ${open.join(", ")}. Project settings apply in every mode, so supervised mode will not prompt for these. Remove them there.`);
   }
