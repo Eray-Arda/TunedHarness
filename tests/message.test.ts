@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { JobManager, jobsDir, readJob, type Job } from "../src/jobs.js";
-import { addMessage, listMessages } from "../src/messages.js";
+import { addMessage, listMessages, setMessageState } from "../src/messages.js";
 
 const ENV_KEYS = ["HARNESS_HOME", "OPENCODE_API_KEY", "HARNESS_CLAUDE_BIN", "HARNESS_NO_TICK"];
 const saved: Record<string, string | undefined> = {};
@@ -318,5 +318,69 @@ describe("JobManager.message", { timeout: 25_000 }, () => {
     expect(dry).toMatchObject({ ok: false, reason: "UNDELIVERED_MESSAGE" });
     expect(readJob(jobDir(repo, id)).state).toBe("done");
     expect(listMessages(jobDir(repo, id))[0].state).toBe("queued");
+  });
+
+  it("refuses to merge a done job with sent or unconfirmed messages, but allows confirmed ones", async () => {
+    const repo = makeRepo();
+    const m = new JobManager(repo, { runnerPath: writeStubRunner(repo), pollMs: 20 });
+    for (const state of ["sent", "unconfirmed"] as const) {
+      const id = `done-${state}`;
+      writeDoneJob(repo, id);
+      const msg = addMessage(jobDir(repo, id), "user", "retry me");
+      expect(setMessageState(jobDir(repo, id), msg.id, "sent")).toBe(true);
+      if (state === "unconfirmed") {
+        expect(setMessageState(jobDir(repo, id), msg.id, "unconfirmed")).toBe(true);
+      }
+      for (const dryRun of [false, true]) {
+        const r = await m.merge(id, "merge", { dryRun });
+        expect(r).toMatchObject({ ok: false, reason: "UNDELIVERED_MESSAGE" });
+      }
+      expect(readJob(jobDir(repo, id)).state).toBe("done");
+      expect(listMessages(jobDir(repo, id))[0].state).toBe(state);
+    }
+    const deliveredId = "done-delivered";
+    writeDoneJob(repo, deliveredId);
+    const dm = addMessage(jobDir(repo, deliveredId), "user", "confirmed");
+    expect(setMessageState(jobDir(repo, deliveredId), dm.id, "sent")).toBe(true);
+    expect(setMessageState(jobDir(repo, deliveredId), dm.id, "delivered")).toBe(true);
+    expect(await m.merge(deliveredId, "merge")).toMatchObject({ ok: true, merged: true, noChanges: true });
+  });
+
+  it("closeContained skips jobs with sent or unconfirmed messages and closes confirmed ones", async () => {
+    const repo = makeRepo();
+    const addCommit = (job: Job, file: string) => {
+      writeFileSync(join(job.worktree, file), `${file}\n`);
+      git(job.worktree, "add", file);
+      git(job.worktree, "commit", "-q", "-m", `work ${file}`);
+    };
+    const confirmed = writeDoneJob(repo, "contained-confirmed");
+    addCommit(confirmed, "confirmed.txt");
+    const sent = writeDoneJob(repo, "contained-sent");
+    git(sent.worktree, "merge", "--ff-only", confirmed.branch);
+    addCommit(sent, "sent.txt");
+    const unconfirmed = writeDoneJob(repo, "contained-unconfirmed");
+    git(unconfirmed.worktree, "merge", "--ff-only", sent.branch);
+    addCommit(unconfirmed, "unconfirmed.txt");
+    const top = writeDoneJob(repo, "contained-top");
+    git(top.worktree, "merge", "--ff-only", unconfirmed.branch);
+    addCommit(top, "top.txt");
+
+    const confirmedMsg = addMessage(jobDir(repo, confirmed.id), "user", "confirmed");
+    setMessageState(jobDir(repo, confirmed.id), confirmedMsg.id, "sent");
+    setMessageState(jobDir(repo, confirmed.id), confirmedMsg.id, "delivered");
+    const sentMsg = addMessage(jobDir(repo, sent.id), "user", "sent but unconfirmed");
+    setMessageState(jobDir(repo, sent.id), sentMsg.id, "sent");
+    const unconfirmedMsg = addMessage(jobDir(repo, unconfirmed.id), "user", "unconfirmed");
+    setMessageState(jobDir(repo, unconfirmed.id), unconfirmedMsg.id, "sent");
+    setMessageState(jobDir(repo, unconfirmed.id), unconfirmedMsg.id, "unconfirmed");
+
+    const m = new JobManager(repo, { runnerPath: writeStubRunner(repo), pollMs: 20 });
+    const res = await m.merge(top.id, "merge");
+    expect(res).toMatchObject({ ok: true, merged: true, alsoMerged: [confirmed.id] });
+    expect(readJob(jobDir(repo, confirmed.id)).state).toBe("merged");
+    expect(readJob(jobDir(repo, sent.id)).state).toBe("done");
+    expect(readJob(jobDir(repo, unconfirmed.id)).state).toBe("done");
+    expect(listMessages(jobDir(repo, sent.id))[0].state).toBe("sent");
+    expect(listMessages(jobDir(repo, unconfirmed.id))[0].state).toBe("unconfirmed");
   });
 });

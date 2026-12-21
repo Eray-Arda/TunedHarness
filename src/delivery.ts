@@ -1,7 +1,11 @@
-import { listMessages, parseMessageIds, pendingMessages, setMessageState, wrapMessage, type JobMessage } from "./messages.js";
+import { listMessages, queuedMessages, setMessageState, wrapMessage, type JobMessage } from "./messages.js";
 
 export interface Delivery {
-  start(prompt: string): void;
+  /**
+   * Write the initial prompt. `messageIds` are the exact messages included in it; only those are
+   * recorded as sent, never ids that merely appear as marker text inside user-controlled content.
+   */
+  start(prompt: string, messageIds?: readonly string[]): void;
   handle(ev: unknown): void;
   poll(): void;
   close(): void;
@@ -26,21 +30,33 @@ function controlRequestLine(messageId: string): string {
   }) + "\n";
 }
 
-function replayContent(ev: Record<string, unknown>): string {
+/**
+ * Candidate text forms of a replayed user message: the string itself, or the concatenation of
+ * text blocks in its content array (both with and without newline separators).
+ */
+function replayContentCandidates(ev: Record<string, unknown>): string[] {
   const message = ev.message;
-  if (!message || typeof message !== "object") return "";
+  if (!message || typeof message !== "object") return [];
   const content = (message as { content?: unknown }).content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((block) => {
-      if (typeof block === "string") return block;
-      if (block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
-        return (block as { text: string }).text;
-      }
-      return "";
-    })
-    .join("\n");
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") parts.push(block);
+    else if (block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
+      parts.push((block as { text: string }).text);
+    }
+  }
+  if (parts.length === 0) return [];
+  const withNewlines = parts.join("\n");
+  const joined = parts.join("");
+  return joined === withNewlines ? [withNewlines] : [withNewlines, joined];
+}
+
+/** The exact message ids whose frames were written to stdin and are awaiting a replay. */
+interface ExpectedFrame {
+  content: string;
+  messageIds: string[];
 }
 
 export function createDelivery(o: {
@@ -63,6 +79,8 @@ export function createDelivery(o: {
   let outstanding: { messageId: string; fallback: ReturnType<typeof setTimeout> } | undefined;
   /** True once an interrupt was requested and until that turn's `result` arrives. */
   let interruptRequested = false;
+  /** Frames actually written to the helper, with the exact messages each frame carried. */
+  const expectedFrames: ExpectedFrame[] = [];
 
   const clearTimer = (): void => {
     if (timer !== undefined) {
@@ -146,7 +164,9 @@ export function createDelivery(o: {
     if (closedFlag) return;
     // Hold every queued message while an interrupt is outstanding.
     if (outstanding !== undefined) return;
-    const pending = pendingMessages(jobDir);
+    // Only never-sent messages are drained here. Sent/unconfirmed messages await replay confirmation
+    // (or are retried by a resumed run), so they are never resent repeatedly in the same live run.
+    const pending = queuedMessages(jobDir);
     // Checked after listing: a message written after a stop can only be listed once the job no longer
     // reads as running, so it is never handed to the dying helper.
     if (pending.length === 0 || (o.active && !o.active())) return;
@@ -155,7 +175,9 @@ export function createDelivery(o: {
         requestInterrupt(m);
         return;
       }
-      if (!writeText(wrapMessage(m))) break;
+      const wrapped = wrapMessage(m);
+      if (!writeText(wrapped)) break;
+      expectedFrames.push({ content: wrapped, messageIds: [m.id] });
       setMessageState(jobDir, m.id, "sent");
     }
   }
@@ -169,9 +191,11 @@ export function createDelivery(o: {
   };
 
   return {
-    start(prompt: string): void {
+    start(prompt: string, messageIds: readonly string[] = []): void {
       if (!writeText(prompt)) return;
-      for (const id of parseMessageIds(prompt)) setMessageState(jobDir, id, "sent");
+      const ids = [...new Set(messageIds.filter((id) => typeof id === "string" && id.length > 0))];
+      expectedFrames.push({ content: prompt, messageIds: ids });
+      for (const id of ids) setMessageState(jobDir, id, "sent");
     },
 
     handle(ev: unknown): void {
@@ -197,7 +221,14 @@ export function createDelivery(o: {
       }
       if (e.type === "user") {
         if (e.isReplay === true) {
-          for (const id of parseMessageIds(replayContent(e))) setMessageState(jobDir, id, "delivered");
+          // Confirm only the messages bound to the exact frame the helper replayed. Marker text in
+          // task/message content is never interpreted as delivery confirmation.
+          const candidates = replayContentCandidates(e);
+          const idx = expectedFrames.findIndex((f) => candidates.includes(f.content));
+          if (idx >= 0) {
+            const [frame] = expectedFrames.splice(idx, 1);
+            for (const id of frame.messageIds) setMessageState(jobDir, id, "delivered");
+          }
           const stillSent = listMessages(jobDir).some((m) => m.state === "sent");
           if (!stillSent) clearTimer();
         }

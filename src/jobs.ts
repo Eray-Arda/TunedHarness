@@ -1376,6 +1376,7 @@ export class JobManager {
       withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
         const fresh = this.get(id);
         stateNow = fresh.state;
+        // queued, sent and unconfirmed messages are all undelivered/unconfirmed and block merge.
         if (fresh.state === "done" && pendingMessages(this.dir(id)).length > 0) undelivered = true;
       });
       if (stateNow !== "done") return { ok: false as const, reason: "NOT_DONE" as const };
@@ -1595,6 +1596,7 @@ export class JobManager {
     const closed: string[] = [];
     for (const job of this.listAll()) {
       if (job.state !== "done") continue;
+      // Any message not confirmed delivered (queued, sent or unconfirmed) keeps the job open.
       if (pendingMessages(this.dir(job.id)).length > 0) continue;
       // A job with no commits of its own is "contained" trivially: leave it for an explicit merge.
       if (branchCommits(this.repoRoot, job.baseRef, job.branch).length === 0) continue;
