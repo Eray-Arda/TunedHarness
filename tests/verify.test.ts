@@ -184,22 +184,23 @@ describe("runVerification", () => {
   );
 
   it.runIf(process.platform === "darwin")(
-    "does not add blanket read denies for symlinks to HOME or the worktree",
+    "denies reads when a sensitive symlink targets HOME or the worktree",
     async () => {
       const fakeHome = dir("th-home-");
       const cwd = dir("th-work-");
-      writeFileSync(join(fakeHome, ".profile"), "HOME-VISIBLE\n");
-      writeFileSync(join(cwd, "input.txt"), "CWD-VISIBLE\n");
+      writeFileSync(join(fakeHome, "home-secret.txt"), "TOP-SECRET-HOME\n");
+      writeFileSync(join(cwd, "cwd-secret.txt"), "TOP-SECRET-CWD\n");
       symlinkSync(fakeHome, join(fakeHome, ".ssh"));
       symlinkSync(cwd, join(fakeHome, ".aws"));
       const r = await runVerification({
-        command: `cat ${JSON.stringify(join(fakeHome, ".profile"))} ` +
-          `${JSON.stringify(join(cwd, "input.txt"))}; echo done`,
+        command: `cat ${JSON.stringify(join(fakeHome, "home-secret.txt"))} ` +
+          `${JSON.stringify(join(fakeHome, ".ssh", "home-secret.txt"))} ` +
+          `${JSON.stringify(join(cwd, "cwd-secret.txt"))} ` +
+          `${JSON.stringify(join(fakeHome, ".aws", "cwd-secret.txt"))}; echo done`,
         cwd, timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
       });
-      expect(r.ok).toBe(true);
-      expect(r.output).toContain("HOME-VISIBLE");
-      expect(r.output).toContain("CWD-VISIBLE");
+      expect(r.output).not.toContain("TOP-SECRET-HOME");
+      expect(r.output).not.toContain("TOP-SECRET-CWD");
     },
   );
 

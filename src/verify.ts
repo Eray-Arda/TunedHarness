@@ -38,31 +38,22 @@ function sbpl(path: string): string {
   return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-function isSameOrAncestor(path: string, candidate: string): boolean {
-  if (path === candidate) return true;
-  return candidate.startsWith(path === "/" ? "/" : `${path}/`);
-}
-
 /**
  * Paths whose reads the macOS profile must deny: each literal sensitive HOME path (so absent
- * paths and broken symlinks stay covered) plus the resolved target when the path is a symlink.
- * A target that contains the home dir, worktree, or temp dir is skipped so a symlink cannot
- * turn the profile into a blanket deny of paths verification needs.
+ * paths and broken symlinks stay covered) plus the resolved target when the path is symlinked.
+ * Every resolved target is denied, including broad ones such as HOME or the worktree; those
+ * make verification fail closed rather than leaving the target readable.
  */
-function darwinSensitiveReadPaths(home: string, protectedRoots: string[]): string[] {
+function darwinSensitiveReadPaths(home: string): string[] {
   const paths = new Set<string>();
   for (const rel of SENSITIVE_HOME_PATHS) {
     const literal = resolve(home, rel);
     paths.add(literal);
-    let target: string;
     try {
-      target = realpathSync(literal);
+      paths.add(realpathSync(literal));
     } catch {
       // Missing path, broken symlink, or unreadable component: the literal deny still applies.
-      continue;
     }
-    if (protectedRoots.some((root) => isSameOrAncestor(target, root))) continue;
-    paths.add(target);
   }
   return [...paths];
 }
@@ -83,7 +74,7 @@ function darwinProfile(cwd: string, tempDir: string, home: string): string {
       '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") ' +
       '(literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/fd"))',
   ];
-  for (const path of darwinSensitiveReadPaths(home, [home, cwd, tempDir])) {
+  for (const path of darwinSensitiveReadPaths(home)) {
     lines.push(`(deny file-read* (subpath ${sbpl(path)}))`);
   }
   return lines.join("\n");
