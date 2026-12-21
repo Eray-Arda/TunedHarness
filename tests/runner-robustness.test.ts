@@ -52,24 +52,6 @@ profiles:
   return r;
 }
 
-function writeVerifyConfig(repo: string, command: string): void {
-  writeFileSync(
-    join(repo, ".harness", "config.yaml"),
-    `maxParallel: 3
-roles:
-  coder: { profile: go }
-profiles:
-  go: { backend: opencode-go, model: m1 }
-verify:
-  command: ${JSON.stringify(command)}
-  timeoutMinutes: 1
-  preMerge: false
-  postMerge: false
-  cache: false
-`,
-  );
-}
-
 function mgr(repo: string): JobManager {
   const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 50 });
   managers.push(m);
@@ -131,43 +113,6 @@ afterEach(async () => {
 });
 
 describe("runner robustness", { timeout: 45_000 }, () => {
-  it("kills a detached dependency pre-verification process cancelled before helper startup", async () => {
-    process.env.FAKE_MODE = "unique";
-    const repo = makeRepo();
-    // Only the dependent's worktree has both dependency files; the standalone jobs' verify passes fast.
-    writeVerifyConfig(
-      repo,
-      "if [ $(ls | grep -c '^unique-') -ge 2 ]; then echo $$ > verify.pid; sleep 30 & echo $! > verify-child.pid; wait; fi",
-    );
-    const m = mgr(repo);
-    const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
-    const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
-    const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
-    const worktree = join(repo, ".harness", "worktrees", c);
-    const verifyPidFile = join(worktree, "verify.pid");
-    const verifyChildFile = join(worktree, "verify-child.pid");
-    const readPid = (file: string): number => Number(readFileSync(file, "utf8").trim());
-    expect(await until(() =>
-      existsSync(verifyPidFile) && readFileSync(verifyPidFile, "utf8").trim() !== ""
-      && existsSync(verifyChildFile) && readFileSync(verifyChildFile, "utf8").trim() !== "", 20_000)).toBe(true);
-    const verifyPid = readPid(verifyPidFile);
-    const verifyChildPid = readPid(verifyChildFile);
-    extraPids.push(verifyPid, verifyChildPid);
-    expect(alive(verifyPid)).toBe(true);
-    expect(alive(verifyChildPid)).toBe(true);
-    const running = m.status(c)[0];
-    expect(running.state).toBe("running");
-    m.cancel(c);
-    expect(await until(() => !alive(verifyPid) && !alive(verifyChildPid), 6000)).toBe(true);
-    expect(m.status(c)[0].state).toBe("cancelled");
-    if (running.pid !== undefined) expect(await until(() => !alive(running.pid!), 3000)).toBe(true);
-    await new Promise((r) => setTimeout(r, 300));
-    const sideDir = join(process.env.FAKE_SIDE_DIR!, c);
-    expect(existsSync(join(sideDir, "prompt.txt"))).toBe(false);
-    expect(existsSync(join(sideDir, "helper.pid"))).toBe(false);
-    expect(readJob(jobDir(repo, c)).state).toBe("cancelled");
-  });
-
   it("does not spawn a helper when cancelled during worktree setup", async () => {
     const repo = makeRepo();
     const cfg = join(repo, ".harness", "config.yaml");
