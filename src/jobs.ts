@@ -1704,7 +1704,6 @@ export class JobManager {
     const closed: string[] = [];
     for (const job of this.listAll()) {
       if (job.state !== "done") continue;
-      try { assertJobOwned(this.repoRoot, job, job.id); } catch { continue; }
       if (pendingMessages(this.dir(job.id)).length > 0) continue;
       // A job with no commits of its own is "contained" trivially: leave it for an explicit merge.
       if (branchCommits(this.repoRoot, job.baseRef, job.branch).length === 0) continue;
