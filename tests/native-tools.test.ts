@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -116,6 +116,110 @@ async function waitDead(pid: number): Promise<void> {
     try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
   }
   expect(dead).toBe(true);
+}
+
+type RawToolServer = {
+  child: ReturnType<typeof spawn>;
+  request: (method: string, params: unknown) => Promise<any>;
+  notify: (method: string, params: unknown) => void;
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+};
+
+function startRawToolServer(configFile: string, cwd: string): RawToolServer {
+  const distServer = resolve(import.meta.dirname, "..", "dist", "runtime", "native-tool-server.js");
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+  const child = spawn(process.execPath, [distServer, configFile], {
+    cwd,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buffer = "";
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (msg: any) => void; reject: (e: Error) => void }>();
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    buffer += chunk;
+    for (;;) {
+      const nl = buffer.indexOf("\n");
+      if (nl === -1) break;
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (!line.trim()) continue;
+      let msg: any;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (typeof msg.id === "number") {
+        const waiter = pending.get(msg.id);
+        if (waiter) {
+          pending.delete(msg.id);
+          waiter.resolve(msg);
+        }
+      }
+    }
+  });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+    child.on("exit", (code, signal) => {
+      for (const waiter of pending.values()) waiter.reject(new Error("server exited"));
+      pending.clear();
+      resolveExit({ code, signal });
+    });
+  });
+  const request = (method: string, params: unknown): Promise<any> => {
+    const id = nextId++;
+    return new Promise((resolveReq, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`timed out waiting for ${method}`));
+      }, 10_000);
+      pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolveReq(msg);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      child.stdin?.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  };
+  const notify = (method: string, params: unknown): void => {
+    child.stdin?.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  };
+  return { child, request, notify, exited };
+}
+
+async function connectRawToolServer(configFile: string, cwd: string): Promise<RawToolServer> {
+  const srv = startRawToolServer(configFile, cwd);
+  const init = await srv.request("initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "native-tools-test", version: "0" },
+  });
+  expect(init.error).toBeUndefined();
+  srv.notify("notifications/initialized", {});
+  return srv;
+}
+
+async function waitServerExit(srv: RawToolServer): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return new Promise((resolveExit, reject) => {
+    const timer = setTimeout(() => reject(new Error("server did not exit in time")), 3000);
+    srv.exited.then(
+      (result) => {
+        clearTimeout(timer);
+        resolveExit(result);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
 }
 
 describe("native tool config", () => {
@@ -311,6 +415,65 @@ describe("workspace file tools", () => {
     expect(readFileSync(join(worktree, "file.txt"), "utf8")).toBe("ok");
   });
 
+  it("rejects case-insensitive Git metadata aliases, including existing-path spellings", async () => {
+    mkdirSync(join(worktree, ".git"), { recursive: true });
+    writeFileSync(join(worktree, ".git", "HEAD"), "ref: refs/heads/main\n");
+    mkdirSync(join(worktree, "sub", ".git"), { recursive: true });
+    writeFileSync(join(worktree, "sub", ".git", "config"), "orig");
+    mkdirSync(join(worktree, "nested", ".GiT"), { recursive: true });
+    writeFileSync(join(worktree, "nested", ".GiT", "leak.txt"), "needle in git alias");
+
+    const tools = createWorkspaceTools(cfg());
+    for (const p of [".GIT/HEAD", ".Git/HEAD", "sub/.GIT/config", "sub/.git/config", ".GIT/new-file"]) {
+      expect(await errCode(tools, "write_file", { file_path: p, text: "evil" }), p).toBe("FORBIDDEN_PATH");
+    }
+    expect(
+      await errCode(tools, "edit_file", { file_path: ".GIT/HEAD", old_string: "main", new_string: "evil" }),
+    ).toBe("FORBIDDEN_PATH");
+    expect(
+      await errCode(tools, "edit_file", { file_path: "sub/.Git/config", old_string: "orig", new_string: "evil" }),
+    ).toBe("FORBIDDEN_PATH");
+    expect(readFileSync(join(worktree, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/main\n");
+    expect(readFileSync(join(worktree, "sub", ".git", "config"), "utf8")).toBe("orig");
+
+    const grepped = await ok(tools, "grep", { pattern: "needle in git alias" });
+    expect(grepped.matches).toEqual([]);
+    const globbed = await ok(tools, "glob", { pattern: "**/*.txt" });
+    expect(globbed.matches).not.toContain("nested/.GiT/leak.txt");
+  });
+
+  it("rejects writing or editing through hard-link aliases", async () => {
+    const outsideFile = join(base, "outside-target.txt");
+    writeFileSync(outsideFile, "outside-original");
+    linkSync(outsideFile, join(worktree, "outside-alias.txt"));
+    writeFileSync(join(worktree, "inside.txt"), "inside-original");
+    linkSync(join(worktree, "inside.txt"), join(worktree, "inside-alias.txt"));
+
+    const tools = createWorkspaceTools(cfg());
+    expect(
+      await errCode(tools, "write_file", { file_path: "outside-alias.txt", text: "changed" }),
+    ).toBe("FORBIDDEN_PATH");
+    expect(
+      await errCode(tools, "edit_file", {
+        file_path: "outside-alias.txt",
+        old_string: "outside-original",
+        new_string: "changed",
+      }),
+    ).toBe("FORBIDDEN_PATH");
+    expect(
+      await errCode(tools, "write_file", { file_path: "inside-alias.txt", text: "changed" }),
+    ).toBe("FORBIDDEN_PATH");
+    expect(
+      await errCode(tools, "edit_file", {
+        file_path: "inside-alias.txt",
+        old_string: "inside-original",
+        new_string: "changed",
+      }),
+    ).toBe("FORBIDDEN_PATH");
+    expect(readFileSync(outsideFile, "utf8")).toBe("outside-original");
+    expect(readFileSync(join(worktree, "inside.txt"), "utf8")).toBe("inside-original");
+  });
+
   it("omits write/edit tools and refuses mutations for readOnly roles", async () => {
     writeFileSync(join(worktree, "file.txt"), "original");
     const tools = createWorkspaceTools(cfg({ readOnly: true }));
@@ -418,6 +581,8 @@ describe("shell sandbox policy and plan builders", () => {
     expect(writable).toContain(`(subpath "${admin}")`);
     expect(writable).toContain(`(deny file-write* (subpath "${admin}")`);
     expect(writable).toContain(`(deny file-write* (subpath "${join(worktree, ".git")}")`);
+    expect(writable).toContain("(deny file-link)");
+    expect(writable).not.toContain("(allow file-link");
     expect(
       writable.split("\n").filter((line) => line.startsWith("(allow file-write*") && line.includes(`"${worktree}"`)),
     ).toHaveLength(1);
@@ -597,6 +762,16 @@ describe("shell environment and command policy", () => {
       "echo hi && printenv",
       "export -p",
       "xargs ps",
+      "setsid sleep 30",
+      "/usr/bin/setsid true",
+      "echo hi && setsid sleep 30",
+      "exec setsid sleep 30",
+      "sh -c 'setsid sleep 30'",
+      "daemon sleep 30",
+      "start-stop-daemon --start -- sleep 30",
+      "disown %1",
+      "set -m; sleep 30 & wait",
+      "set -o monitor; sleep 30 &",
     ];
     for (const command of bad) {
       for (const readOnly of [false, true]) {
@@ -615,6 +790,7 @@ describe("shell environment and command policy", () => {
       "echo 'ps aux' > notes.txt",
       "env FOO=1 node --version",
       "printf '%s' \"$HOME\"",
+      "set -e; echo ok",
     ]) {
       expect(checkShellCommand(command, { readOnly: false }), `expected allow: ${command}`).toBeNull();
     }
@@ -765,6 +941,35 @@ describe("runShellProcess", () => {
     });
     expect(result.aborted).toBe(true);
     expect(result.output).toBe("");
+  });
+
+  it("bounds settlement when a session-detached descendant holds the pipes open", async () => {
+    const pidFile = join(base, "detached.pid");
+    const script =
+      "const {spawn}=require('node:child_process');" +
+      "const fs=require('node:fs');" +
+      "const c=spawn('/bin/sleep',['30'],{detached:true,stdio:'inherit'});" +
+      `fs.writeFileSync(${JSON.stringify(pidFile)},String(c.pid));` +
+      "c.unref();";
+    const started = Date.now();
+    const result = await runShellProcess(
+      "/bin/sh",
+      ["-c", `${shq(process.execPath)} -e ${shq(script)}`],
+      { cwd: base, env: shellEnv(), timeoutMs: 10_000 },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(existsSync(pidFile)).toBe(true);
+    const detachedPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(detachedPid) && detachedPid > 0).toBe(true);
+    try {
+      expect(isAlive(detachedPid)).toBe(true);
+    } finally {
+      try { process.kill(detachedPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    await waitDead(detachedPid);
   });
 });
 
@@ -971,6 +1176,27 @@ describe("native OS sandbox bash tool", () => {
     if (!gitMutation.ok) expect(gitMutation.code).toBe("READ_ONLY_GIT");
   });
 
+  it.runIf(HAS_NATIVE_SANDBOX)("bash cannot create hard links to Git metadata or outside files", async () => {
+    mkdirSync(join(worktree, ".git"), { recursive: true });
+    writeFileSync(join(worktree, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const outside = join(base, "outside-link-target.txt");
+    writeFileSync(outside, "outside\n");
+    const tools = createWorkspaceTools(cfg());
+    const gitAlias = join(worktree, "git-head-alias");
+    const linkGit = await ok(tools, "bash", {
+      command: `ln ${shq(join(worktree, ".git", "HEAD"))} ${shq(gitAlias)}`,
+    });
+    expect(linkGit.ok).toBe(false);
+    expect(existsSync(gitAlias)).toBe(false);
+    expect(readFileSync(join(worktree, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/main\n");
+    const outsideAlias = join(worktree, "outside-alias");
+    const linkOutside = await ok(tools, "bash", {
+      command: `ln ${shq(outside)} ${shq(outsideAlias)}`,
+    });
+    expect(linkOutside.ok).toBe(false);
+    expect(existsSync(outsideAlias)).toBe(false);
+  });
+
   it.runIf(HAS_NATIVE_SANDBOX)("bash timeout kills the sandboxed process and its descendants", async () => {
     const tools = createWorkspaceTools(cfg());
     // Use a heartbeat file rather than a PID: bwrap's PID namespace makes `$!` local to the sandbox.
@@ -1014,4 +1240,71 @@ describe("native OS sandbox bash tool", () => {
       }
     },
   );
+});
+
+describe("native tool server lifecycle", () => {
+  const tickCount = (file: string): number =>
+    existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((line) => line.length > 0).length : 0;
+
+  async function startTickingBash(srv: RawToolServer, tickFile: string): Promise<{ pending: Promise<unknown> }> {
+    const pending = srv
+      .request("tools/call", {
+        name: "bash",
+        arguments: {
+          command: `(while true; do /bin/sleep 0.05; echo tick >> ${shq(tickFile)}; done) & wait`,
+          timeoutMs: 120_000,
+        },
+      })
+      .catch((e) => e);
+    expect(await waitFor(() => existsSync(tickFile), 3000)).toBe(true);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+    return { pending };
+  }
+
+  async function expectTicksStop(tickFile: string): Promise<void> {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+    const settled = tickCount(tickFile);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 400));
+    expect(tickCount(tickFile)).toBe(settled);
+  }
+
+  function writeServerConfig(): string {
+    const configFile = join(base, "server-config.json");
+    writeFileSync(configFile, JSON.stringify(cfg()), { mode: 0o600 });
+    return configFile;
+  }
+
+  it.runIf(HAS_NATIVE_SANDBOX)("kills active detached bash groups on SIGTERM", async () => {
+    expect(existsSync(resolve(import.meta.dirname, "..", "dist", "runtime", "native-tool-server.js"))).toBe(true);
+    const configFile = writeServerConfig();
+    const tickFile = join(tempDir, "signal-ticks.txt");
+    const srv = await connectRawToolServer(configFile, base);
+    try {
+      const { pending } = await startTickingBash(srv, tickFile);
+      expect(typeof srv.child.pid).toBe("number");
+      srv.child.kill("SIGTERM");
+      const exit = await waitServerExit(srv);
+      expect(exit.signal ?? exit.code).not.toBeNull();
+      await pending;
+      await expectTicksStop(tickFile);
+    } finally {
+      if (srv.child.exitCode === null && srv.child.signalCode === null) srv.child.kill("SIGKILL");
+    }
+  });
+
+  it.runIf(HAS_NATIVE_SANDBOX)("kills active detached bash groups on stdio EOF", async () => {
+    const configFile = writeServerConfig();
+    const tickFile = join(tempDir, "eof-ticks.txt");
+    const srv = await connectRawToolServer(configFile, base);
+    try {
+      const { pending } = await startTickingBash(srv, tickFile);
+      srv.child.stdin?.end();
+      const exit = await waitServerExit(srv);
+      expect(exit.signal ?? exit.code).not.toBeNull();
+      await pending;
+      await expectTicksStop(tickFile);
+    } finally {
+      if (srv.child.exitCode === null && srv.child.signalCode === null) srv.child.kill("SIGKILL");
+    }
+  });
 });

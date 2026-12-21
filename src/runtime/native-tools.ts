@@ -54,6 +54,24 @@ const KILL_GRACE_MS = 1000;
 const FORCE_SETTLE_MS = 250;
 const SANDBOX_PROBE_TIMEOUT_MS = 5000;
 const MAX_SYMLINK_HOPS = 40;
+const PIPE_SETTLE_MS = 500;
+
+/** Process groups of in-flight shell commands, so the server can kill them on signal/EOF. */
+const activeShellProcessGroups = new Map<number, (signal: NodeJS.Signals) => void>();
+
+/** Kill every in-flight detached shell process group. Returns how many groups were signalled. */
+export function killActiveShellProcesses(signal: NodeJS.Signals = "SIGKILL"): number {
+  let count = 0;
+  for (const killGroup of [...activeShellProcessGroups.values()]) {
+    try {
+      killGroup(signal);
+      count++;
+    } catch {
+      // group already gone
+    }
+  }
+  return count;
+}
 
 export const TOOL_NAMES = ["read_file", "glob", "grep", "write_file", "edit_file"] as const;
 export const ALL_TOOL_NAMES = [...TOOL_NAMES, "bash"] as const;
@@ -73,10 +91,8 @@ function configString(value: unknown, field: string): string {
 }
 
 function canonicalDir(raw: string, field: string): string {
-  let real: string;
-  try {
-    real = realpathSync(resolve(raw));
-  } catch {
+  const real = resolvePathStrict(resolve(raw));
+  if (real === null) {
     throw new HarnessError("BAD_CONFIG", `${field} is not an accessible path: ${raw}`);
   }
   let st;
@@ -199,13 +215,30 @@ function resolvePathStrict(p: string): string | null {
     }
     const next = join(cur, c);
     try {
-      if (lstatSync(next).isSymbolicLink()) {
+      const lst = lstatSync(next);
+      if (lst.isSymbolicLink()) {
         if (++hops > MAX_SYMLINK_HOPS) return null;
         const target = readlinkSync(next);
         if (isAbsolute(target)) cur = sep;
         stack.push(...target.split(sep).reverse());
         continue;
       }
+      // Existing non-symlink component: canonicalize its on-disk spelling so case-insensitive
+      // filesystem aliases (for example `.GIT` vs `.git`) resolve to the real path. POSIX
+      // realpath() preserves the caller's casing on macOS, so match against directory entries.
+      let canonical = next;
+      try {
+        const entries = readdirSync(cur);
+        if (!entries.includes(c)) {
+          const lower = c.toLowerCase();
+          const actual = entries.find((name) => name.toLowerCase() === lower);
+          if (actual !== undefined) canonical = join(cur, actual);
+        }
+      } catch {
+        // Unreadable parent: keep the resolved spelling; callers still apply case-folded checks.
+      }
+      cur = canonical;
+      continue;
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ENOTDIR") return null;
@@ -252,8 +285,15 @@ function assertNotGitMetadata(config: NativeToolsConfig, resolved: ConfinedPath,
   if (config.gitCommonDir && isInsideOrEqual(config.gitCommonDir, resolved.absolute)) {
     throw new HarnessError("FORBIDDEN_PATH", `Refusing to modify Git metadata: ${rawPath}`);
   }
-  if (resolved.relative === ".git" || resolved.relative.split(sep).includes(".git")) {
+  const segments = resolved.relative === "" ? [] : resolved.relative.split(sep);
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
     throw new HarnessError("FORBIDDEN_PATH", `Refusing to modify Git metadata: ${rawPath}`);
+  }
+}
+
+function assertNotHardLinked(st: { nlink: number }, rawPath: string): void {
+  if (st.nlink > 1) {
+    throw new HarnessError("FORBIDDEN_PATH", `Refusing to write hard-linked file: ${rawPath}`);
   }
 }
 
@@ -354,6 +394,7 @@ function writeFileTool(config: NativeToolsConfig, args: Record<string, unknown>)
   try {
     const st = statSync(resolved.absolute);
     if (st.isDirectory()) throw new HarnessError("BAD_ARGUMENT", `Path is a directory: ${filePath}`);
+    assertNotHardLinked(st, filePath);
     existed = true;
   } catch (e) {
     if (e instanceof HarnessError) throw e;
@@ -401,6 +442,7 @@ function editFileTool(config: NativeToolsConfig, args: Record<string, unknown>):
   }
   if (st.isDirectory()) throw new HarnessError("BAD_ARGUMENT", `Path is a directory: ${filePath}`);
   if (!st.isFile()) throw new HarnessError("BAD_ARGUMENT", `Path is not a regular file: ${filePath}`);
+  assertNotHardLinked(st, filePath);
   if (st.size > MAX_READ_FILE_BYTES) {
     throw new HarnessError("TOO_LARGE", `File is too large to edit (${st.size} bytes): ${filePath}`);
   }
@@ -459,7 +501,7 @@ function walkWorkspace(
     }
     names.sort();
     for (const name of names) {
-      if (name === ".git") continue;
+      if (name.toLowerCase() === ".git") continue;
       if (state.entries >= MAX_WALK_ENTRIES) {
         state.truncated = true;
         return false;
@@ -728,6 +770,17 @@ const SYSTEM_CREDENTIAL_RE =
   /(?:^|[\s"'=:(<>|&;])\/etc\/(?:shadow|gshadow|sudoers|ssh)(?:\/|\b)/;
 const ENV_DUMP_RE =
   /(?:^|[;&|()`\n]\s*|\b(?:then|do|else|elif|if|while|until|!)\b\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(printenv\b|env\s*(?:$|[|;&)`\n<>])|(?:export|declare|typeset)\s+-p\b)/m;
+const DETACHED_COMMAND_NAMES = new Set(["setsid", "start-stop-daemon", "daemon", "disown"]);
+const SETSID_TOKEN_RE = /(?:^|[\s;&|()`'"\n])(?:\/[\w./-]*\/)?setsid(?=$|[\s;&|()`'"\n])/;
+
+function setEnablesJobControl(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (/^-[A-Za-z]*m[A-Za-z]*$/.test(arg)) return true;
+    if (arg === "-o" && args[i + 1] === "monitor") return true;
+  }
+  return false;
+}
 
 function tokenizeSimpleCommands(command: string): string[][] {
   const commands: string[][] = [];
@@ -1014,16 +1067,26 @@ export function checkShellCommand(
       message: "Dumping the shell environment is not allowed in the workspace shell.",
     };
   }
-  if (options.readOnly) {
-    for (const tokens of tokenizeSimpleCommands(command)) {
-      const effective = effectiveCommand(tokens);
-      if (!effective) continue;
-      if (effective.name === "git" && !gitCommandIsReadOnly(effective.args)) {
-        return {
-          code: "READ_ONLY_GIT",
-          message: "Read-only role: Git mutations are not allowed.",
-        };
-      }
+  if (SETSID_TOKEN_RE.test(command)) {
+    return {
+      code: "UNSAFE_COMMAND",
+      message: "Commands that detach from the shell process group (setsid) are not allowed in the workspace shell.",
+    };
+  }
+  for (const tokens of tokenizeSimpleCommands(command)) {
+    const effective = effectiveCommand(tokens);
+    if (!effective) continue;
+    if (DETACHED_COMMAND_NAMES.has(effective.name) || (effective.name === "set" && setEnablesJobControl(effective.args))) {
+      return {
+        code: "UNSAFE_COMMAND",
+        message: "Commands that detach from the shell process group are not allowed in the workspace shell.",
+      };
+    }
+    if (options.readOnly && effective.name === "git" && !gitCommandIsReadOnly(effective.args)) {
+      return {
+        code: "READ_ONLY_GIT",
+        message: "Read-only role: Git mutations are not allowed.",
+      };
     }
   }
   return null;
@@ -1164,8 +1227,21 @@ export function buildDarwinSandboxProfile(config: NativeToolsConfig): string {
   if (config.gitCommonDir) {
     lines.push(`(deny file-write* (subpath ${sbplString(config.gitCommonDir)}) (literal ${sbplString(config.gitCommonDir)}))`);
   }
-  const dotGit = join(config.worktree, ".git");
-  lines.push(`(deny file-write* (subpath ${sbplString(dotGit)}) (literal ${sbplString(dotGit)}))`);
+  // Cover case-insensitive on-disk spellings of `.git` in addition to the canonical literal.
+  const dotGitPaths = new Set<string>([join(config.worktree, ".git")]);
+  try {
+    for (const name of readdirSync(config.worktree)) {
+      if (name.toLowerCase() === ".git") dotGitPaths.add(join(config.worktree, name));
+    }
+  } catch {
+    // Worktree listing unavailable; the literal deny path still applies.
+  }
+  for (const dotGit of dotGitPaths) {
+    lines.push(`(deny file-write* (subpath ${sbplString(dotGit)}) (literal ${sbplString(dotGit)}))`);
+  }
+  // Hard links could alias read-only Git metadata or other files into a writable path; deny creating
+  // them at the OS boundary (file-write* does not include file-link).
+  lines.push("(deny file-link)");
   lines.push("(deny network-outbound)");
   lines.push("(deny network-inbound)");
   lines.push("(deny network-bind)");
@@ -1550,25 +1626,34 @@ export function runShellProcess(bin: string, args: string[], options: ShellRunOp
     const settle = (result: ShellRunResult) => {
       if (settled) return;
       settled = true;
+      if (child.pid !== undefined) activeShellProcessGroups.delete(child.pid);
       clearTimers();
       detachAbort();
       resolvePromise(result);
     };
     const killGroup = (sig: NodeJS.Signals) => {
       if (child.pid === undefined) return;
+      if (exited) {
+        // The group leader is gone; only signal the process group so a recycled pid is never hit.
+        try { process.kill(-child.pid, sig); } catch { /* group gone */ }
+        return;
+      }
       try {
         process.kill(-child.pid, sig);
       } catch {
         try { child.kill(sig); } catch { /* gone */ }
       }
     };
+    if (child.pid !== undefined) {
+      activeShellProcessGroups.set(child.pid, killGroup);
+    }
     const armForceSettle = (delayMs: number) => {
       if (forceTimer || settled) return;
       forceTimer = setTimeout(() => {
         forceTimer = undefined;
         if (settled) return;
         settle({
-          ok: false,
+          ok: exited && !timedOut && !aborted && exitCode === 0 && exitSignal === null,
           exitCode: exited ? exitCode : null,
           signal: exited ? exitSignal : "SIGKILL",
           timedOut,
@@ -1596,8 +1681,12 @@ export function runShellProcess(bin: string, args: string[], options: ShellRunOp
       exited = true;
       exitCode = code;
       exitSignal = signal;
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
       // Ensure no background descendants from the group survive the direct child.
       killGroup("SIGKILL");
+      // A session-detached descendant can hold stdout/stderr open forever; bound settlement.
+      armForceSettle(PIPE_SETTLE_MS);
     });
     child.on("error", (error) => {
       if (settled) return;

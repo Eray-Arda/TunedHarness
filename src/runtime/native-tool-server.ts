@@ -4,7 +4,11 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createWorkspaceToolServer, loadNativeToolsConfig } from "./native-tools.js";
+import {
+  createWorkspaceToolServer,
+  killActiveShellProcesses,
+  loadNativeToolsConfig,
+} from "./native-tools.js";
 
 export {
   ALL_TOOL_NAMES,
@@ -17,6 +21,7 @@ export {
   createWorkspaceToolServer,
   createWorkspaceTools,
   detectShellSandbox,
+  killActiveShellProcesses,
   loadNativeToolsConfig,
   runShellProcess,
   validateNativeToolsConfig,
@@ -52,7 +57,59 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   const configPath = configPathFromArgv(argv);
   const config = loadNativeToolsConfig(configPath);
   const server = createWorkspaceToolServer(config);
-  await server.connect(new StdioServerTransport());
+  const transport = new StdioServerTransport();
+  let shuttingDown = false;
+  let cleanup: () => boolean = () => false;
+
+  const onExit = () => {
+    killActiveShellProcesses("SIGKILL");
+  };
+  const onStdinEnd = () => {
+    if (!cleanup()) return;
+    void server.close().catch(() => {});
+    // Force termination if a handle other than stdin keeps the loop alive.
+    const force = setTimeout(() => process.exit(0), 500);
+    force.unref();
+  };
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (!cleanup()) return;
+    void server.close().catch(() => {});
+    // Restore the default disposition and re-raise so the parent observes a signal exit.
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(128);
+    }
+  };
+
+  cleanup = () => {
+    if (shuttingDown) return false;
+    shuttingDown = true;
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    process.off("SIGHUP", onSignal);
+    process.off("exit", onExit);
+    process.stdin.off("end", onStdinEnd);
+    process.stdin.off("close", onStdinEnd);
+    transport.onclose = undefined;
+    killActiveShellProcesses("SIGKILL");
+    return true;
+  };
+
+  transport.onclose = onStdinEnd;
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
+  process.on("exit", onExit);
+  process.stdin.on("end", onStdinEnd);
+  process.stdin.on("close", onStdinEnd);
+  try {
+    await server.connect(transport);
+    if (process.stdin.readableEnded || process.stdin.destroyed) onStdinEnd();
+  } catch (e) {
+    cleanup();
+    throw e;
+  }
 }
 
 function isEntry(): boolean {
