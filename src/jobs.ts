@@ -726,8 +726,8 @@ export class JobManager {
           running++;
         }
       } else if (job.state === "queued") {
-        // A follow-up waiting for keys this process lacks stays queued (the server starts it later).
-        if (job.followUp === true && this.missingEnvFor(job, cfg).length > 0) continue;
+        // A queued job waiting for keys this process lacks stays queued (the server starts it later).
+        if (this.missingEnvFor(job, cfg).length > 0) continue;
         queued.push(job);
       }
     }

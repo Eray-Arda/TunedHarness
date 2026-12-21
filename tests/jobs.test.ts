@@ -16,7 +16,10 @@ const TOKEN = "sk-dummy-token-VALUE-12345";
 let tmpDirs: string[] = [];
 let managers: JobManager[] = [];
 const saved: Record<string, string | undefined> = {};
-const ENV_KEYS = ["FAKE_SIDE_DIR", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC"];
+const ENV_KEYS = [
+  "FAKE_SIDE_DIR", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC",
+  "BRAVE_API_KEY",
+];
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
@@ -374,6 +377,47 @@ worktree:
     const wts = join(repo, ".harness", "worktrees");
     expect(!existsSync(wts) || readdirSync(wts).length === 0).toBe(true);
     expect(m.status()).toEqual([]);
+  });
+
+  it("keyless tick keeps a queued first-run job queued until the token is present", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo(1);
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    expect(a.state).toBe("running");
+    expect(b.state).toBe("queued");
+    // Free the slot without signalling the running runner (its exit tick still has the token).
+    patchJob(join(repo, ".harness", "jobs", a.jobId), () => ({ state: "done", endedAt: new Date().toISOString() }));
+    delete process.env.OPENCODE_API_KEY;
+    expect(m.status(b.jobId)[0].state).toBe("queued");
+    const w = await m.wait([b.jobId], 0);
+    expect(w.timedOut).toBe(true);
+    expect(w.jobs[0].state).toBe("queued");
+    process.env.OPENCODE_API_KEY = TOKEN;
+    m.tick();
+    expect(m.status(b.jobId)[0].state).toBe("running");
+  });
+
+  it("keyless tick keeps a queued first-run job queued until MCP env is present", async () => {
+    process.env.FAKE_MODE = "sleep";
+    process.env.BRAVE_API_KEY = "test-brave-key";
+    const repo = makeRepo(1);
+    const cfgPath = join(repo, ".harness", "config.yaml");
+    writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") +
+      "helper:\n  mcpServers:\n    brave:\n      command: npx\n      env: [BRAVE_API_KEY]\n");
+    const m = mgr(repo);
+    const a = await m.dispatch({ role: "coder", task: "a" });
+    const b = await m.dispatch({ role: "coder", task: "b" });
+    expect(a.state).toBe("running");
+    expect(b.state).toBe("queued");
+    patchJob(join(repo, ".harness", "jobs", a.jobId), () => ({ state: "done", endedAt: new Date().toISOString() }));
+    delete process.env.BRAVE_API_KEY;
+    m.tick();
+    expect(m.status(b.jobId)[0].state).toBe("queued");
+    process.env.BRAVE_API_KEY = "test-brave-key";
+    m.tick();
+    expect(m.status(b.jobId)[0].state).toBe("running");
   });
 
   it("unknown role names the role and lists configured roles", async () => {
