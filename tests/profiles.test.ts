@@ -83,6 +83,7 @@ describe("buildHelperLaunch", () => {
           { name: "ANTHROPIC_AUTH_TOKEN", mode: "deny" },
           { name: "ANTHROPIC_API_KEY", mode: "deny" },
           { name: "OPENCODE_API_KEY", mode: "deny" },
+          { name: "DEEPSEEK_API_KEY", mode: "deny" },
         ],
       },
     });
