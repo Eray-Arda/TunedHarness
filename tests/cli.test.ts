@@ -1,12 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync,
+  mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, realpathSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd, revertCmd, buildProgram } from "../src/cli.js";
+import { getMode, HARNESS_TOOLS, repoKey } from "../src/state.js";
+import {
+  initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd, revertCmd, buildProgram, renderEvent,
+} from "../src/cli.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const ENV_KEYS = ["HARNESS_HOME", "HARNESS_SKIP_MODEL_PROBE", "OPENCODE_API_KEY"];
@@ -235,6 +238,77 @@ describe("mode", () => {
       cwd: r, encoding: "utf8", env: { ...process.env },
     });
     expect(o).toContain("supervised");
+  });
+});
+
+describe("mode failure consistency", () => {
+  const claude = (r: string) => JSON.parse(readFileSync(join(r, ".claude", "settings.local.json"), "utf8"));
+  const codex = (r: string) => parse(readFileSync(join(r, ".codex", "config.toml"), "utf8"));
+  /** Deterministically fail an atomic write without relying on directory permissions (root-safe). */
+  const obstructTemp = (file: string): string => {
+    const tmp = `${file}.${process.pid}.tmp`;
+    mkdirSync(tmp);
+    return tmp;
+  };
+
+  it("keeps autonomous state and permissions when the Claude host write fails", async () => {
+    const r = makeRepo();
+    await modeCmd(r, "autonomous", out);
+    const obstruction = obstructTemp(join(r, ".claude", "settings.local.json"));
+    try {
+      await expect(modeCmd(r, "supervised", out)).rejects.toThrow();
+    } finally {
+      rmSync(obstruction, { recursive: true, force: true });
+    }
+    expect(getMode(r)).toBe("autonomous");
+    expect(claude(r).permissions.allow).toContain("mcp__harness__merge");
+    expect(codex(r).mcp_servers.harness.tools.merge.approval_mode).toBe("approve");
+  });
+
+  it("rolls back Claude permissions and preserves unrelated settings when the Codex write fails", async () => {
+    const r = makeRepo();
+    await modeCmd(r, "autonomous", out);
+    const claudeFile = join(r, ".claude", "settings.local.json");
+    const saved = JSON.parse(readFileSync(claudeFile, "utf8"));
+    saved.env = { KEEP: "1" };
+    saved.permissions.deny = ["Bash(rm -rf)"];
+    saved.permissions.allow.push("Bash(echo keep)");
+    writeFileSync(claudeFile, JSON.stringify(saved));
+
+    const codexDir = join(r, ".codex");
+    const codexFile = join(codexDir, "config.toml");
+    const codexBefore = readFileSync(codexFile, "utf8");
+    const obstruction = obstructTemp(codexFile);
+    try {
+      await expect(modeCmd(r, "supervised", out)).rejects.toThrow();
+    } finally {
+      rmSync(obstruction, { recursive: true, force: true });
+    }
+
+    expect(getMode(r)).toBe("autonomous");
+    const c = claude(r);
+    expect(c.env).toEqual({ KEEP: "1" });
+    expect(c.permissions.deny).toEqual(["Bash(rm -rf)"]);
+    expect(c.permissions.allow).toContain("Bash(echo keep)");
+    for (const t of HARNESS_TOOLS) expect(c.permissions.allow).toContain(`mcp__harness__${t}`);
+    expect(readFileSync(codexFile, "utf8")).toBe(codexBefore);
+    expect(readdirSync(codexDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("rolls back both host files when writing mode state fails", async () => {
+    const r = makeRepo();
+    await modeCmd(r, "autonomous", out);
+    const stateFile = join(process.env.HARNESS_HOME!, "state", `${repoKey(r)}.json`);
+    const obstruction = obstructTemp(stateFile);
+    try {
+      await expect(modeCmd(r, "supervised", out)).rejects.toThrow();
+    } finally {
+      rmSync(obstruction, { recursive: true, force: true });
+    }
+    expect(getMode(r)).toBe("autonomous");
+    expect(claude(r).permissions.allow).toContain("mcp__harness__merge");
+    const c = codex(r);
+    for (const t of HARNESS_TOOLS) expect(c.mcp_servers.harness.tools[t].approval_mode).toBe("approve");
   });
 });
 
@@ -518,5 +592,105 @@ describe("revert", () => {
     fakeJob(r, "j-d", "done");
     await expect(revertCmd(r, "j-d", out)).rejects.toThrow(/NOT_MERGED/);
     await expect(revertCmd(r, "nope", out)).rejects.toThrow(/No job/);
+  });
+});
+
+describe("logs and status sanitization", () => {
+  const ESC = "\u001b";
+  const BEL = "\u0007";
+  const OSC = `${ESC}]52;c;ZGF0YQ${BEL}`;
+  const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+  it("renderEvent strips ANSI, OSC and control/bidi sequences from fields", () => {
+    const init = renderEvent({
+      type: "system", subtype: "init",
+      model: `${ESC}[31mclaude${ESC}[0m`,
+      session_id: `${OSC}abcdef123456`,
+      permissionMode: `bypass${ESC}[2J\nspoof`,
+      tools: [{}, {}],
+    });
+    expect(init).toHaveLength(1);
+    expect(init[0]).not.toMatch(CONTROL);
+    expect(init[0]).not.toContain("\n");
+    expect(init[0]).toBe("init: model=claude session=abcdef12 tools=2 mode=bypass spoof");
+
+    const retry = renderEvent({
+      type: "system", subtype: "api_retry", attempt: `2${BEL}`, error_status: `${ESC}[31m503`,
+    });
+    expect(retry).toEqual(["api retry 2 HTTP 503"]);
+
+    const assistant = renderEvent({
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: `hello ${ESC}[31mred${ESC}[0m\nsecond \u202e line` },
+          { type: "tool_use", name: `Bash${ESC}[31m`, input: { command: `echo ${OSC}hi${BEL}` } },
+        ],
+      },
+    });
+    expect(assistant).toHaveLength(2);
+    expect(assistant[0]).not.toMatch(CONTROL);
+    expect(assistant[0]).toContain("hello red");
+    expect(assistant[0]).toContain("\nsecond");
+    expect(assistant[0]).toContain("line");
+    expect(assistant[1]).toBe("tool: Bash echo hi");
+
+    const result = renderEvent({
+      type: "result", subtype: `success${ESC}[0m`,
+      result: `done ${OSC}ok${ESC}[1;31m\nmore`,
+      usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3 },
+    });
+    expect(result).toEqual(["result [success]: done ok more (tokens: 1 in, 2 out, 3 cache)"]);
+  });
+
+  it("logsCmd strips raw escapes from stream events", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const stream = [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "text", text: `safe ${ESC}[31mtext${ESC}[0m ${OSC}tail` },
+            { type: "tool_use", name: `Read${ESC}[2J`, input: { file_path: `a${BEL}.ts` } },
+          ],
+        },
+      }),
+      JSON.stringify({ type: "result", subtype: "success", result: `${ESC}[31mok${OSC}${BEL}` }),
+    ].join("\n") + "\n";
+    fakeJob(r, "j-esc", "done", { stream });
+    lines = [];
+    await logsCmd(r, "j-esc", out);
+    const t = text();
+    expect(t).not.toMatch(CONTROL);
+    expect(t).not.toContain("]52;c");
+    expect(t).toContain("safe text");
+    expect(t).toContain("Read");
+    expect(t).toContain("ok");
+  });
+
+  it("statusCmd renders each job row on one sanitized line", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const f = fakeJob(r, "j-esc", "done");
+    const jobFile = join(f.dir, "job.json");
+    const job = JSON.parse(readFileSync(jobFile, "utf8"));
+    job.id = `j-${ESC}[31mred${ESC}[0m\nforged`;
+    job.role = `coder${OSC}\nrole`;
+    job.lastActivity = `edit \u202e${ESC}[2Jspoofed`;
+    job.tokens = { input: `1${ESC}[31m`, output: 2, cacheRead: 3 };
+    writeFileSync(jobFile, JSON.stringify(job));
+
+    lines = [];
+    await statusCmd(r, out);
+    expect(lines).toHaveLength(3);
+    for (const line of lines) {
+      expect(line).not.toMatch(CONTROL);
+      expect(line).not.toContain("\n");
+      expect(line).not.toContain("]52;c");
+    }
+    expect(lines[1]).toContain("j-red forged");
+    expect(lines[1]).toContain("coder role");
+    expect(lines[1]).toContain("edit spoofed");
   });
 });
