@@ -116,7 +116,8 @@ export type MergeResult =
     verified?: boolean; verification?: VerificationRecord; hint?: string;
   }
   | {
-    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED" | "UNDELIVERED_MESSAGE";
+    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED"
+      | "UNDELIVERED_MESSAGE" | "UNEXPECTED_CHANGES";
     conflicts?: string[]; files?: string[]; verification?: VerificationRecord; hint?: string;
   };
 
@@ -200,6 +201,7 @@ export function resumePatch(job: Job, o: { instruction?: string; effort?: Effort
     findings: undefined,
     findingsError: undefined,
     verification: undefined,
+    mergeVerification: undefined,
     permissionDenials: undefined,
     lastActivity: "queued for follow-up",
   };
@@ -524,9 +526,9 @@ function isHelperPid(pid: number): boolean {
   try {
     const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     return cmd.includes("stream-json") && cmd.includes("--settings");
-  } catch (e) {
-    // As in isRunnerPid: with no exit status `ps` could not run, so trust the recorded pid.
-    return typeof (e as { status?: unknown }).status !== "number" && pidAlive(pid);
+  } catch {
+    // Never signal a helper we could not identify: without ps there is no identity check.
+    return false;
   }
 }
 
@@ -968,6 +970,15 @@ export class JobManager {
     }
   }
 
+  /** True when the job's role is configured readOnly; an unusable config means not read-only (callers fail closed). */
+  private isReadOnlyRole(role: string): boolean {
+    try {
+      return loadConfig(this.repoRoot).roles[role]?.readOnly === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Names of launch environment variables this process lacks for starting `job`. */
   private missingEnvFor(job: Job, cfg?: ReturnType<typeof loadConfig>): string[] {
     try {
@@ -1132,7 +1143,7 @@ export class JobManager {
         },
       };
     }
-    if (job.state === "cancelled") {
+    if (job.state === "cancelled" && !this.isReadOnlyRole(job.role)) {
       try {
         commitLeftovers(job.worktree);
       } catch (e) {
@@ -1375,8 +1386,7 @@ export class JobManager {
     const predicted = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
     const check = predicted ? { ...predicted, against: headSha(this.repoRoot).slice(0, 12) } : undefined;
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
-    let readOnly = false;
-    try { readOnly = loadConfig(this.repoRoot).roles[job.role]?.readOnly === true; } catch { /* no usable config */ }
+    const readOnly = this.isReadOnlyRole(job.role);
     // findings/findingsError are returned at the top level only, not duplicated inside job.
     const { findings: _findings, findingsError: _findingsError, ...jobWithoutFindings } = job;
     return {
@@ -1498,6 +1508,41 @@ export class JobManager {
       }
       const files = dirtyFiles(this.repoRoot, { untracked: false });
       if (files.length > 0) return { ok: false as const, reason: "DIRTY" as const, files };
+      if (this.isReadOnlyRole(job.role)) {
+        const ownBase = job.ownBase ?? job.baseRef;
+        const hasBranch = branchExists(this.repoRoot, job.branch);
+        let basedOn = false;
+        let own: string[] = [];
+        if (hasBranch) {
+          try {
+            execFileSync("git", ["merge-base", "--is-ancestor", ownBase, job.branch], {
+              cwd: this.repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+            });
+            basedOn = true;
+          } catch { /* branch rewritten or base unresolvable: treat as unexpected */ }
+          try { own = branchCommits(this.repoRoot, ownBase, job.branch); } catch { own = []; }
+        }
+        if (!hasBranch || !basedOn || own.length > 0) {
+          let changed: string[] = [];
+          if (hasBranch) {
+            try { changed = changedFiles(this.repoRoot, ownBase, job.branch); } catch { /* best effort */ }
+          }
+          const detail = !hasBranch
+            ? "its branch is missing"
+            : own.length > 0
+              ? `it has ${own.length} commit${own.length === 1 ? "" : "s"} of its own`
+              : "its branch was rewritten";
+          return {
+            ok: false as const,
+            reason: "UNEXPECTED_CHANGES" as const,
+            ...(changed.length > 0 ? { files: changed } : {}),
+            hint:
+              `Job '${id}' has a read-only role, but ${detail} since ` +
+              `${job.ownBase ? "ownBase" : "baseRef"} ${ownBase.slice(0, 12)}; nothing was merged. ` +
+              "Inspect the branch and reset it to the base if this was accidental.",
+          };
+        }
+      }
       if (opts.dryRun) {
         const check = predictMerge(this.repoRoot, job.branch);
         if (!check) {
@@ -1632,7 +1677,7 @@ export class JobManager {
       if (existsSync(wt)) this.dropWorktree(wt); // left over from a crashed run
       addDetachedWorktree(this.repoRoot, wt, commit);
       linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
-      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt));
+      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt, { helper: cfg.helper }));
     } catch (e) {
       record = {
         command: verify.command, ok: false,
@@ -1891,8 +1936,9 @@ export class JobManager {
         // (Skipped when the pid was recycled by an unrelated process.)
         try { process.kill(-job.pid!, "SIGTERM"); } catch { /* already gone */ }
       }
-      if (job.helperPid !== undefined && (runnerOk || job.pid === undefined) && pidAlive(job.helperPid)) {
-        // The helper is the leader of its own detached group; stop it even if the runner is slow to react.
+      if (job.helperPid !== undefined && isHelperPid(job.helperPid)) {
+        // The helper is the leader of its own detached group; stop it even if the runner is dead or
+        // its pid was recycled. The ps check guards against signalling an unrelated recycled pid.
         try { process.kill(-job.helperPid, "SIGTERM"); } catch {
           try { process.kill(job.helperPid, "SIGTERM"); } catch { /* already gone */ }
         }
