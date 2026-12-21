@@ -308,7 +308,7 @@ export function jobsDir(repoRoot: string): string {
 }
 
 /** Ids of jobs still expected by a queued or running dependent's `dependsOn`. */
-function protectedByDependentsOf(jobs: Job[]): Set<string> {
+export function protectedByDependentsOf(jobs: Job[]): Set<string> {
   const protectedByDependents = new Set<string>();
   for (const j of jobs) {
     if (j.state !== "queued" && j.state !== "running") continue;
@@ -434,13 +434,28 @@ export function isValidJobId(id: string): boolean {
   return JOB_ID_RE.test(id);
 }
 
-/** Guard against a tampered job.json pointing at paths or branches outside this job. */
-export function assertJobOwned(repoRoot: string, job: Job): void {
-  const expectedWorktree = resolve(repoRoot, ".harness", "worktrees", job.id);
-  if (!isValidJobId(job.id) || job.branch !== `harness/${job.id}` || resolve(job.worktree) !== expectedWorktree) {
+/**
+ * Guard against a tampered job.json pointing at paths or branches outside this job.
+ * When `expectedId` is given (the directory name under .harness/jobs), the record's id must match it too.
+ */
+export function assertJobOwned(repoRoot: string, job: Job, expectedId?: string): void {
+  const raw = job as unknown as { id?: unknown; branch?: unknown; worktree?: unknown } | null;
+  const rawId = raw?.id;
+  const rawBranch = raw?.branch;
+  const rawWorktree = raw?.worktree;
+  const id = typeof rawId === "string" ? rawId : undefined;
+  const label = id ?? String(rawId);
+  const idOk = id !== undefined && isValidJobId(id);
+  const dirOk = expectedId === undefined || (id !== undefined && id === expectedId);
+  const branchOk = id !== undefined && typeof rawBranch === "string" && rawBranch === `harness/${id}`;
+  const expectedWorktree = id !== undefined ? resolve(repoRoot, ".harness", "worktrees", id) : "";
+  const worktreeOk = id !== undefined && typeof rawWorktree === "string" && resolve(rawWorktree) === expectedWorktree;
+  if (!idOk || !dirOk || !branchOk || !worktreeOk) {
     throw new HarnessError(
       "BAD_JOB",
-      `Job record ${job.id} is an invalid job record: worktree or branch does not belong to this repo's .harness/worktrees/${job.id}.`,
+      `Job record ${label} is an invalid job record: its id, worktree or branch does not belong to this ` +
+        `job directory (.harness/jobs/${expectedId ?? label}; expected branch harness/${expectedId ?? label} and ` +
+        `worktree .harness/worktrees/${expectedId ?? label}).`,
     );
   }
 }
@@ -560,9 +575,12 @@ export class JobManager {
     const jobs: Job[] = [];
     for (const e of readdirSync(root, { withFileTypes: true })) {
       if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      if (!isValidJobId(e.name)) continue;
       try {
-        jobs.push(readJob(join(root, e.name)));
-      } catch { /* half-written or foreign dir */ }
+        const job = readJob(join(root, e.name));
+        assertJobOwned(this.repoRoot, job, e.name);
+        jobs.push(job);
+      } catch { /* half-written, foreign or tampered dir */ }
     }
     return jobs.sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -616,8 +634,13 @@ export class JobManager {
       ...(dependsOn.length > 0 && dependsOnMode === "merged" ? { dependsOnMode } : {}),
     };
     try {
-      mkdirSync(dir, { recursive: true });
-      writeJobFile(dir, job);
+      // Serialise with cleanCmd and the scheduler: a dependency can disappear while a dependent
+      // is being dispatched, and a new dependent must be visible before clean removes its dependency.
+      withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
+        if (dependsOn.length > 0) this.validateDependencies(i.dependsOn);
+        mkdirSync(dir, { recursive: true });
+        writeJobFile(dir, job);
+      });
     } catch (e) {
       // Nothing tracks this worktree without a job record, so roll it back instead of orphaning it.
       if (dependsOn.length === 0) {
@@ -627,7 +650,7 @@ export class JobManager {
       throw e;
     }
     this.tick();
-    const now = readJob(dir);
+    const now = this.get(id);
     let queuePosition: number | undefined;
     let blockedBy: string[] = [];
     if (now.state === "queued") {
@@ -684,7 +707,7 @@ export class JobManager {
       }
     });
     this.tick();
-    return { jobId: id, state: readJob(this.dir(id)).state };
+    return { jobId: id, state: this.get(id).state };
   }
 
   tick(): void {
@@ -708,35 +731,53 @@ export class JobManager {
 
     let running = 0;
     const queued: Job[] = [];
-    for (const job of this.listAll()) {
-      if (job.state === "running") {
-        const gone = job.pid !== undefined
-          ? !pidAlive(job.pid)
-          : Date.now() - Date.parse(job.startedAt ?? job.createdAt) > NO_PID_GRACE_MS;
-        if (gone) {
-          // The runner is gone, but its detached helper group may still be editing the worktree.
-          killOrphanedHelper(job.helperPid);
-          // Re-check under the job lock: the runner may have written its final state meanwhile.
-          let vanished = false;
-          const next = patchJob(this.dir(job.id), (j) => {
-            if (j.state !== "running") return null;
-            vanished = true;
-            return { state: "failed", error: "helper process vanished", endedAt: new Date().toISOString() };
-          });
-          if (vanished) notifyJob(this.repoRoot, next);
-        } else {
-          running++;
-        }
-      } else if (job.state === "queued") {
-        // A queued job waiting for keys this process lacks stays queued (the server starts it later).
-        if (this.missingEnvFor(job, cfg).length > 0) continue;
-        queued.push(job);
-      }
+    const all = this.listAll();
+    running = this.failVanishedRunning(all);
+    for (const job of all) {
+      if (job.state === "queued") queued.push(job);
     }
+    // Fail dependents of dead dependencies even when this process lacks keys or has no free slot.
+    this.failDeadDependencies(queued);
     for (const job of this.startable(queued)) {
+      if (job.state !== "queued") continue;
+      // A queued job waiting for keys this process lacks stays queued (the server starts it later).
+      if (this.missingEnvFor(job, cfg).length > 0) continue;
       if (running >= max) break;
       if (this.start(job)) running++;
     }
+  }
+
+  /**
+   * Mark running jobs whose runner vanished as failed (notifying once) and return how many are
+   * still running. Callers hold the jobs lock.
+   */
+  private failVanishedRunning(jobs: Job[]): number {
+    let running = 0;
+    for (const job of jobs) {
+      if (job.state !== "running") continue;
+      const gone = job.pid !== undefined
+        ? !pidAlive(job.pid)
+        : Date.now() - Date.parse(job.startedAt ?? job.createdAt) > NO_PID_GRACE_MS;
+      if (!gone) {
+        running++;
+        continue;
+      }
+      // The runner is gone, but its detached helper group may still be editing the worktree.
+      killOrphanedHelper(job.helperPid);
+      // Re-check under the job lock: the runner may have written its final state meanwhile.
+      let vanished = false;
+      const next = patchJob(this.dir(job.id), (j) => {
+        if (j.state !== "running") return null;
+        vanished = true;
+        return { state: "failed", error: "helper process vanished", endedAt: new Date().toISOString() };
+      });
+      if (!vanished) continue;
+      job.state = "failed";
+      job.error = next.error;
+      job.endedAt = next.endedAt;
+      notifyJob(this.repoRoot, next);
+    }
+    return running;
   }
 
   /** Check `dependsOnMode`: only valid with `dependsOn`, and only the two known values. Defaults to `done`. */
@@ -775,7 +816,7 @@ export class JobManager {
   private dependencyState(id: string): JobState | undefined {
     if (!isValidJobId(id)) return undefined;
     try {
-      return readJob(this.dir(id)).state;
+      return this.get(id).state;
     } catch {
       return undefined;
     }
@@ -783,6 +824,50 @@ export class JobManager {
 
   private waitsOnDependencies(job: Job): boolean {
     return job.state === "queued" && job.followUp !== true && (job.dependsOn?.length ?? 0) > 0;
+  }
+
+  private deadDependency(job: Job): { id: string; state: JobState | undefined } | undefined {
+    if (!this.waitsOnDependencies(job)) return undefined;
+    for (const id of job.dependsOn ?? []) {
+      const state = this.dependencyState(id);
+      if (state === undefined || state === "failed" || state === "cancelled") return { id, state };
+    }
+    return undefined;
+  }
+
+  /**
+   * Fail queued first-run jobs whose dependency failed, was cancelled or vanished, transitively.
+   * Callers hold the jobs lock. Each applied failure notifies exactly once; a healthy job stays queued.
+   */
+  private failDeadDependencies(jobs: Job[]): void {
+    const queued = jobs.filter((j) => j.state === "queued");
+    if (queued.length === 0) return;
+    const failed = new Set<string>();
+    for (;;) {
+      let changed = false;
+      for (const listed of queued) {
+        if (failed.has(listed.id)) continue;
+        const current = this.readOwnedJob(listed.id);
+        if (!current || current.state !== "queued" || !this.waitsOnDependencies(current)) continue;
+        const dead = this.deadDependency(current);
+        if (!dead) continue;
+        const error = `dependency ${dead.id} ${dead.state ?? "missing"}`;
+        let applied = false;
+        const next = patchJob(this.dir(current.id), (j) => {
+          if (j.state !== "queued") return null;
+          applied = true;
+          return { state: "failed", error, endedAt: new Date().toISOString() };
+        });
+        if (!applied) continue;
+        failed.add(listed.id);
+        listed.state = "failed";
+        listed.error = next.error;
+        listed.endedAt = next.endedAt;
+        notifyJob(this.repoRoot, next);
+        changed = true;
+      }
+      if (!changed) break;
+    }
   }
 
   /**
@@ -802,29 +887,30 @@ export class JobManager {
 
   /**
    * The queued jobs that may start now, in order. A job waiting on dependencies is skipped (and so
-   * takes no slot); one whose dependency failed, was cancelled or vanished is failed here instead.
+   * takes no slot); dead dependencies have already been propagated by failDeadDependencies.
    */
   private startable(queued: Job[]): Job[] {
     const ready: Job[] = [];
     for (const job of queued) {
+      if (job.state !== "queued") continue;
       if (!this.waitsOnDependencies(job)) { ready.push(job); continue; }
-      const dead = job.dependsOn!
-        .map((id) => ({ id, state: this.dependencyState(id) }))
-        .find((d) => d.state === undefined || d.state === "failed" || d.state === "cancelled");
-      if (dead) {
-        patchJob(this.dir(job.id), (j) =>
-          j.state === "queued"
-            ? { state: "failed", error: `dependency ${dead.id} ${dead.state ?? "missing"}`, endedAt: new Date().toISOString() }
-            : null);
-      } else if (this.blockedBy(job).length === 0) {
-        ready.push(job);
-      }
+      if (this.blockedBy(job).length === 0) ready.push(job);
     }
     return ready;
   }
 
   private start(job: Job, opts: { noTick?: boolean } = {}): boolean {
+    if (!isValidJobId(job.id)) return false;
     const dir = this.dir(job.id);
+    let current: Job;
+    try {
+      current = readJob(dir);
+      assertJobOwned(this.repoRoot, current, job.id);
+    } catch {
+      return false;
+    }
+    if (current.state !== "queued") return false;
+    job = current;
     const failStart = (error: string): false => {
       let applied = false;
       const next = patchJob(dir, (j) => {
@@ -852,7 +938,13 @@ export class JobManager {
         }
       }
     }
-    patchJob(dir, () => ({ state: "running", startedAt: new Date().toISOString() }));
+    let started = false;
+    patchJob(dir, (j) => {
+      if (j.state !== "queued") return null;
+      started = true;
+      return { state: "running", startedAt: new Date().toISOString() };
+    });
+    if (!started) return false;
     try {
       const child = spawn(process.execPath, [this.runnerPath, dir], {
         detached: true,
@@ -865,7 +957,13 @@ export class JobManager {
       patchJob(dir, () => ({ pid: child.pid }));
       return true;
     } catch (e) {
-      patchJob(dir, () => ({ state: "failed", error: `could not start runner: ${(e as Error).message}`, endedAt: new Date().toISOString() }));
+      let applied = false;
+      const next = patchJob(dir, (j) => {
+        if (j.state !== "running") return null;
+        applied = true;
+        return { state: "failed", error: `could not start runner: ${(e as Error).message}`, endedAt: new Date().toISOString() };
+      });
+      if (applied) notifyJob(this.repoRoot, next);
       return false;
     }
   }
@@ -883,19 +981,20 @@ export class JobManager {
 
   private missingFor(id: string): string[] {
     try {
-      return this.missingEnvFor(readJob(this.dir(id)));
+      return this.missingEnvFor(this.get(id));
     } catch {
       return [];
     }
   }
 
   private stateOf(id: string): JobState {
-    return readJob(this.dir(id)).state;
+    return this.get(id).state;
   }
 
   /**
    * Start only queued job `id` if a slot is free and this process has the keys it needs.
    * Never starts other queued jobs; children get HARNESS_NO_TICK=1 so they also start only themselves.
+   * Dead-dependency failures are still propagated to queued dependents without consuming a slot.
    */
   startIfFree(id: string): boolean {
     if (!isValidJobId(id)) return false;
@@ -904,6 +1003,8 @@ export class JobManager {
       let max = 3;
       let cfg: ReturnType<typeof loadConfig> | undefined;
       try { cfg = loadConfig(this.repoRoot); max = cfg.maxParallel; } catch { /* keep default */ }
+      this.failVanishedRunning(this.listAll());
+      this.failDeadDependencies(this.listAll());
       let running = 0;
       let target: Job | undefined;
       for (const job of this.listAll()) {
@@ -916,7 +1017,8 @@ export class JobManager {
           target = job;
         }
       }
-      if (!target || running >= max) return false;
+      if (!target) return false;
+      if (running >= max) return false;
       if (this.missingEnvFor(target, cfg).length > 0) return false;
       if (this.waitsOnDependencies(target) && this.blockedBy(target).length > 0) return false;
       return this.start(target, { noTick: true });
@@ -1194,8 +1296,17 @@ export class JobManager {
       throw new HarnessError("NO_SUCH_JOB", `No job '${id}'.`);
     }
     const job = readJob(dir);
-    assertJobOwned(this.repoRoot, job);
+    assertJobOwned(this.repoRoot, job, id);
     return job;
+  }
+
+  /** Validated read of `id`'s record, or undefined when it is missing, unreadable or tampered. */
+  private readOwnedJob(id: string): Job | undefined {
+    try {
+      return this.get(id);
+    } catch {
+      return undefined;
+    }
   }
 
   async wait(
@@ -1325,7 +1436,7 @@ export class JobManager {
       if (out.length >= MAX_OVERLAP_JOBS) break;
       if (other.id === job.id || (other.state !== "done" && other.state !== "running")) continue;
       try {
-        assertJobOwned(this.repoRoot, other);
+        assertJobOwned(this.repoRoot, other, other.id);
         const base = this.effectiveBase(other);
         if (!branchExists(this.repoRoot, other.branch)) continue;
         const files = changedFiles(this.repoRoot, base, other.branch).filter((f) => mine.has(f));
@@ -1428,11 +1539,11 @@ export class JobManager {
       }
       // Pre-merge gate: verify the predicted merge result and refuse, merging nothing, if it fails.
       // A conflicting (or unpredictable) merge skips the gate: the real merge below reports CONFLICT as always.
-      let gateCfg: ReturnType<typeof loadConfig> | undefined;
-      try { gateCfg = loadConfig(this.repoRoot); } catch { /* verification is skipped without a usable config */ }
+      // Fail closed when the config is missing or unreadable: we cannot know whether verification is required.
+      const gateCfg = loadConfig(this.repoRoot);
       let predicted: string | undefined;
       let preVerification: VerificationRecord | undefined;
-      if (gateCfg?.verify?.preMerge) {
+      if (gateCfg.verify?.preMerge) {
         predicted = predictMergeCommit(this.repoRoot, job.branch);
         if (predicted) {
           preVerification = await this.verifyCommit(job, predicted, gateCfg);
@@ -1479,7 +1590,7 @@ export class JobManager {
         ...(reuse ? { mergeVerification: preVerification } : {}),
       }));
       const alsoMerged = await this.closeContained();
-      const verification = reuse ? preVerification : await this.verifyMerged(job, r.commit);
+      const verification = reuse ? preVerification : await this.verifyMerged(job, r.commit, gateCfg);
       return {
         ok: true as const, merged: true as const, commit: r.commit,
         ...(alsoMerged.length > 0 ? { alsoMerged } : {}),
@@ -1499,13 +1610,11 @@ export class JobManager {
    * (.harness/worktrees/verify-<id>; links applied, setup not run), which is always removed again.
    * Never throws: the merge has already happened, so problems become a failed record.
    */
-  private async verifyMerged(job: Job, commit: string): Promise<VerificationRecord | undefined> {
-    let cfg;
-    try {
-      cfg = loadConfig(this.repoRoot);
-    } catch {
-      return undefined;
-    }
+  private async verifyMerged(
+    job: Job,
+    commit: string,
+    cfg: ReturnType<typeof loadConfig>,
+  ): Promise<VerificationRecord | undefined> {
     if (!cfg.verify || !cfg.verify.postMerge) return undefined;
     const record = await this.verifyCommit(job, commit, cfg);
     try {
@@ -1713,12 +1822,15 @@ export class JobManager {
         const ended = listed.endedAt ? Date.parse(listed.endedAt) : NaN;
         if (!Number.isFinite(ended) || ended >= cutoff) continue;
         try {
-          assertJobOwned(this.repoRoot, listed);
+          assertJobOwned(this.repoRoot, listed, listed.id);
         } catch { continue; }
         const dir = this.dir(listed.id);
         // Re-read under the merge lock: followUp/revert decide under the same lock, so this sees their result.
         let job: Job | undefined;
-        try { job = readJob(dir); } catch { continue; }
+        try {
+          job = readJob(dir);
+          assertJobOwned(this.repoRoot, job, listed.id);
+        } catch { continue; }
         if (!job) continue;
         if (job.state !== "merged" && job.state !== "cancelled" && job.state !== "failed") continue;
         if (protectedByDependents.has(job.id)) continue;
@@ -1730,16 +1842,37 @@ export class JobManager {
           } catch { continue; }
         }
         await runTeardown(this.repoRoot, dir, job.worktree);
-        // dispatch does not take the merge lock: a dependent may have been queued while teardown ran.
-        if (protectedByDependentsOf(this.listAll()).has(job.id)) continue;
-        if (existsSync(job.worktree)) {
-          try { removeWorktree(this.repoRoot, job.worktree); } catch { continue; }
-        }
-        if (branchExists(this.repoRoot, job.branch)) {
-          try { deleteBranch(this.repoRoot, job.branch); } catch { continue; }
-        }
-        rmSync(dir, { recursive: true, force: true });
-        summary.removedJobs.push(job.id);
+        // Recheck and remove under the jobs lock (never across the awaited teardown): dispatch writes
+        // dependents under it, so a dependent queued during teardown is seen before anything is deleted.
+        const removed = await withLock(join(jobsDir(this.repoRoot), ".lock"), () => {
+          if (protectedByDependentsOf(this.listAll()).has(job.id)) return false;
+          let fresh: Job;
+          try {
+            fresh = readJob(dir);
+            assertJobOwned(this.repoRoot, fresh, job.id);
+          } catch {
+            return false;
+          }
+          if (fresh.state !== "merged" && fresh.state !== "cancelled" && fresh.state !== "failed") return false;
+          const freshEnded = fresh.endedAt ? Date.parse(fresh.endedAt) : NaN;
+          if (!Number.isFinite(freshEnded) || freshEnded >= cutoff) return false;
+          if (fresh.state !== "merged" && existsSync(fresh.worktree)) {
+            try {
+              if (dirtyFiles(fresh.worktree, { untracked: true }).length > 0) return false;
+            } catch {
+              return false;
+            }
+          }
+          if (existsSync(fresh.worktree)) {
+            try { removeWorktree(this.repoRoot, fresh.worktree); } catch { return false; }
+          }
+          if (branchExists(this.repoRoot, fresh.branch)) {
+            try { deleteBranch(this.repoRoot, fresh.branch); } catch { return false; }
+          }
+          rmSync(dir, { recursive: true, force: true });
+          return true;
+        });
+        if (removed) summary.removedJobs.push(job.id);
       }
       try { pruneWorktrees(this.repoRoot); } catch { /* ignore */ }
     } finally {
@@ -1764,10 +1897,14 @@ export class JobManager {
           try { process.kill(job.helperPid, "SIGTERM"); } catch { /* already gone */ }
         }
       }
-      return patchJob(this.dir(id), (j) =>
-        j.state === "queued" || j.state === "running"
-          ? { state: "cancelled", endedAt: new Date().toISOString() }
-          : null);
+      let changed = false;
+      const next = patchJob(this.dir(id), (j) => {
+        if (j.state !== "queued" && j.state !== "running") return null;
+        changed = true;
+        return { state: "cancelled", endedAt: new Date().toISOString() };
+      });
+      if (changed) this.failDeadDependencies(this.listAll());
+      return next;
     });
   }
 }
