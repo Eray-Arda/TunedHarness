@@ -3,9 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { probeServer } from "../src/helper-mcp/probe.js";
+import { ProbeStdioTransport } from "../src/helper-mcp/probe-transport.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-mcp-server.mjs");
+const WRAPPER = join(ROOT, "tests", "fixtures", "wrapper-mcp-server.mjs");
 
 let dirs: string[] = [];
 
@@ -35,6 +37,30 @@ async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
     await new Promise((done) => setTimeout(done, 20));
   }
   return check();
+}
+
+function readPids(path: string): { wrapper: number; child: number } {
+  const pids = JSON.parse(readFileSync(path, "utf8")) as { wrapper: number; child: number };
+  expect(pids.wrapper).toBeGreaterThan(0);
+  expect(pids.child).toBeGreaterThan(0);
+  expect(pids.child).not.toBe(pids.wrapper);
+  return pids;
+}
+
+async function expectTreeDead(pids: { wrapper: number; child: number }, ms = 1500): Promise<void> {
+  const all = [pids.wrapper, pids.child];
+  try {
+    expect(await waitFor(() => all.every((pid) => !alive(pid)), ms)).toBe(true);
+  } finally {
+    // Never leave a stray fixture process behind if the assertion failed.
+    for (const pid of all) {
+      if (alive(pid)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch { /* ignore */ }
+      }
+    }
+  }
 }
 
 describe("probeServer", () => {
@@ -155,6 +181,170 @@ describe("probeServer", () => {
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     expect(pid).toBeGreaterThan(0);
     expect(await waitFor(() => !alive(pid), 500)).toBe(true);
+  });
+
+  it("kills a non-exec wrapper and its grandchild on timeout", async () => {
+    const dir = tmp();
+    const pidFile = join(dir, "pids.json");
+    const started = Date.now();
+    const r = await probeServer(
+      {
+        command: process.execPath,
+        args: [WRAPPER],
+        env: ["WRAPPER_PID_FILE", "FAKE_MCP_START_DELAY_MS", "FAKE_MCP_KEEPALIVE_MS"],
+      },
+      {
+        WRAPPER_PID_FILE: pidFile,
+        FAKE_MCP_START_DELAY_MS: "10000",
+        FAKE_MCP_KEEPALIVE_MS: "60000",
+      },
+      { timeoutMs: 1000 },
+    );
+    const elapsed = Date.now() - started;
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("timeout");
+      expect(r.message).toContain("timed out");
+    }
+    expect(elapsed).toBeLessThan(3500);
+    await expectTreeDead(readPids(pidFile));
+  });
+
+  it("kills a non-exec wrapper and its grandchild after a successful probe", async () => {
+    const dir = tmp();
+    const pidFile = join(dir, "pids.json");
+    const r = await probeServer(
+      {
+        command: process.execPath,
+        args: [WRAPPER],
+        env: ["WRAPPER_PID_FILE", "FAKE_MCP_KEEPALIVE_MS"],
+      },
+      { WRAPPER_PID_FILE: pidFile, FAKE_MCP_KEEPALIVE_MS: "60000" },
+    );
+    expect(r.ok).toBe(true);
+    await expectTreeDead(readPids(pidFile));
+  });
+
+  it("kills a non-exec wrapper and its grandchild after a failed probe", async () => {
+    const dir = tmp();
+    const pidFile = join(dir, "pids.json");
+    const marker = join(dir, "fail-once");
+    const r = await probeServer(
+      {
+        command: process.execPath,
+        args: [WRAPPER],
+        env: ["WRAPPER_PID_FILE", "FAKE_MCP_FAIL_LIST_ONCE", "FAKE_MCP_KEEPALIVE_MS"],
+      },
+      {
+        WRAPPER_PID_FILE: pidFile,
+        FAKE_MCP_FAIL_LIST_ONCE: marker,
+        FAKE_MCP_KEEPALIVE_MS: "60000",
+      },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.stage).toBe("listTools");
+    await expectTreeDead(readPids(pidFile));
+  });
+
+  it("escalates from TERM to KILL within a bound for a tree that ignores SIGTERM", async () => {
+    const dir = tmp();
+    const pidFile = join(dir, "pids.json");
+    const started = Date.now();
+    const r = await probeServer(
+      {
+        command: process.execPath,
+        args: [WRAPPER],
+        env: [
+          "WRAPPER_PID_FILE",
+          "WRAPPER_IGNORE_TERM",
+          "FAKE_MCP_IGNORE_TERM",
+          "FAKE_MCP_START_DELAY_MS",
+        ],
+      },
+      {
+        WRAPPER_PID_FILE: pidFile,
+        WRAPPER_IGNORE_TERM: "1",
+        FAKE_MCP_IGNORE_TERM: "1",
+        FAKE_MCP_START_DELAY_MS: "10000",
+      },
+      { timeoutMs: 1000 },
+    );
+    const elapsed = Date.now() - started;
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.stage).toBe("timeout");
+    expect(elapsed).toBeLessThan(3500);
+    await expectTreeDead(readPids(pidFile));
+  });
+
+  it("reports an oversized stdout stream as a transport error instead of throwing", async () => {
+    const transport = new ProbeStdioTransport({
+      command: process.execPath,
+      args: [
+        "-e",
+        'process.stdout.write("x".repeat(2048)); setInterval(() => {}, 60000);',
+      ],
+      env: {},
+      maxBufferSize: 512,
+    });
+    let error: Error | undefined;
+    let closes = 0;
+    transport.onerror = (e) => {
+      error ??= e;
+      void transport.close();
+    };
+    transport.onclose = () => {
+      closes += 1;
+    };
+    try {
+      await transport.start();
+      const deadline = Date.now() + 2000;
+      while (!error && Date.now() < deadline) await new Promise((done) => setTimeout(done, 20));
+      expect(error?.message).toContain("ReadBuffer");
+      await transport.close();
+      expect(closes).toBe(1);
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it("closes idempotently, notifies onclose once, and rejects sends after close", async () => {
+    const transport = new ProbeStdioTransport({
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 60000);"],
+      env: {},
+    });
+    let closes = 0;
+    transport.onclose = () => {
+      closes += 1;
+    };
+    try {
+      await transport.start();
+      expect(transport.pid).toBeGreaterThan(0);
+      await transport.close();
+      await transport.close();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(closes).toBe(1);
+      await expect(
+        transport.send({ jsonrpc: "2.0", id: 1, method: "ping" } as never),
+      ).rejects.toThrow("Not connected");
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it("notifies onclose once when the transport never spawned a child", async () => {
+    const transport = new ProbeStdioTransport({
+      command: "harness-mcp-probe-no-such-command-xyz",
+      env: {},
+    });
+    let closes = 0;
+    transport.onclose = () => {
+      closes += 1;
+    };
+    await expect(transport.start()).rejects.toThrow();
+    await transport.close();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(closes).toBe(1);
   });
 
   it("redacts configured key values from tool names and descriptions on success", async () => {

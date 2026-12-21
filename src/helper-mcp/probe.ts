@@ -1,16 +1,12 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  getDefaultEnvironment,
-  StdioClientTransport,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
+import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Readable } from "node:stream";
+import { ProbeStdioTransport } from "./probe-transport.js";
 import { redactEnvValues } from "./redact.js";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_LIMIT = 2000;
 const CLOSE_WAIT_MS = 300;
-const TERM_WAIT_MS = 200;
-const KILL_WAIT_MS = 300;
 const STDERR_DRAIN_MS = 250;
 
 export type ProbeResult =
@@ -22,8 +18,6 @@ export type ProbeResult =
       stderrTail: string;
       missing?: string[];
     };
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -37,20 +31,6 @@ function buildChildEnv(entry: { env?: string[] }, env: NodeJS.ProcessEnv): Recor
     if (value !== undefined && value !== "") out[name] = value;
   }
   return out;
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-async function waitGone(pid: number, ms: number): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (isAlive(pid) && Date.now() < deadline) await sleep(20);
 }
 
 async function bounded(promise: Promise<void>, ms: number): Promise<void> {
@@ -138,11 +118,10 @@ async function runProbeServer(
     };
   }
 
-  const transport = new StdioClientTransport({
+  const transport = new ProbeStdioTransport({
     command: entry.command,
     args: entry.args ?? [],
     env: buildChildEnv(entry, env),
-    stderr: "pipe",
   });
   const client = new Client({ name: "harness-mcp-probe", version: "0.1.0" });
 
@@ -162,7 +141,7 @@ async function runProbeServer(
     stream.on("data", (chunk: Buffer | string) => appendStderr(chunk));
     stream.on("error", () => { /* ignore stderr stream errors */ });
   };
-  // With stderr: "pipe" the SDK exposes its stream as soon as the transport exists.
+  // The probe transport exposes its stderr stream as soon as it is constructed.
   attachStderr();
 
   let pid: number | null = null;
@@ -205,29 +184,18 @@ async function runProbeServer(
   const cleanup = (): Promise<void> => {
     if (!cleanupPromise) {
       cleanupPromise = (async () => {
+        // Closing the client normally closes the transport too; bound that protocol
+        // close, then always close the transport so the whole process group is terminated
+        // even if the client close stalls or never started.
         const closeWork = (async () => {
           try {
             await client.close();
           } catch { /* ignore */ }
-          try {
-            await transport.close();
-          } catch { /* ignore */ }
         })();
         await bounded(closeWork, CLOSE_WAIT_MS);
-        if (pid !== null) {
-          if (isAlive(pid)) {
-            try {
-              process.kill(pid, "SIGTERM");
-            } catch { /* ignore */ }
-            await waitGone(pid, TERM_WAIT_MS);
-          }
-          if (isAlive(pid)) {
-            try {
-              process.kill(pid, "SIGKILL");
-            } catch { /* ignore */ }
-            await waitGone(pid, KILL_WAIT_MS);
-          }
-        }
+        try {
+          await transport.close();
+        } catch { /* ignore */ }
       })();
     }
     return cleanupPromise;
