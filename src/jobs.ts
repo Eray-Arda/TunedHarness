@@ -578,14 +578,15 @@ export class JobManager {
     const cfg = loadConfig(this.repoRoot);
     const { profileName, profile } = resolveRole(cfg, i.role);
     const effort = resolveEffort(cfg.roles[i.role], profile, i.effort);
-    // Fail fast on a missing token, before any worktree exists. The launch itself is discarded:
-    // the runner rebuilds it from its own inherited environment, so no token touches disk.
+    // Fail fast on a missing token, before any worktree exists. Nothing is written: the runner
+    // rebuilds and owns the per-launch runtime config from its own inherited environment.
     buildHelperLaunch({
       profileName, profile, worktree: this.repoRoot, prompt: i.task, role: i.role, env: launchEnv(cfg.helper),
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
       findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
       effort,
+      validateOnly: true,
     });
 
     const dependsOnMode = this.validateDependsOnMode(i.dependsOnMode, i.dependsOn);
@@ -666,6 +667,7 @@ export class JobManager {
             roleInstructions: cfg.roles[job.role].instructions,
             effort: resolveEffort(cfg.roles[job.role], profile, effort ?? job.effort),
             resumeSessionId: job.sessionId,
+            validateOnly: true,
           });
         },
       });

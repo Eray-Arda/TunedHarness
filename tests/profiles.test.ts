@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { buildHelperLaunch, HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
 import { harnessHome } from "../src/paths.js";
 import { HarnessError } from "../src/errors.js";
@@ -16,7 +16,11 @@ function build(
   env: Record<string, string>,
   prompt = "do it",
   name = "p1",
-  extra: { helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string; resumeSessionId?: string; effort?: any } = {},
+  extra: {
+    helper?: any; readOnly?: boolean; gitCommonDir?: string; roleInstructions?: string;
+    resumeSessionId?: string; effort?: any; role?: string; worktree?: string;
+    validateOnly?: boolean; configRoot?: string;
+  } = {},
 ) {
   return buildHelperLaunch({
     profileName: name,
@@ -62,7 +66,8 @@ describe("buildHelperLaunch", () => {
     expect(l.env.HARNESS_WORKTREE).toBe("/wt/a b");
     expect(l.env.ANTHROPIC_BASE_URL).toBe(GO);
     const s = settingsOf(l);
-    expect(s.file).toBe(join(home, "profiles", "p1.json"));
+    expect(s.file.startsWith(join(home, "profiles") + sep)).toBe(true);
+    expect(basename(s.file)).toBe("p1.json");
     expect(s.json.env.ANTHROPIC_BASE_URL).toBe(GO);
     expect(s.json.env.ANTHROPIC_SMALL_FAST_MODEL).toBe("glm-5.3");
     expect(s.json.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("glm-5.3");
@@ -99,8 +104,9 @@ describe("buildHelperLaunch", () => {
     expect(l.args[0]).toBe("-p");
     expect(l.args.slice(0, 4)).toEqual(["-p", "--input-format", "stream-json", "--replay-user-messages"]);
     expect(l.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
+    const settingsFile = settingsOf(l).file;
     expect(l.args.slice(4, 13)).toEqual([
-      "--settings", join(home, "profiles", "p1.json"), "--model", "glm-5.3",
+      "--settings", settingsFile, "--model", "glm-5.3",
       "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
     ]);
     expect(l.args).not.toContain(l.prompt);
@@ -171,11 +177,14 @@ describe("buildHelperLaunch", () => {
     expect(l.args[l.args.indexOf("--effort") + 1]).toBe("max");
   });
 
-  it("settings file is written atomically (no temp leftovers) with identical content on rewrite", () => {
+  it("settings file is unique per launch with identical content and no temp leftovers", () => {
     const a = settingsOf(build(goProfile, { OPENCODE_API_KEY: "k" }));
     const b = settingsOf(build(goProfile, { OPENCODE_API_KEY: "k" }));
+    expect(b.file).not.toBe(a.file);
     expect(b.text).toBe(a.text);
-    expect(readdirSync(join(home, "profiles"))).toEqual(["p1.json"]);
+    expect(readdirSync(dirname(a.file))).toEqual(["p1.json"]);
+    expect(readdirSync(dirname(b.file))).toEqual(["p1.json"]);
+    expect(readdirSync(dirname(a.file)).some((f) => f.endsWith(".tmp"))).toBe(false);
   });
 
   it("custom: baseUrl and tokenEnv", () => {
@@ -368,5 +377,132 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, nasty);
     expect(l.prompt).toBe(HELPER_PREAMBLE + "\n\n" + nasty);
     expect(l.args).not.toContain(nasty);
+  });
+
+  it("same profile across worktrees, roles and repositories keeps each launch's settings intact", () => {
+    const helperA = {
+      timeoutMinutes: 30, stallMinutes: 15, allowedDomains: ["one.example"], web: true,
+      allowLocalBinding: true, mcpServers: {},
+    };
+    const helperB = {
+      timeoutMinutes: 30, stallMinutes: 15, allowedDomains: ["two.example"], web: false,
+      allowLocalBinding: false, mcpServers: {},
+    };
+    const first = build(goProfile, { OPENCODE_API_KEY: "k" }, "first", "shared", {
+      worktree: "/wt/one", role: "reviewer", readOnly: true, gitCommonDir: "/repo-one/.git", helper: helperA,
+    });
+    const firstSettings = settingsOf(first);
+    const firstDeny = firstSettings.json.sandbox.filesystem.denyWrite;
+
+    const second = build(goProfile, { OPENCODE_API_KEY: "k" }, "second", "shared", {
+      worktree: "/wt/two", role: "coder", readOnly: false, gitCommonDir: "/repo-two/.git", helper: helperB,
+    });
+    const secondSettings = settingsOf(second);
+    expect(secondSettings.file).not.toBe(firstSettings.file);
+    expect(firstSettings.file.startsWith(join(home, "profiles") + sep)).toBe(true);
+    expect(secondSettings.file.startsWith(join(home, "profiles") + sep)).toBe(true);
+
+    // The first launch's settings are unchanged after the second launch with the same profile name.
+    expect(settingsOf(first).text).toBe(firstSettings.text);
+    expect(settingsOf(first).json.sandbox.filesystem.denyWrite).toEqual(firstDeny);
+    expect(firstDeny).toEqual([
+      "/repo-one/.git/hooks", "/repo-one/.git/config", "/repo-one/.git/info/exclude", "/wt/one",
+    ]);
+    expect(firstSettings.json.sandbox.network).toEqual({
+      allowedDomains: ["one.example"], strictAllowlist: true, allowLocalBinding: true,
+    });
+    expect(secondSettings.json.sandbox.filesystem.denyWrite).toEqual([
+      "/repo-two/.git/hooks", "/repo-two/.git/config", "/repo-two/.git/info/exclude",
+    ]);
+    expect(secondSettings.json.sandbox.network).toEqual({
+      allowedDomains: ["two.example"], strictAllowlist: true,
+    });
+  });
+
+  it("MCP config and cache-proxy config are isolated per launch", () => {
+    const cacheA = { ttlHours: 168, tools: {}, ignoreCaseArgs: ["query"] };
+    const cacheB = { ttlHours: 24, tools: { search: 1 }, ignoreCaseArgs: [] };
+    const helperA = {
+      timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false,
+      mcpServers: {
+        brave: {
+          command: "npx", args: ["server", "--a"], env: ["BRAVE_API_KEY"], cache: cacheA,
+        },
+      },
+    };
+    const helperB = {
+      timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false,
+      mcpServers: {
+        brave: {
+          command: "npx", args: ["server", "--b"], env: ["BRAVE_API_KEY"], cache: cacheB,
+        },
+      },
+    };
+    const first = build(goProfile, { OPENCODE_API_KEY: "k", BRAVE_API_KEY: "key-one" }, "first", "p1", {
+      worktree: "/wt/one", helper: helperA,
+    });
+    const firstMcpFile = first.args[first.args.indexOf("--mcp-config") + 1];
+    const firstMcpText = readFileSync(firstMcpFile, "utf8");
+    const firstMcp = JSON.parse(firstMcpText);
+    const firstProxyFile = firstMcp.mcpServers.brave.args[2];
+    const firstProxyText = readFileSync(firstProxyFile, "utf8");
+
+    const second = build(goProfile, { OPENCODE_API_KEY: "k", BRAVE_API_KEY: "key-two" }, "second", "p1", {
+      worktree: "/wt/two", helper: helperB,
+    });
+    const secondMcpFile = second.args[second.args.indexOf("--mcp-config") + 1];
+    const secondMcp = JSON.parse(readFileSync(secondMcpFile, "utf8"));
+    const secondProxyFile = secondMcp.mcpServers.brave.args[2];
+    expect(secondMcpFile).not.toBe(firstMcpFile);
+    expect(secondProxyFile).not.toBe(firstProxyFile);
+    expect(readFileSync(firstMcpFile, "utf8")).toBe(firstMcpText);
+    expect(readFileSync(firstProxyFile, "utf8")).toBe(firstProxyText);
+    expect(JSON.parse(firstProxyText).cache).toEqual(cacheA);
+    expect(JSON.parse(readFileSync(secondProxyFile, "utf8")).cache).toEqual(cacheB);
+    expect(firstMcpText).not.toContain("key-one");
+    expect(readFileSync(secondMcpFile, "utf8")).not.toContain("key-two");
+  });
+
+  it("validation launches write nothing and leave earlier runtime settings intact", () => {
+    const runtime = build(goProfile, { OPENCODE_API_KEY: "k" }, "run", "p1", {
+      worktree: "/wt/one", readOnly: true, gitCommonDir: "/repo/.git",
+    });
+    const runtimeSettings = settingsOf(runtime);
+    const runsDir = dirname(dirname(runtimeSettings.file));
+    const beforeDirs = readdirSync(runsDir).sort();
+
+    const validation = build(goProfile, { OPENCODE_API_KEY: "k" }, "validate", "p1", {
+      worktree: "/wt/two", readOnly: false, validateOnly: true,
+    });
+    expect(validation.configDir).toBeUndefined();
+    expect(validation.args).toEqual([]);
+    expect(readdirSync(runsDir).sort()).toEqual(beforeDirs);
+    expect(settingsOf(runtime).text).toBe(runtimeSettings.text);
+    expect(existsSync(join(home, "claude-home", "p1"))).toBe(true);
+
+    expect(() => build(goProfile, {}, "validate", "p1", { validateOnly: true })).toThrow(/OPENCODE_API_KEY/);
+  });
+
+  it("unsafe profile, role and MCP server names cannot escape the runtime config directory", () => {
+    const helper = {
+      timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false,
+      mcpServers: {
+        "../srv": {
+          command: "npx", env: ["BRAVE_API_KEY"], cache: { ttlHours: 1, tools: {}, ignoreCaseArgs: [] },
+        },
+      },
+    };
+    const l = build(goProfile, { OPENCODE_API_KEY: "k", BRAVE_API_KEY: "key" }, "x", "../escape", {
+      role: "../../role", worktree: "/wt", helper,
+    });
+    const profilesRoot = resolve(home, "profiles");
+    const settings = settingsOf(l);
+    const mcpFile = l.args[l.args.indexOf("--mcp-config") + 1];
+    const proxyFile = JSON.parse(readFileSync(mcpFile, "utf8")).mcpServers["../srv"].args[2];
+    for (const file of [settings.file, mcpFile, proxyFile]) {
+      expect(resolve(file).startsWith(profilesRoot + sep)).toBe(true);
+    }
+    expect(existsSync(resolve(home, "escape.json"))).toBe(false);
+    expect(resolve(l.env.CLAUDE_CONFIG_DIR).startsWith(resolve(home, "claude-home") + sep)).toBe(true);
   });
 });

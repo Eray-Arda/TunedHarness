@@ -1,5 +1,6 @@
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
@@ -13,6 +14,8 @@ export interface HelperLaunch {
   prompt: string;
   /** The COMPLETE environment for the child process. */
   env: Record<string, string>;
+  /** Unique runtime config directory holding this launch's settings/MCP files; remove after the helper exits. */
+  configDir?: string;
 }
 
 const HELPER_IDENTITY = [
@@ -69,6 +72,43 @@ function mcpCacheScriptPath(): string {
   return fileURLToPath(new URL("./mcp-cache.js", import.meta.url));
 }
 
+/** Safe filename component for user-controlled profile/role/server names; preserves ordinary names. */
+function safePathSegment(value: string, fallback: string): string {
+  if (value !== "." && value !== ".." && /^[A-Za-z0-9._-]{1,64}$/.test(value)) return value;
+  const cleaned = value.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+  const hash = createHash("sha256").update(value).digest("hex").slice(0, 8);
+  return `${cleaned || fallback}-${hash}`;
+}
+
+/** Create a fresh, private directory for one launch's runtime configuration. */
+function createLaunchConfigDir(root: string, profileName: string): string {
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const prefix = safePathSegment(profileName, "profile");
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const dir = join(root, `${prefix}-${randomBytes(12).toString("hex")}`);
+    try {
+      mkdirSync(dir, { mode: 0o700 });
+      return dir;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+  }
+  throw new HarnessError("CONFIG_FAILED", "Could not create a unique runtime config directory.");
+}
+
+/** Write a runtime config file once, readable only by the current user (no secrets are ever placed in it). */
+function writeLaunchJson(file: string, value: unknown): void {
+  writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+}
+
+/** Remove a launch's runtime config directory after its helper has exited. Best effort. */
+export function removeHelperLaunchConfig(launch: Pick<HelperLaunch, "configDir">): void {
+  const dir = launch.configDir;
+  if (!dir) return;
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  try { rmdirSync(dirname(dir)); } catch { /* parent not empty or already gone */ }
+}
+
 /** Names of environment variables this profile and helper config need but `env` lacks. */
 export function missingLaunchEnv(
   profile: Profile,
@@ -110,6 +150,10 @@ export function buildHelperLaunch(input: {
   effort: Effort;
   /** Resume this Claude Code session instead of starting a fresh one. */
   resumeSessionId?: string;
+  /** Validate environment/token requirements only; write no runtime config files. */
+  validateOnly?: boolean;
+  /** Parent directory for this launch's unique runtime config directory. Defaults to $HARNESS_HOME/profiles/runs. */
+  configRoot?: string;
 }): HelperLaunch {
   const { profileName, profile, worktree, prompt, role } = input;
   const helper = input.helper ?? { allowedDomains: [], web: false, timeoutMinutes: 0, stallMinutes: 0, allowLocalBinding: false, mcpServers: {} };
@@ -137,6 +181,7 @@ export function buildHelperLaunch(input: {
   env.HARNESS_WORKTREE = worktree;
 
   let baseUrl: string | undefined;
+  let authToken: string | undefined;
   if (profile.backend !== "anthropic") {
     const tokenVar = profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv!;
     const token = input.env[tokenVar];
@@ -147,11 +192,20 @@ export function buildHelperLaunch(input: {
       );
     }
     baseUrl = profile.backend === "opencode-go" ? OPENCODE_GO_URL : profile.baseUrl!;
-    const configDir = join(home, "claude-home", profileName);
+    authToken = token;
+  }
+
+  // Validation callers only want the fail-fast checks; never touch runtime config or config dirs.
+  if (input.validateOnly) {
+    return { bin: input.env.HARNESS_CLAUDE_BIN ?? "claude", args: [], prompt: "", env: {} };
+  }
+
+  if (profile.backend !== "anthropic") {
+    const configDir = join(home, "claude-home", safePathSegment(profileName, "profile"));
     mkdirSync(configDir, { recursive: true });
     env.CLAUDE_CONFIG_DIR = configDir;
-    env.ANTHROPIC_AUTH_TOKEN = token;
-    env.ANTHROPIC_BASE_URL = baseUrl; // inherited env beats settings env, so set both
+    env.ANTHROPIC_AUTH_TOKEN = authToken!;
+    env.ANTHROPIC_BASE_URL = baseUrl!; // inherited env beats settings env, so set both
   }
 
   const disallowedTools = [
@@ -214,52 +268,60 @@ export function buildHelperLaunch(input: {
       ...(denyWrite.length > 0 ? { filesystem: { denyWrite } } : {}),
     },
   };
+  // Runtime config is immutable per launch: a shared profile path would let another launch or
+  // validation (different worktree/role/repo/helper settings) overwrite files an earlier helper uses.
   const profilesDir = join(home, "profiles");
-  mkdirSync(profilesDir, { recursive: true });
-  const settingsFile = join(profilesDir, `${profileName}.json`);
-  // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
-  const tmpFile = `${settingsFile}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpFile, JSON.stringify(settings, null, 2) + "\n");
-  renameSync(tmpFile, settingsFile);
-
+  const launchDir = createLaunchConfigDir(input.configRoot ?? join(profilesDir, "runs"), profileName);
+  const profileSegment = safePathSegment(profileName, "profile");
+  const roleSegment = safePathSegment(role, "role");
+  const settingsFile = join(launchDir, `${profileSegment}.json`);
   let mcpConfigFile: string | undefined;
-  if (Object.keys(mcpServers).length > 0) {
-    const cacheDir = join(home, "mcp-cache");
-    const mcpConfig = {
-      mcpServers: Object.fromEntries(
-        Object.entries(mcpServers).map(
-          ([name, s]): [string, { command: string; args: string[]; env: Record<string, string> }] => {
-            const serverEnv = Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`]));
-            if (!s.cache) {
-              return [name, { command: s.command, args: s.args ?? [], env: serverEnv }];
-            }
-            const proxyFile = join(profilesDir, `${profileName}.mcp-cache.${name}.json`);
-            const proxyConfig: McpCacheProxyConfig = {
-              server: name,
-              cacheDir,
-              cache: s.cache,
-            };
-            // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
-            const tmpProxyFile = `${proxyFile}.${process.pid}.${Date.now()}.tmp`;
-            writeFileSync(tmpProxyFile, JSON.stringify(proxyConfig, null, 2) + "\n");
-            renameSync(tmpProxyFile, proxyFile);
-            return [
-              name,
-              {
-                command: process.execPath,
-                args: [mcpCacheScriptPath(), "--config", proxyFile, "--", s.command, ...(s.args ?? [])],
-                env: serverEnv,
-              },
-            ];
-          },
+  try {
+    writeLaunchJson(settingsFile, settings);
+
+    const mcpEntries = Object.entries(mcpServers);
+    if (mcpEntries.length > 0) {
+      const cacheDir = join(home, "mcp-cache");
+      const usedProxyFiles = new Set<string>();
+      const mcpConfig = {
+        mcpServers: Object.fromEntries(
+          mcpEntries.map(
+            ([name, s]): [string, { command: string; args: string[]; env: Record<string, string> }] => {
+              const serverEnv = Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`]));
+              if (!s.cache) {
+                return [name, { command: s.command, args: s.args ?? [], env: serverEnv }];
+              }
+              const proxyBase = safePathSegment(name, "server");
+              let proxyFile = join(launchDir, `${profileSegment}.mcp-cache.${proxyBase}.json`);
+              let suffix = 2;
+              while (usedProxyFiles.has(proxyFile)) {
+                proxyFile = join(launchDir, `${profileSegment}.mcp-cache.${proxyBase}-${suffix++}.json`);
+              }
+              usedProxyFiles.add(proxyFile);
+              const proxyConfig: McpCacheProxyConfig = {
+                server: name,
+                cacheDir,
+                cache: s.cache,
+              };
+              writeLaunchJson(proxyFile, proxyConfig);
+              return [
+                name,
+                {
+                  command: process.execPath,
+                  args: [mcpCacheScriptPath(), "--config", proxyFile, "--", s.command, ...(s.args ?? [])],
+                  env: serverEnv,
+                },
+              ];
+            },
+          ),
         ),
-      ),
-    };
-    mcpConfigFile = join(profilesDir, `${profileName}.${role}.mcp.json`);
-    // Sibling helpers read this file while we rewrite it: write a temp file and rename (atomic).
-    const tmpMcpFile = `${mcpConfigFile}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmpMcpFile, JSON.stringify(mcpConfig, null, 2) + "\n");
-    renameSync(tmpMcpFile, mcpConfigFile);
+      };
+      mcpConfigFile = join(launchDir, `${profileSegment}.${roleSegment}.mcp.json`);
+      writeLaunchJson(mcpConfigFile, mcpConfig);
+    }
+  } catch (e) {
+    try { rmSync(launchDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    throw e;
   }
 
   const basePreamble = readOnly ? HELPER_READONLY_PREAMBLE : HELPER_PREAMBLE;
@@ -295,5 +357,6 @@ export function buildHelperLaunch(input: {
     args,
     prompt: preamble + "\n\n" + prompt,
     env,
+    configDir: launchDir,
   };
 }

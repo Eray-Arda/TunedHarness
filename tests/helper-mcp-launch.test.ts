@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { buildHelperLaunch, HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
 import { HarnessError } from "../src/errors.js";
 
@@ -75,7 +75,10 @@ describe("buildHelperLaunch MCP config", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" });
     expect(l.args).toContain("--strict-mcp-config");
     expect(l.args).not.toContain("--mcp-config");
-    expect(readdirSync(join(home, "profiles"))).toEqual(["p1.json"]);
+    const settingsFile = l.args[l.args.indexOf("--settings") + 1];
+    expect(basename(settingsFile)).toBe("p1.json");
+    expect(settingsFile.startsWith(join(home, "profiles"))).toBe(true);
+    expect(readdirSync(dirname(settingsFile))).toEqual(["p1.json"]);
 
     const l2 = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { helper: helperWith({}, {}) });
     expect(l2.args).toContain("--strict-mcp-config");
@@ -91,7 +94,8 @@ describe("buildHelperLaunch MCP config", () => {
     expect(strict).toBeGreaterThan(-1);
     expect(mcp).toBe(strict + 1);
     const file = l.args[mcp + 1];
-    expect(file).toBe(join(home, "profiles", "p1.coder.mcp.json"));
+    expect(basename(file)).toBe("p1.coder.mcp.json");
+    expect(dirname(file)).toBe(dirname(settingsOf(l).file));
     const text = readFileSync(file, "utf8");
     expect(JSON.parse(text)).toEqual({
       mcpServers: {
@@ -102,7 +106,7 @@ describe("buildHelperLaunch MCP config", () => {
         },
       },
     });
-    expect(readdirSync(join(home, "profiles")).sort()).toEqual(["p1.coder.mcp.json", "p1.json"]);
+    expect(readdirSync(dirname(file)).sort()).toEqual(["p1.coder.mcp.json", "p1.json"]);
   });
 
   it("mcp file text does not contain the key value", () => {
@@ -162,7 +166,9 @@ describe("buildHelperLaunch MCP config", () => {
     );
     const mcp = l.args.indexOf("--mcp-config");
     expect(mcp).toBe(l.args.indexOf("--strict-mcp-config") + 1);
-    expect(l.args[mcp + 1]).toBe(join(home, "profiles", "p1.coder.mcp.json"));
+    const mcpFile = l.args[mcp + 1];
+    expect(basename(mcpFile)).toBe("p1.coder.mcp.json");
+    expect(dirname(mcpFile)).toBe(dirname(settingsOf(l).file));
     expect(l.args).toContain("--resume");
   });
 
