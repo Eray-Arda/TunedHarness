@@ -448,4 +448,69 @@ verify:
     expect(await until(() => !alive(pid), 6000)).toBe(true);
     expect(readJob(dir).state).toBe("cancelled");
   });
+
+  it("stopping during dependency pre-verification kills the detached verify process before helper startup", async () => {
+    process.env.FAKE_MODE = "unique";
+    const repo = makeRepo();
+    // Only the dependent's worktree has both dependency files; the standalone jobs' verify passes fast.
+    writeConfig(
+      repo,
+      "if [ $(ls | grep -c '^unique-') -ge 2 ]; then echo $$ > verify.pid; sleep 30 & echo $! > verify-child.pid; wait; fi",
+    );
+    const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 50 });
+    managers.push(m);
+    const a = (await m.dispatch({ role: "coder", task: "a" })).jobId;
+    const b = (await m.dispatch({ role: "coder", task: "b" })).jobId;
+    const c = (await m.dispatch({ role: "coder", task: "c", dependsOn: [a, b] })).jobId;
+    expect(await until(() => m.status(a)[0].state === "done" && m.status(b)[0].state === "done", 20_000)).toBe(true);
+    m.tick(); // HARNESS_NO_TICK=1 keeps finished runners from ticking the queue.
+    const worktree = join(repo, ".harness", "worktrees", c);
+    const verifyPidFile = join(worktree, "verify.pid");
+    const verifyChildFile = join(worktree, "verify-child.pid");
+    let verifyPid: number | undefined;
+    let verifyChildPid: number | undefined;
+    const readPid = (file: string): number | undefined => {
+      try {
+        const raw = readFileSync(file, "utf8").trim();
+        if (!/^\d+$/.test(raw)) return undefined;
+        const pid = Number(raw);
+        return Number.isInteger(pid) && pid > 0 && pid !== process.pid ? pid : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const killGroup = (pid: number | undefined) => {
+      if (pid === undefined || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+      try { process.kill(-pid, "SIGKILL"); } catch {
+        try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      }
+    };
+    try {
+      expect(await until(() => readPid(verifyPidFile) !== undefined && readPid(verifyChildFile) !== undefined, 20_000))
+        .toBe(true);
+      verifyPid = readPid(verifyPidFile);
+      verifyChildPid = readPid(verifyChildFile);
+      expect(verifyPid).toBeDefined();
+      expect(verifyChildPid).toBeDefined();
+      if (verifyPid === undefined || verifyChildPid === undefined) throw new Error("verify pid fixture not readable");
+      expect(alive(verifyPid)).toBe(true);
+      expect(alive(verifyChildPid)).toBe(true);
+      const running = m.status(c)[0];
+      expect(running.state).toBe("running");
+      m.cancel(c);
+      expect(await until(() => !alive(verifyPid!) && !alive(verifyChildPid!), 6000)).toBe(true);
+      expect(m.status(c)[0].state).toBe("cancelled");
+      if (running.pid !== undefined) expect(await until(() => !alive(running.pid!), 3000)).toBe(true);
+      await sleep(300);
+      const sideDir = join(process.env.FAKE_SIDE_DIR!, c);
+      expect(existsSync(join(sideDir, "prompt.txt"))).toBe(false);
+      expect(existsSync(join(sideDir, "helper.pid"))).toBe(false);
+      expect(readJob(join(repo, ".harness", "jobs", c)).state).toBe("cancelled");
+    } finally {
+      if (verifyPid === undefined) verifyPid = readPid(verifyPidFile);
+      if (verifyChildPid === undefined) verifyChildPid = readPid(verifyChildFile);
+      killGroup(verifyPid);
+      killGroup(verifyChildPid);
+    }
+  });
 });

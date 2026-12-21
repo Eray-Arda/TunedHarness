@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
 import { commitLeftovers, headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
@@ -15,6 +16,7 @@ import { buildHelperLaunch, removeHelperLaunchConfig } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
+const HELPER_KILL_GRACE_MS = 5000;
 
 function describeEvent(ev: any): string | undefined {
   if (ev?.type === "assistant" && Array.isArray(ev.message?.content)) {
@@ -85,7 +87,43 @@ async function main(): Promise<void> {
   // <repo>/.harness/jobs/<id>
   const repoRoot = dirname(dirname(dirname(jobDir)));
   const verifyAbort = new AbortController();
+  let stopping = false;
+  let helperChild: ReturnType<typeof spawn> | undefined;
+  let killTimer: NodeJS.Timeout | undefined;
+  const killHelper = (sig: NodeJS.Signals) => {
+    const pid = helperChild?.pid;
+    if (pid === undefined) return;
+    try { process.kill(-pid, sig); } catch { try { helperChild!.kill(sig); } catch { /* already gone */ } }
+  };
+  const killHelperGracefully = () => {
+    killHelper("SIGTERM");
+    if (killTimer !== undefined) clearTimeout(killTimer);
+    killTimer = setTimeout(() => killHelper("SIGKILL"), HELPER_KILL_GRACE_MS);
+    killTimer.unref();
+  };
+  // Install cancellation handling before any await or child spawn: a detached dependency
+  // pre-verification process must be killed even when SIGTERM arrives before the helper exists.
+  const onSigterm = () => {
+    if (stopping) return;
+    stopping = true;
+    verifyAbort.abort();
+    killHelper("SIGTERM");
+    const t = setTimeout(() => { killHelper("SIGKILL"); process.exit(143); }, 1500);
+    t.unref();
+  };
+  process.on("SIGTERM", onSigterm);
+  // A missing or unreadable job record means the job is gone (deleted or cleaned): treat it as
+  // stopped so cancellation checks never spawn a helper or terminalize a record that no longer exists.
+  const jobNotRunning = (): boolean => {
+    try { return readJob(jobDir).state !== "running"; } catch { return true; }
+  };
+  const stopRequested = (): boolean => stopping || verifyAbort.signal.aborted;
+  const cancelled = (): boolean => stopRequested() || jobNotRunning();
+  const yieldToSignals = (): Promise<void> => new Promise((resolvePromise) => setImmediate(resolvePromise));
+  let finished = false;
   const finish = (patch: Partial<Job>) => {
+    if (finished) return readJob(jobDir);
+    finished = true;
     let applied = false;
     const next = patchJob(jobDir, (j) => {
       if (j.state !== "running") return null;
@@ -134,9 +172,12 @@ async function main(): Promise<void> {
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
       // Several dependencies can break each other even though each passes alone: find out before spending a helper run.
       if (job.dependsOn.length >= 2 && cfg.verify && !cfg.roles[job.role].readOnly) {
+        await yieldToSignals();
+        if (cancelled()) return;
         const { result: v, record } = await runConfiguredVerification(
           cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper, signal: verifyAbort.signal },
         );
+        if (cancelled()) return;
         if (!v.ok) {
           const tail = record.outputTail ?? "";
           const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify)}: ${cfg.verify.command}` +
@@ -146,6 +187,8 @@ async function main(): Promise<void> {
         }
       }
     }
+    await yieldToSignals();
+    if (cancelled()) return;
     if (resumed) markUnconfirmed(jobDir);
     // Every message not yet confirmed delivered is (re)tried in this run: queued on a first run,
     // and queued plus previously sent/unconfirmed on a resume. Confirmed (delivered) ones are left out.
@@ -172,6 +215,7 @@ async function main(): Promise<void> {
       configRoot: join(jobDir, "runtime"),
     });
     launchConfigDir = launch.configDir;
+    if (cancelled()) return;
 
     const streamFile = join(jobDir, "stream.jsonl");
     const stderrFile = join(jobDir, "stderr.log");
@@ -200,12 +244,15 @@ async function main(): Promise<void> {
       ? { streamStartOffset, lastActivity: "helper started", lastActivityAt: runStartedAt }
       : null));
 
+    await yieldToSignals();
+    if (cancelled()) return;
     const child = spawn(launch.bin, launch.args, {
       cwd: job.worktree,
       env: launch.env,
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
+    helperChild = child;
     if (child.pid !== undefined) {
       patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid } : null));
     }
@@ -220,20 +267,6 @@ async function main(): Promise<void> {
       try { delivery.poll(); } catch { /* delivery trouble must never fail the job */ }
     }, 500);
     pollTimer.unref();
-    const killHelper = (sig: NodeJS.Signals) => {
-      if (child.pid === undefined) return;
-      try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* already gone */ } }
-    };
-    let stopping = false;
-    process.on("SIGTERM", () => {
-      if (stopping) return;
-      stopping = true;
-      verifyAbort.abort();
-      killHelper("SIGTERM");
-      const t = setTimeout(() => { killHelper("SIGKILL"); process.exit(143); }, 1500);
-      t.unref();
-    });
-
     let sessionId: string | undefined = job.sessionId;
     let summary: string | undefined;
     let costUsd: number | undefined;
@@ -265,6 +298,8 @@ async function main(): Promise<void> {
      * message is lost either way.
      */
     const finishSuccess = (patch: Partial<Job>): void => {
+      if (finished) return;
+      finished = true;
       let applied = false;
       let requeued = false;
       let next: Job | undefined;
@@ -289,13 +324,10 @@ async function main(): Promise<void> {
     };
 
     const timeoutMs = cfg.helper.timeoutMinutes * 60_000;
-    let killTimer: NodeJS.Timeout | undefined;
     const timeoutTimer = setTimeout(() => {
       if (stalled) return;
       timedOut = true;
-      killHelper("SIGTERM");
-      killTimer = setTimeout(() => killHelper("SIGKILL"), 5000);
-      killTimer.unref();
+      killHelperGracefully();
     }, timeoutMs);
     timeoutTimer.unref();
 
@@ -319,9 +351,7 @@ async function main(): Promise<void> {
       if (Date.now() - lastOutputAt < stallMs) return;
       stalled = true;
       clearInterval(stallTimer);
-      killHelper("SIGTERM");
-      killTimer = setTimeout(() => killHelper("SIGKILL"), 5000);
-      killTimer.unref();
+      killHelperGracefully();
     }, Math.min(10_000, stallMs / 4));
     stallTimer.unref();
 
@@ -339,8 +369,10 @@ async function main(): Promise<void> {
       // Without bypassPermissions a headless helper is refused every edit and command: stop it at once.
       if (ev.type === "system" && ev.subtype === "init" && typeof ev.permissionMode === "string"
         && ev.permissionMode !== "bypassPermissions") {
-        wrongMode = ev.permissionMode;
-        killHelper("SIGTERM");
+        if (wrongMode === undefined) {
+          wrongMode = ev.permissionMode;
+          killHelperGracefully();
+        }
       }
       if (ev.type === "result") {
         // Per-turn fields add up across turns; session running totals (cost, modelUsage) come from the last result.
@@ -404,15 +436,19 @@ async function main(): Promise<void> {
       }
     };
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      noteOutput();
-      appendFileSync(streamFile, chunk);
-      buf += chunk.toString("utf8");
+    const decoder = new StringDecoder("utf8");
+    const drainLines = () => {
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
         handleLine(buf.slice(0, nl));
         buf = buf.slice(nl + 1);
       }
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      noteOutput();
+      appendFileSync(streamFile, chunk);
+      buf += decoder.write(chunk);
+      drainLines();
     });
     child.stderr.on("data", (chunk: Buffer) => { noteOutput(); appendFileSync(stderrFile, chunk); });
 
@@ -431,6 +467,8 @@ async function main(): Promise<void> {
       // The delivery grace timer is not unref'ed and would keep this runner alive after the helper exits.
       try { delivery.close(); } catch { /* helper already gone */ }
     }
+    buf += decoder.end();
+    drainLines();
     handleLine(buf);
 
     const base: Partial<Job> = {
@@ -444,6 +482,11 @@ async function main(): Promise<void> {
       ...(lastActivity !== undefined ? { lastActivity } : {}),
     };
     const detail = { subtype: resultSubtype, text: resultText };
+    const abortIfCancelled = (): boolean => {
+      if (!cancelled()) return false;
+      if (!jobNotRunning()) finish({ ...base, state: "failed", exitCode: 0, error: "helper cancelled" });
+      return true;
+    };
 
     if (wrongMode !== undefined) {
       finish({
@@ -468,13 +511,14 @@ async function main(): Promise<void> {
         ...(code !== null ? { exitCode: code } : {}),
         error: failureError(`helper stalled: no output for ${cfg.helper.stallMinutes} minutes`, detail, stderrFile),
       });
-    } else if (code === 0 && !resultIsError) {
+    } else if (code === 0 && !resultIsError && !cancelled()) {
       try {
         commitLeftovers(job.worktree);
       } catch (e) {
         finish({ ...base, state: "failed", exitCode: 0, error: `could not commit leftover changes: ${(e as Error).message}` });
         return;
       }
+      if (abortIfCancelled()) return;
       let verification: Job["verification"];
       if (cfg.verify && !cfg.roles[job.role].readOnly) {
         const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
@@ -482,6 +526,7 @@ async function main(): Promise<void> {
           const { result: v, record } = await runConfiguredVerification(
             cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper, signal: verifyAbort.signal },
           );
+          if (abortIfCancelled()) return;
           const outputTail = record.outputTail ?? "";
           verification = record;
           if (!v.ok) {
@@ -492,6 +537,7 @@ async function main(): Promise<void> {
           }
         }
       }
+      if (abortIfCancelled()) return;
       let findingsPatch: Partial<Job> = {};
       if (roleFindings(cfg.roles[job.role])) {
         const parsed = parseFindings(resultText, structuredOutput);
@@ -508,6 +554,10 @@ async function main(): Promise<void> {
         }
       }
       finishSuccess({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
+    } else if (code === 0 && !resultIsError) {
+      // The helper exited cleanly while a stop was in flight: never report done after cancellation.
+      commitLeftoversQuietly(job.worktree);
+      if (!jobNotRunning()) finish({ ...base, state: "failed", exitCode: 0, error: "helper cancelled" });
     } else {
       commitLeftoversQuietly(job.worktree);
       const baseError = code !== null
@@ -521,7 +571,7 @@ async function main(): Promise<void> {
       });
     }
   } catch (e) {
-    finish({ state: "failed", error: (e as Error).message });
+    if (!cancelled()) finish({ state: "failed", error: (e as Error).message });
   } finally {
     // The helper has exited; remove only this launch's config dir (job prune/clean handles crashes).
     if (launchConfigDir) removeHelperLaunchConfig({ configDir: launchConfigDir });

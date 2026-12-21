@@ -76,9 +76,26 @@ try {
 writeFileSync(join(side, "prompt.txt"), prompt);
 if (firstLine !== undefined) replay(firstLine);
 
-if (mode === "default-mode") {
+if (mode === "default-mode" || mode === "default-mode-ignore-term") {
+  if (mode === "default-mode-ignore-term") process.on("SIGTERM", () => { /* deliberately ignore */ });
   emit({ type: "system", subtype: "init", permissionMode: "default", session_id: `fake-session-${id}` });
   await new Promise((r) => setTimeout(r, 30_000));
+}
+if (mode === "utf8-split") {
+  // Write one result event without a trailing newline, split inside multi-byte UTF-8 characters.
+  const text = "héllo 🚀 世界 — fin";
+  const bytes = Buffer.from(JSON.stringify({
+    type: "result", subtype: "success", result: text,
+    total_cost_usd: 0.0123, usage, num_turns: 1, duration_ms: 50,
+  }), "utf8");
+  const cuts = [0, bytes.indexOf(Buffer.from("🚀", "utf8")) + 2, bytes.indexOf(Buffer.from("界", "utf8")) + 1, bytes.length]
+    .sort((a, b) => a - b)
+    .filter((v, i, a) => i === 0 || v !== a[i - 1]);
+  for (let i = 0; i < cuts.length - 1; i++) {
+    await new Promise((resolve) => process.stdout.write(bytes.subarray(cuts[i], cuts[i + 1]), () => resolve()));
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  process.exit(0);
 }
 emit({ type: "system", subtype: "init", permissionMode: "bypassPermissions", session_id: `fake-session-${id}` });
 
