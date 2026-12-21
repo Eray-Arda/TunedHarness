@@ -38,6 +38,26 @@ function sbpl(path: string): string {
   return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
+/**
+ * Paths whose reads the macOS profile must deny: each literal sensitive HOME path (so absent
+ * paths and broken symlinks stay covered) plus the resolved target when the path is symlinked.
+ * Every resolved target is denied, including broad ones such as HOME or the worktree; those
+ * make verification fail closed rather than leaving the target readable.
+ */
+function darwinSensitiveReadPaths(home: string): string[] {
+  const paths = new Set<string>();
+  for (const rel of SENSITIVE_HOME_PATHS) {
+    const literal = resolve(home, rel);
+    paths.add(literal);
+    try {
+      paths.add(realpathSync(literal));
+    } catch {
+      // Missing path, broken symlink, or unreadable component: the literal deny still applies.
+    }
+  }
+  return [...paths];
+}
+
 /** macOS sandbox profile: no network, writes only in cwd/temp, reads blocked for sensitive HOME files. */
 function darwinProfile(cwd: string, tempDir: string, home: string): string {
   const lines = [
@@ -54,8 +74,8 @@ function darwinProfile(cwd: string, tempDir: string, home: string): string {
       '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") ' +
       '(literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/fd"))',
   ];
-  for (const rel of SENSITIVE_HOME_PATHS) {
-    lines.push(`(deny file-read* (subpath ${sbpl(resolve(home, rel))}))`);
+  for (const path of darwinSensitiveReadPaths(home)) {
+    lines.push(`(deny file-read* (subpath ${sbpl(path)}))`);
   }
   return lines.join("\n");
 }
@@ -87,7 +107,14 @@ function commandForSandbox(command: string, cwd: string, tempDir: string, env: N
     if (!existsSync("/usr/bin/sandbox-exec")) {
       throw new HarnessError("VERIFY_SANDBOX_UNAVAILABLE", "verify needs /usr/bin/sandbox-exec on macOS");
     }
-    const home = env.HOME ? realpathSync(env.HOME) : tmpdir();
+    const homeInput = env.HOME || tmpdir();
+    let home: string;
+    try {
+      home = realpathSync(homeInput);
+    } catch {
+      // Missing/broken HOME: keep a normalized literal path so the profile can still be built.
+      home = resolve(homeInput);
+    }
     return {
       bin: "/usr/bin/sandbox-exec",
       args: ["-p", darwinProfile(cwd, tempDir, home), "/bin/sh", "-c", command],

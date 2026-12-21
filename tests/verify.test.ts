@@ -133,18 +133,76 @@ describe("runVerification", () => {
     expect(r.output).not.toContain("TOP-SECRET-TOKEN");
   });
 
-  it.runIf(process.platform === "linux")("blocks reads of a symlinked sensitive directory", async () => {
-    const fakeHome = dir("th-home-");
-    const real = dir("th-dotfiles-");
-    writeFileSync(join(real, "id_rsa"), "TOP-SECRET-KEY\n");
-    symlinkSync(real, join(fakeHome, ".ssh"));
-    const r = await runVerification({
-      command: `cat ${JSON.stringify(join(fakeHome, ".ssh", "id_rsa"))} ${JSON.stringify(join(real, "id_rsa"))}; echo done`,
-      cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
-    });
-    expect(r.output).toContain("done");
-    expect(r.output).not.toContain("TOP-SECRET-KEY");
-  });
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "blocks reads of a symlinked sensitive directory",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const real = dir("th-dotfiles-");
+      writeFileSync(join(real, "id_rsa"), "TOP-SECRET-KEY\n");
+      symlinkSync(real, join(fakeHome, ".ssh"));
+      const r = await runVerification({
+        command: `cat ${JSON.stringify(join(fakeHome, ".ssh", "id_rsa"))} ${JSON.stringify(join(real, "id_rsa"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+      });
+      expect(r.output).toContain("done");
+      expect(r.output).not.toContain("TOP-SECRET-KEY");
+    },
+  );
+
+  it.runIf(process.platform === "darwin")(
+    "blocks reads through a symlinked parent of a sensitive path",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const real = dir("th-dotfiles-");
+      mkdirSync(join(real, "gcloud"));
+      writeFileSync(join(real, "gcloud", "credentials.db"), "TOP-SECRET-GCLOUD\n");
+      symlinkSync(real, join(fakeHome, ".config"));
+      const r = await runVerification({
+        command: `cat ${JSON.stringify(join(fakeHome, ".config", "gcloud", "credentials.db"))} ` +
+          `${JSON.stringify(join(real, "gcloud", "credentials.db"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+      });
+      expect(r.output).toContain("done");
+      expect(r.output).not.toContain("TOP-SECRET-GCLOUD");
+    },
+  );
+
+  it.runIf(process.platform === "darwin")(
+    "tolerates missing and broken sensitive symlinks",
+    async () => {
+      const fakeHome = dir("th-home-");
+      writeFileSync(join(fakeHome, ".profile"), "HOME-VISIBLE\n");
+      symlinkSync(join(fakeHome, "missing-target"), join(fakeHome, ".ssh"));
+      const r = await runVerification({
+        command: `cat ${JSON.stringify(join(fakeHome, ".profile"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+      });
+      expect(r.ok).toBe(true);
+      expect(r.output).toContain("HOME-VISIBLE");
+      expect(r.output).toContain("done");
+    },
+  );
+
+  it.runIf(process.platform === "darwin")(
+    "denies reads when a sensitive symlink targets HOME or the worktree",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const cwd = dir("th-work-");
+      writeFileSync(join(fakeHome, "home-secret.txt"), "TOP-SECRET-HOME\n");
+      writeFileSync(join(cwd, "cwd-secret.txt"), "TOP-SECRET-CWD\n");
+      symlinkSync(fakeHome, join(fakeHome, ".ssh"));
+      symlinkSync(cwd, join(fakeHome, ".aws"));
+      const r = await runVerification({
+        command: `cat ${JSON.stringify(join(fakeHome, "home-secret.txt"))} ` +
+          `${JSON.stringify(join(fakeHome, ".ssh", "home-secret.txt"))} ` +
+          `${JSON.stringify(join(cwd, "cwd-secret.txt"))} ` +
+          `${JSON.stringify(join(fakeHome, ".aws", "cwd-secret.txt"))}; echo done`,
+        cwd, timeoutMs: 10_000, env: envWith({ HOME: fakeHome }),
+      });
+      expect(r.output).not.toContain("TOP-SECRET-HOME");
+      expect(r.output).not.toContain("TOP-SECRET-CWD");
+    },
+  );
 
   it("blocks writes into a sensitive directory", async () => {
     const fakeHome = dir("th-home-");
