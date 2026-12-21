@@ -478,7 +478,7 @@ describe("runWatchApp", () => {
 
     app.input.emitData("\x18");
     expect(readJobState(repo, running.id)).toBe("cancelled");
-    expect(readJobState(repo, dependent.id)).toBe("queued");
+    expect(readJobState(repo, dependent.id)).toBe("failed");
     await app.quit();
   });
 

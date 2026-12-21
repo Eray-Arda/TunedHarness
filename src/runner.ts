@@ -6,7 +6,7 @@ import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.j
 import { parseFindings } from "./findings.js";
 import { commitLeftovers, headSha, mergeDependencyBranches, mergeMainHead, prepareWorktree } from "./git.js";
 import { createDelivery } from "./delivery.js";
-import { JobManager, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
+import { JobManager, assertJobOwned, isValidJobId, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
 import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, wrapMessage } from "./messages.js";
 import { notifyJob } from "./notify.js";
@@ -79,11 +79,23 @@ function hasUnknownCost(ev: any): boolean {
   return Object.values(usage).some((entry: any) => entry?.costBasis === "unknown");
 }
 
+let queueDirForStart: string | undefined;
+
 async function main(): Promise<void> {
-  const jobDir = process.argv[2];
-  if (!jobDir) throw new Error("usage: harness-runner <jobDir>");
-  // <repo>/.harness/jobs/<id>
-  const repoRoot = dirname(dirname(dirname(jobDir)));
+  const rawJobDir = process.argv[2];
+  if (!rawJobDir) throw new Error("usage: harness-runner <jobDir>");
+  // <repo>/.harness/jobs/<id>; validate the path and record before touching anything.
+  const jobDir = resolve(rawJobDir);
+  const jobsRoot = dirname(jobDir);
+  const harnessRoot = dirname(jobsRoot);
+  const repoRoot = dirname(harnessRoot);
+  const jobId = basename(jobDir);
+  if (basename(jobsRoot) !== "jobs" || basename(harnessRoot) !== ".harness" || !isValidJobId(jobId)) {
+    throw new Error(`invalid job directory: ${rawJobDir}`);
+  }
+  const job = readJob(jobDir);
+  assertJobOwned(repoRoot, job, jobId);
+  queueDirForStart = jobDir;
   const verifyAbort = new AbortController();
   const finish = (patch: Partial<Job>) => {
     let applied = false;
@@ -98,7 +110,6 @@ async function main(): Promise<void> {
 
   let launchConfigDir: string | undefined;
   try {
-    const job = readJob(jobDir);
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
@@ -535,6 +546,6 @@ function startQueue(jobDir: string): void {
 }
 
 main().then(
-  () => { startQueue(process.argv[2] ?? ""); process.exit(0); },
-  () => { startQueue(process.argv[2] ?? ""); process.exit(1); },
+  () => { if (queueDirForStart !== undefined) startQueue(queueDirForStart); process.exit(0); },
+  () => { if (queueDirForStart !== undefined) startQueue(queueDirForStart); process.exit(1); },
 );

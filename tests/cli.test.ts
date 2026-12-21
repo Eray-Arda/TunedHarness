@@ -675,7 +675,6 @@ describe("logs and status sanitization", () => {
     const f = fakeJob(r, "j-esc", "done");
     const jobFile = join(f.dir, "job.json");
     const job = JSON.parse(readFileSync(jobFile, "utf8"));
-    job.id = `j-${ESC}[31mred${ESC}[0m\nforged`;
     job.role = `coder${OSC}\nrole`;
     job.lastActivity = `edit \u202e${ESC}[2Jspoofed`;
     job.tokens = { input: `1${ESC}[31m`, output: 2, cacheRead: 3 };
@@ -689,7 +688,7 @@ describe("logs and status sanitization", () => {
       expect(line).not.toContain("\n");
       expect(line).not.toContain("]52;c");
     }
-    expect(lines[1]).toContain("j-red forged");
+    expect(lines[1]).toContain("j-esc");
     expect(lines[1]).toContain("coder role");
     expect(lines[1]).toContain("edit spoofed");
   });

@@ -8,7 +8,9 @@ import { parse, stringify } from "smol-toml";
 import { DEFAULT_CONFIG_YAML, loadConfig, mcpEnvNames } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
-import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob, runTeardown } from "./jobs.js";
+import {
+  type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, protectedByDependentsOf, readJob, runTeardown,
+} from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
 import { getMode, repoKey, setMode, type Mode } from "./state.js";
 import { withLock } from "./lock.js";
@@ -381,7 +383,7 @@ export async function logsCmd(cwd: string, jobId: string, out: Out = console.log
   if (!isValidJobId(jobId)) throw new HarnessError("NO_SUCH_JOB", `No job '${jobId}'.`);
   const dir = join(jobsDir(root), jobId);
   if (!existsSync(join(dir, "job.json"))) throw new HarnessError("NO_SUCH_JOB", `No job '${jobId}'.`);
-  assertJobOwned(root, readJob(dir));
+  assertJobOwned(root, readJob(dir), jobId);
   const file = join(dir, "stream.jsonl");
   if (!existsSync(file)) {
     out(`No stream log for ${jobId} (job has not produced output yet).`);
@@ -429,44 +431,75 @@ export async function cleanCmd(cwd: string, opts: { done?: boolean; stale?: bool
   }
   let removed = 0;
   const mgr = new JobManager(root);
+  const jobsLock = join(base, ".lock");
   await mgr.exclusive(async () => {
-  for (const e of readdirSync(base, { withFileTypes: true })) {
-    if (!e.isDirectory() || e.name.startsWith(".")) continue;
-    const dir = join(base, e.name);
-    let job: Job;
-    try { job = readJob(dir); } catch { continue; }
-    try {
-      assertJobOwned(root, job);
-    } catch (e) {
-      out(`Kept ${job.id}: ${(e as Error).message}`);
-      continue;
-    }
-    if (!states.includes(job.state)) continue;
-    const what: string[] = [];
-    if (existsSync(job.worktree)) {
+    for (const e of readdirSync(base, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      const dir = join(base, e.name);
+      let job: Job;
+      try { job = readJob(dir); } catch { continue; }
       try {
-        await runTeardown(root, dir, job.worktree);
-        removeWorktree(root, job.worktree);
-        what.push("worktree");
-      } catch (e) {
-        out(`Kept ${job.id} (${job.state}): could not remove worktree: ${errText(e)}`);
+        assertJobOwned(root, job, e.name);
+      } catch (error) {
+        out(`Kept ${e.name}: ${(error as Error).message}`);
         continue;
       }
-    }
-    if (branchExists(root, job.branch)) {
-      try {
-        deleteBranch(root, job.branch);
-        what.push("branch");
-      } catch (e) {
-        out(`Kept ${job.id} (${job.state}): could not delete branch ${job.branch}: ${errText(e)}`);
+      if (!states.includes(job.state)) continue;
+      if (protectedByDependentsOf(mgr.listJobs()).has(job.id)) {
+        out(`Kept ${job.id} (${job.state}): still referenced by a queued or running dependent`);
         continue;
       }
+      if (existsSync(job.worktree)) await runTeardown(root, dir, job.worktree);
+      // Recheck and remove under the jobs lock: a dependent dispatched during teardown must protect
+      // this job, and dispatch writes dependent records under the same lock.
+      const outcome = await withLock(
+        jobsLock,
+        (): { kept: string } | { error: string } | { job: Job; what: string[] } => {
+          if (protectedByDependentsOf(mgr.listJobs()).has(job.id)) {
+            return { kept: "still referenced by a queued or running dependent" };
+          }
+          let fresh: Job;
+          try {
+            fresh = readJob(dir);
+            assertJobOwned(root, fresh, e.name);
+          } catch {
+            return { kept: "job record changed during cleanup" };
+          }
+          if (!states.includes(fresh.state)) return { kept: `job is now ${fresh.state}` };
+          const what: string[] = [];
+          if (existsSync(fresh.worktree)) {
+            try {
+              removeWorktree(root, fresh.worktree);
+              what.push("worktree");
+            } catch (error) {
+              return { error: `could not remove worktree: ${errText(error)}` };
+            }
+          }
+          if (branchExists(root, fresh.branch)) {
+            try {
+              deleteBranch(root, fresh.branch);
+              what.push("branch");
+            } catch (error) {
+              return { error: `could not delete branch ${fresh.branch}: ${errText(error)}` };
+            }
+          }
+          rmSync(dir, { recursive: true, force: true });
+          what.push("job dir");
+          return { job: fresh, what };
+        },
+      );
+      if ("kept" in outcome) {
+        out(`Kept ${job.id} (${job.state}): ${outcome.kept}`);
+        continue;
+      }
+      if ("error" in outcome) {
+        out(`Kept ${job.id} (${job.state}): ${outcome.error}`);
+        continue;
+      }
+      const { job: removedJob, what } = outcome;
+      out(`Removed ${removedJob.id} (${removedJob.state}): ${what.join(", ")}`);
+      removed++;
     }
-    rmSync(dir, { recursive: true, force: true });
-    what.push("job dir");
-    out(`Removed ${job.id} (${job.state}): ${what.join(", ")}`);
-    removed++;
-  }
   });
   if (removed === 0) out("Nothing to clean.");
 }
