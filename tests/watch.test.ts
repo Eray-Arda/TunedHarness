@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderFrame, watchCmd, type WatchIO, type WatchInput } from "../src/watch.js";
+import { renderFrame, watchCmd, type WatchIO, type WatchInput, type WatchInputStream } from "../src/watch.js";
 import { jobsDir, type Job } from "../src/jobs.js";
 
 const BASE = Date.parse("2026-06-01T12:00:00.000Z");
@@ -417,42 +417,116 @@ profiles:
     expect(chunks.join("")).toContain("dead");
   });
 
-  it("cleans up listeners and restores the cursor when the first write throws", async () => {
+  function fakeInput(isTTY: boolean): WatchInputStream {
+    return {
+      isTTY,
+      setRawMode() {},
+      on() {},
+      off() {},
+      resume() {},
+      pause() {},
+    };
+  }
+
+  async function plainWithTimeoutGuard(repo: string, io: WatchIO): Promise<string[]> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 100);
+    const chunks: string[] = [];
+    try {
+      await watchCmd(repo, { interval: 10 }, {
+        ...io,
+        write: (s: string) => { chunks.push(s); },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    return chunks;
+  }
+
+  it("prints one plain frame when stdin is missing or not a TTY even if stdout is a TTY", async () => {
+    const repo = tempRepo();
+    const id = "20260601-120000-a1f3";
+    const dir = join(jobsDir(repo), id);
+    mkdirSync(dir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(join(dir, "job.json"), JSON.stringify({
+      id,
+      role: "coder",
+      profileName: "p",
+      task: "add harness watch",
+      baseRef: "HEAD",
+      branch: `harness/${id}`,
+      worktree: join(repo, ".harness", "worktrees", id),
+      state: "running",
+      pid: process.pid,
+      createdAt: nowIso,
+      startedAt: nowIso,
+      lastActivityAt: nowIso,
+    } satisfies Job));
+
+    for (const input of [undefined, fakeInput(false)]) {
+      const chunks = await plainWithTimeoutGuard(repo, {
+        write: () => {},
+        isTTY: true,
+        columns: 100,
+        input,
+      });
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toContain("a1f3");
+      expect(chunks[0]).not.toMatch(/\x1b\[/);
+      expect(chunks[0].endsWith("\n")).toBe(true);
+    }
+  });
+
+  it("with --once prints one plain frame even when stdin and stdout are TTYs", async () => {
+    const repo = tempRepo();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 100);
+    const chunks: string[] = [];
+    try {
+      await watchCmd(repo, { once: true, interval: 10 }, {
+        write: (s: string) => { chunks.push(s); },
+        isTTY: true,
+        columns: 100,
+        input: fakeInput(true),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).not.toMatch(/\x1b\[/);
+    expect(chunks[0].endsWith("\n")).toBe(true);
+  });
+
+  it("prints one plain frame when stdout is not a TTY even if stdin is a TTY", async () => {
+    const repo = tempRepo();
+    const chunks = await plainWithTimeoutGuard(repo, {
+      write: () => {},
+      isTTY: false,
+      columns: 100,
+      input: fakeInput(true),
+    });
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).not.toMatch(/\x1b\[/);
+    expect(chunks[0].endsWith("\n")).toBe(true);
+  });
+
+  it("propagates a plain-frame write failure without leaving listeners", async () => {
     const repo = tempRepo();
     const before = process.listenerCount("SIGINT");
     let calls = 0;
     const io: WatchIO = {
       write: () => {
         calls++;
-        if (calls === 1) throw new Error("write failed");
+        throw new Error("write failed");
       },
       isTTY: true,
       columns: 80,
     };
     await expect(watchCmd(repo, { interval: 10 }, io)).rejects.toThrow("write failed");
     expect(process.listenerCount("SIGINT")).toBe(before);
-    expect(calls).toBeGreaterThanOrEqual(2);
-  });
-
-  it("redraws in place on a TTY and restores the cursor on abort", async () => {
-    const repo = tempRepo();
-    const controller = new AbortController();
-    const chunks: string[] = [];
-    const io: WatchIO = {
-      write: (s: string) => {
-        chunks.push(s);
-        if (s.includes("\x1b[J")) controller.abort();
-      },
-      isTTY: true,
-      columns: 80,
-      signal: controller.signal,
-    };
-    await watchCmd(repo, { interval: 10 }, io);
-    const output = chunks.join("");
-    expect(output).toContain("\x1b[?25l");
-    expect(output).toContain("\x1b[H");
-    expect(output).toContain("\x1b[K");
-    expect(output).toContain("\x1b[J");
-    expect(output).toContain("\x1b[?25h");
+    expect(calls).toBe(1);
   });
 });

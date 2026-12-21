@@ -22,12 +22,6 @@ const MAGENTA = "\x1b[35m";
 const CYAN = "\x1b[36m";
 const GRAY = "\x1b[90m";
 
-const CURSOR_HOME = "\x1b[H";
-const CLEAR_LINE = "\x1b[K";
-const CLEAR_BELOW = "\x1b[J";
-const HIDE_CURSOR = "\x1b[?25l";
-const SHOW_CURSOR = "\x1b[?25h";
-
 const GLYPHS: Record<JobState, string> = {
   running: "●",
   queued: "○",
@@ -345,8 +339,9 @@ function frameLines(
 }
 
 /**
- * `harness watch`: live, strictly read-only terminal view of helper jobs. On a TTY it redraws in
- * place until interrupted; when stdout is not a TTY or `once` is set it prints one plain frame.
+ * `harness watch`: live, strictly read-only terminal view of helper jobs. When stdin and stdout are
+ * TTYs it runs the interactive view until interrupted; with `once`, or when either is not a TTY,
+ * it prints one plain frame and exits.
  */
 export async function watchCmd(
   cwd: string,
@@ -360,7 +355,7 @@ export async function watchCmd(
   const all = opts.all === true;
   const once = opts.once === true;
 
-  if (once || !out.isTTY) {
+  if (once || !out.isTTY || !out.input?.isTTY) {
     const lines = frameLines(root, mgr, { all, color: false, width }) ?? renderFrame({
       jobs: [], activity: new Map<string, string[]>(), now: Date.now(),
       stallMs: DEFAULT_STALL_MINUTES * 60_000, width, all, color: false,
@@ -372,58 +367,5 @@ export async function watchCmd(
   const color = !process.env.NO_COLOR;
   const rawInterval = typeof opts.interval === "number" && Number.isFinite(opts.interval) ? opts.interval : 1000;
   const intervalMs = Math.max(10, Math.floor(rawInterval));
-
-  if (out.input?.isTTY && !once) {
-    await runWatchApp(root, mgr, out, { all, color, intervalMs });
-    return;
-  }
-
-  let stopped = false;
-  let interrupted = false;
-  let sleepTimer: NodeJS.Timeout | undefined;
-  let wakeSleep: (() => void) | undefined;
-  const stop = (): void => {
-    if (stopped) return;
-    stopped = true;
-    if (sleepTimer !== undefined) {
-      clearTimeout(sleepTimer);
-      sleepTimer = undefined;
-    }
-    if (wakeSleep !== undefined) {
-      const wake = wakeSleep;
-      wakeSleep = undefined;
-      wake();
-    }
-  };
-  const onSigint = (): void => { interrupted = true; stop(); };
-  const onAbort = (): void => { stop(); };
-
-  process.on("SIGINT", onSigint);
-  if (out.signal) {
-    if (out.signal.aborted) stop();
-    else out.signal.addEventListener("abort", onAbort, { once: true });
-  }
-  try {
-    out.write(HIDE_CURSOR);
-    while (!stopped) {
-      const lines = frameLines(root, mgr, { all, color, width });
-      if (lines !== undefined) {
-        out.write(CURSOR_HOME + lines.map((l) => l + CLEAR_LINE).join("\n") + "\n" + CLEAR_BELOW);
-      }
-      if (stopped) break;
-      await new Promise<void>((resolve) => {
-        wakeSleep = resolve;
-        sleepTimer = setTimeout(() => {
-          sleepTimer = undefined;
-          wakeSleep = undefined;
-          resolve();
-        }, intervalMs);
-      });
-    }
-  } finally {
-    process.removeListener("SIGINT", onSigint);
-    out.signal?.removeEventListener("abort", onAbort);
-    out.write(SHOW_CURSOR);
-    if (interrupted) process.exitCode = 130;
-  }
+  await runWatchApp(root, mgr, out, { all, color, intervalMs });
 }

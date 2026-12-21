@@ -6,7 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { getMode, HARNESS_TOOLS, repoKey } from "../src/state.js";
+import { ALWAYS_ALLOWED, getMode, HARNESS_TOOLS, repoKey } from "../src/state.js";
 import {
   initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd, revertCmd, buildProgram, renderEvent,
 } from "../src/cli.js";
@@ -200,20 +200,103 @@ profiles:
 });
 
 describe("mode warnings", () => {
-  it("warns when committed .claude/settings.json allows mcp__harness", async () => {
+  const GATED_TOOLS = [
+    "dispatch", "followUp", "merge", "revert", "cancel", "message",
+    "mcpList", "mcpAdd", "mcpRemove", "mcpRoles", "mcpTest",
+  ];
+  const settingsFile = (r: string) => join(r, ".claude", "settings.json");
+  const writeAllow = (r: string, allow: unknown[], extra: Record<string, unknown> = {}) => {
+    mkdirSync(join(r, ".claude"), { recursive: true });
+    writeFileSync(settingsFile(r), JSON.stringify({ ...extra, permissions: { allow } }));
+  };
+
+  it("warns for the server entry and every exact gated tool name", async () => {
     const r = makeRepo();
-    mkdirSync(join(r, ".claude"));
-    writeFileSync(join(r, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["mcp__harness__merge"] } }));
+    const gated = HARNESS_TOOLS.filter((t) => !(ALWAYS_ALLOWED as readonly string[]).includes(t));
+    expect([...gated].sort()).toEqual([...GATED_TOOLS].sort());
+    for (const entry of ["mcp__harness", ...gated.map((t) => `mcp__harness__${t}`)]) {
+      writeAllow(r, [entry]);
+      lines = [];
+      await modeCmd(r, "supervised", out);
+      expect(text()).toMatch(/settings\.json.*allows/s);
+      expect(text()).toContain(entry);
+    }
+  });
+
+  it("does not warn for exact always-allowed tool entries", async () => {
+    const r = makeRepo();
+    for (const tool of ALWAYS_ALLOWED) {
+      writeAllow(r, [`mcp__harness__${tool}`]);
+      lines = [];
+      await modeCmd(r, "supervised", out);
+      expect(text()).not.toMatch(/allows/);
+    }
+  });
+
+  it("warns only for wildcard rules that actually match a gated tool", async () => {
+    const r = makeRepo();
+    const cases: Array<[string, boolean]> = [
+      ["mcp__harness__*", true],
+      ["mcp__harness*", true],
+      ["mcp__*", true],
+      ["mcp__harness__mcp*", true],
+      ["mcp__harness__follow*", true],
+      ["mcp__harness__di*ch", true],
+      ["mcp__harness__status*", false],
+      ["mcp__harness__st*", false],
+      ["mcp__harness__*status", false],
+      ["mcp__harness__unknown*", false],
+      ["mcp__other__*", false],
+      ["Bash(*)", false],
+    ];
+    for (const [entry, warns] of cases) {
+      writeAllow(r, [entry]);
+      lines = [];
+      await modeCmd(r, "supervised", out);
+      if (warns) expect(text()).toMatch(/settings\.json.*allows/s);
+      else expect(text()).not.toMatch(/allows/);
+    }
+  });
+
+  it("reports only gated entries from a mixed list and leaves unrelated settings untouched", async () => {
+    const r = makeRepo();
+    const committed = JSON.stringify({
+      model: "x",
+      permissions: {
+        allow: [
+          "Bash(npm test)",
+          "mcp__harness__status",
+          "mcp__harness__merge",
+          "mcp__harness__cancel*",
+          "mcp__harness__wait",
+        ],
+        deny: ["Bash(rm)"],
+      },
+      env: { FOO: "bar" },
+    }, null, 2) + "\n";
+    mkdirSync(join(r, ".claude"), { recursive: true });
+    writeFileSync(settingsFile(r), committed);
+    const localFile = join(r, ".claude", "settings.local.json");
+    writeFileSync(localFile, JSON.stringify({
+      model: "y",
+      permissions: { allow: ["Bash(echo keep)"], deny: ["Bash(rm)"] },
+    }));
+
     await modeCmd(r, "supervised", out);
-    expect(text()).toMatch(/settings\.json.*allows/s);
-    lines = [];
-    writeFileSync(join(r, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["mcp__harness"] } }));
-    await modeCmd(r, "supervised", out);
-    expect(text()).toMatch(/settings\.json.*allows/s);
-    lines = [];
-    writeFileSync(join(r, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["mcp__harness__status"] } }));
-    await modeCmd(r, "supervised", out);
-    expect(text()).not.toMatch(/allows/);
+
+    const warning = lines.find((l) => l.includes("Warning:")) ?? "";
+    expect(warning).toContain("mcp__harness__merge");
+    expect(warning).toContain("mcp__harness__cancel*");
+    expect(warning).not.toContain("mcp__harness__status");
+    expect(warning).not.toContain("mcp__harness__wait");
+    expect(warning).not.toContain("Bash(npm test)");
+    expect(readFileSync(settingsFile(r), "utf8")).toBe(committed);
+    const local = JSON.parse(readFileSync(localFile, "utf8"));
+    expect(local.model).toBe("y");
+    expect(local.permissions.deny).toEqual(["Bash(rm)"]);
+    expect(local.permissions.allow).toContain("Bash(echo keep)");
+    expect(local.permissions.allow).toContain("mcp__harness__status");
+    expect(local.permissions.allow).not.toContain("mcp__harness__merge");
   });
 });
 
