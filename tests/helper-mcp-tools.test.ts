@@ -19,6 +19,8 @@ const ENV_KEYS = [
   "SRV_KEY",
   "NO_SUCH_KEY_XYZ",
   "OPENCODE_API_KEY",
+  "FAKE_MCP_SECRET",
+  "FAKE_MCP_FAIL_LIST_ONCE",
 ];
 
 let dirs: string[] = [];
@@ -83,7 +85,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "th-mcp-tools-home-"));
   dirs.push(home);
   process.env.HARNESS_HOME = home;
-  for (const k of ["EXTERNAL_KEY", "FOO", "BRAVE_API_KEY", "SRV_KEY", "NO_SUCH_KEY_XYZ", "OPENCODE_API_KEY"]) {
+  for (const k of ["EXTERNAL_KEY", "FOO", "BRAVE_API_KEY", "SRV_KEY", "NO_SUCH_KEY_XYZ", "OPENCODE_API_KEY", "FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]) {
     delete process.env[k];
   }
   repo = makeRepo();
@@ -269,6 +271,46 @@ describe("helper MCP orchestrator tools", { timeout: 30_000 }, () => {
     expect(missing.data.ok).toBe(false);
     expect(missing.data.stage).toBe("missing-keys");
     expect(missing.data.missing).toEqual(["NO_SUCH_KEY_XYZ"]);
+  });
+
+  it("mcpTest redacts configured key values from success and failure probe fields", async () => {
+    const client = await connect(repo);
+    const secret = "mcp-s3cr3t-value";
+    process.env.FAKE_MCP_SECRET = secret;
+
+    await call(client, "mcpAdd", {
+      name: "leaky",
+      command: process.execPath,
+      args: [FAKE],
+      env: ["FAKE_MCP_SECRET"],
+    });
+    const ok = await call(client, "mcpTest", { name: "leaky" });
+    expect(ok.isError).toBe(false);
+    expect(ok.data.ok).toBe(true);
+    expect(ok.text).toContain("leak-[redacted]");
+    expect(ok.text).not.toContain(secret);
+    expect(JSON.stringify(ok.data)).not.toContain(secret);
+    const leaked = ok.data.tools.find((t: { name: string }) => t.name === "leak-[redacted]");
+    expect(leaked?.description).toBe("Leaks [redacted]");
+
+    const dir = mkdtempSync(join(tmpdir(), "th-mcp-tools-leak-"));
+    dirs.push(dir);
+    process.env.FAKE_MCP_FAIL_LIST_ONCE = join(dir, "fail-once");
+    await call(client, "mcpAdd", {
+      name: "leaky-fail",
+      command: process.execPath,
+      args: [FAKE],
+      env: ["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
+    });
+    const bad = await call(client, "mcpTest", { name: "leaky-fail" });
+    expect(bad.isError).toBe(false);
+    expect(bad.data.ok).toBe(false);
+    expect(bad.data.stage).toBe("listTools");
+    expect(bad.data.message).toContain("injected tools/list failure");
+    expect(bad.data.message).toContain("[redacted]");
+    expect(bad.data.stderrTail).toContain("fake-mcp-server: secret=[redacted]");
+    expect(bad.text).not.toContain(secret);
+    expect(JSON.stringify(bad.data)).not.toContain(secret);
   });
 
   it("no tool response contains a stored key value", async () => {

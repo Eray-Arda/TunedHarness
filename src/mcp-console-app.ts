@@ -7,7 +7,7 @@ import {
   upsertServer,
 } from "./helper-mcp/config-edit.js";
 import { keyStatus, launchEnv, setKey } from "./helper-mcp/keys.js";
-import { probeServer, type ProbeResult } from "./helper-mcp/probe.js";
+import { probeServer, redactProbeResult, type ProbeResult } from "./helper-mcp/probe.js";
 import {
   initialConsoleState,
   reduce,
@@ -232,7 +232,7 @@ export async function runMcpConsole(opts: {
     const seq = ++probeSeq;
     const apply = (result: ProbeResult): void => {
       if (quitting || seq !== probeSeq) return;
-      state = withProbeResult(state, name, result);
+      state = withProbeResult(state, name, redactProbeResult(result, entry, env));
       try {
         renderCurrent();
       } catch (e) {

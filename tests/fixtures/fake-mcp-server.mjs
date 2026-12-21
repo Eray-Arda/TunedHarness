@@ -18,8 +18,10 @@ const record = (line) => {
   if (logFile) appendFileSync(logFile, `${line}\n`);
 };
 
+const secret = process.env.FAKE_MCP_SECRET;
 record("start");
 process.stderr.write("fake-mcp-server: started\n");
+if (secret) writeSync(2, `fake-mcp-server: secret=${secret}\n`);
 
 if (process.env.FAKE_MCP_EXIT_AT_START === "1") {
   writeSync(2, "fake-mcp-server: exiting at start\n");
@@ -48,7 +50,9 @@ if (failListMarker && !existsSync(failListMarker)) {
     { capabilities: { tools: { listChanged: false } }, instructions: "fake instructions" },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    throw new Error("injected tools/list failure");
+    throw new Error(
+      secret ? `injected tools/list failure: ${secret}` : "injected tools/list failure",
+    );
   });
   await waitForStart();
   await server.connect(new StdioServerTransport());
@@ -108,6 +112,20 @@ if (failListMarker && !existsSync(failListMarker)) {
       return { content: [{ type: "text", text: `summary:${args.key}` }] };
     },
   );
+
+  if (secret) {
+    server.registerTool(
+      `leak-${secret}`,
+      {
+        description: `Leaks ${secret}`,
+        inputSchema: { query: z.string().optional() },
+      },
+      async () => {
+        record("call leak");
+        return { content: [{ type: "text", text: `leaked:${secret}` }] };
+      },
+    );
+  }
 
   await waitForStart();
   await server.connect(new StdioServerTransport());

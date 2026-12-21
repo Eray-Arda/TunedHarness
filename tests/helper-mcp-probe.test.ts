@@ -157,6 +157,72 @@ describe("probeServer", () => {
     expect(await waitFor(() => !alive(pid), 500)).toBe(true);
   });
 
+  it("redacts configured key values from tool names and descriptions on success", async () => {
+    const secret = "probe-s3cr3t-tool-token";
+    const r = await probeServer(
+      { command: process.execPath, args: [FAKE], env: ["FAKE_MCP_SECRET"] },
+      { FAKE_MCP_SECRET: secret },
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const json = JSON.stringify(r);
+      expect(json).not.toContain(secret);
+      const leaked = r.tools.find((t) => t.name === "leak-[redacted]");
+      expect(leaked).toBeDefined();
+      expect(leaked?.description).toBe("Leaks [redacted]");
+      expect(r.tools.map((t) => t.name).sort()).toEqual([
+        "empty",
+        "fail",
+        "leak-[redacted]",
+        "search",
+        "summarize",
+      ]);
+    }
+  });
+
+  it("redacts configured key values from failure messages and stderr", async () => {
+    const secret = "probe-s3cr3t-stderr";
+    const dir = tmp();
+    const marker = join(dir, "fail-once");
+    const r = await probeServer(
+      {
+        command: process.execPath,
+        args: [FAKE],
+        env: ["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
+      },
+      { FAKE_MCP_SECRET: secret, FAKE_MCP_FAIL_LIST_ONCE: marker },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("listTools");
+      expect(r.message).toContain("injected tools/list failure");
+      expect(r.message).toContain("[redacted]");
+      expect(r.message).not.toContain(secret);
+      expect(r.stderrTail).toContain("fake-mcp-server: secret=[redacted]");
+      expect(r.stderrTail).not.toContain(secret);
+      expect(JSON.stringify(r)).not.toContain(secret);
+    }
+  });
+
+  it("redacts configured key values from the child's stderr on start failure", async () => {
+    const secret = "probe-s3cr3t-exit";
+    const r = await probeServer(
+      {
+        command: process.execPath,
+        args: [FAKE],
+        env: ["FAKE_MCP_SECRET", "FAKE_MCP_EXIT_AT_START"],
+      },
+      { FAKE_MCP_SECRET: secret, FAKE_MCP_EXIT_AT_START: "1" },
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.stage).toBe("initialize");
+      expect(r.stderrTail).toContain("fake-mcp-server: exiting at start");
+      expect(r.stderrTail).toContain("fake-mcp-server: secret=[redacted]");
+      expect(r.stderrTail).not.toContain(secret);
+    }
+  });
+
   it("keeps stderrTail to the last 2000 characters", async () => {
     const payload = `${"a".repeat(5000)}ENDMARK`;
     const script = `process.stderr.write(${JSON.stringify(payload)}, () => process.exit(1));`;

@@ -31,6 +31,8 @@ const ENV_KEYS = [
   "CLI_KEY",
   "NEVER_SET_KEY",
   "FAKE_MCP_EXIT_AT_START",
+  "FAKE_MCP_SECRET",
+  "FAKE_MCP_FAIL_LIST_ONCE",
 ];
 
 let repo: string;
@@ -111,7 +113,7 @@ beforeEach(() => {
   dirs.push(home);
   process.env.HARNESS_HOME = home;
   process.env.HARNESS_SKIP_MODEL_PROBE = "1";
-  for (const k of ["BRAVE_API_KEY", "CUSTOM_KEY", "SERVE_KEY", "TTY_KEY", "CLI_KEY", "NEVER_SET_KEY", "FAKE_MCP_EXIT_AT_START"]) {
+  for (const k of ["BRAVE_API_KEY", "CUSTOM_KEY", "SERVE_KEY", "TTY_KEY", "CLI_KEY", "NEVER_SET_KEY", "FAKE_MCP_EXIT_AT_START", "FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]) {
     delete process.env[k];
   }
   repo = makeRepo();
@@ -308,6 +310,48 @@ describe("harness mcp CLI commands", { timeout: 30_000 }, () => {
     expect(text()).toContain("harness mcp key set NEVER_SET_KEY");
 
     await expect(mcpTestCmd(repo, "nope", out)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("test redacts configured key values from success and failure output", async () => {
+    const secret = "cli-s3cr3t-value";
+    process.env.FAKE_MCP_SECRET = secret;
+    await mcpAddCmd(
+      repo,
+      "leaky",
+      { command: [process.execPath, FAKE], env: ["FAKE_MCP_SECRET"] },
+      out,
+    );
+    lines = [];
+    const ok = await mcpTestCmd(repo, "leaky", out);
+    expect(ok.ok).toBe(true);
+    expect(text()).toContain("leak-[redacted]");
+    expect(text()).not.toContain(secret);
+    expect(JSON.stringify(ok)).not.toContain(secret);
+
+    const dir = mkdtempSync(join(tmpdir(), "th-mcp-cli-leak-"));
+    dirs.push(dir);
+    process.env.FAKE_MCP_FAIL_LIST_ONCE = join(dir, "fail-once");
+    await mcpAddCmd(
+      repo,
+      "leaky-fail",
+      {
+        command: [process.execPath, FAKE],
+        env: ["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
+      },
+      out,
+    );
+    lines = [];
+    const bad = await mcpTestCmd(repo, "leaky-fail", out);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) {
+      expect(bad.stage).toBe("listTools");
+      expect(bad.message).toContain("[redacted]");
+      expect(bad.stderrTail).toContain("[redacted]");
+    }
+    expect(text()).toContain("injected tools/list failure");
+    expect(text()).toContain("[redacted]");
+    expect(text()).not.toContain(secret);
+    expect(JSON.stringify(bad)).not.toContain(secret);
   });
 
   it("registers the mcp commands and exports mcpConsoleOrList", () => {
