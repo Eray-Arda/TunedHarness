@@ -25,6 +25,13 @@ export interface NotifyConfig {
   timeoutSeconds: number;
 }
 
+export interface NativeConfig {
+  /** Native deepseek-harness runtime: max context tokens (default 1,000,000). */
+  contextWindow: number;
+  /** Native deepseek-harness runtime: max output tokens (default 49,152); must not exceed contextWindow. */
+  maxOutputTokens: number;
+}
+
 export interface Profile {
   backend: Backend;
   /** Helper launcher runtime; absent means "claude-code". Independent of backend. */
@@ -34,10 +41,8 @@ export interface Profile {
   tokenEnv?: string;
   /** Helper reasoning effort (--effort): "high" (default) or "max"; a role's or dispatch's effort overrides this. */
   effort?: Effort;
-  /** Native deepseek-harness runtime only: max context tokens (default 1,000,000). */
-  contextWindow?: number;
-  /** Native deepseek-harness runtime only: max output tokens (default 49,152); must not exceed contextWindow. */
-  maxOutputTokens?: number;
+  /** Native deepseek-harness runtime only; rejected on the claude-code runtime. */
+  native?: NativeConfig;
 }
 
 export interface McpCacheConfig {
@@ -180,6 +185,13 @@ const mcpCacheSchema = z
     };
   });
 
+const nativeConfigSchema = z
+  .object({
+    contextWindow: z.number().int().positive().optional(),
+    maxOutputTokens: z.number().int().positive().optional(),
+  })
+  .optional();
+
 const profileSchema = z
   .object({
     backend: z.enum(BACKENDS),
@@ -188,8 +200,7 @@ const profileSchema = z
     baseUrl: z.string().optional(),
     tokenEnv: z.string().optional(),
     effort: z.enum(EFFORT_LEVELS).optional(),
-    contextWindow: z.number().int().positive().optional(),
-    maxOutputTokens: z.number().int().positive().optional(),
+    native: nativeConfigSchema,
   })
   .superRefine((p, ctx) => {
     if (p.backend === "custom" && (!p.baseUrl || !p.tokenEnv)) {
@@ -214,38 +225,43 @@ const profileSchema = z
       });
     }
     if (p.runtime !== "deepseek-harness") {
-      if (p.contextWindow !== undefined) {
+      if (p.native !== undefined) {
         ctx.addIssue({
           code: "custom",
-          path: ["contextWindow"],
-          message: "contextWindow is only supported with runtime 'deepseek-harness' (not 'claude-code')",
-        });
-      }
-      if (p.maxOutputTokens !== undefined) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["maxOutputTokens"],
-          message: "maxOutputTokens is only supported with runtime 'deepseek-harness' (not 'claude-code')",
+          path: ["native"],
+          message: "native config is only supported with runtime 'deepseek-harness' (not 'claude-code')",
         });
       }
     } else {
-      const contextWindow = p.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-      const maxOutputTokens = p.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+      if (p.backend === "anthropic" || p.backend === "custom") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["backend"],
+          message: `runtime 'deepseek-harness' does not support backend '${p.backend}' yet`,
+        });
+      }
+      const contextWindow = p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const maxOutputTokens = p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
       if (maxOutputTokens > contextWindow) {
         ctx.addIssue({
           code: "custom",
-          path: ["maxOutputTokens"],
+          path: ["native", "maxOutputTokens"],
           message: `maxOutputTokens must be <= contextWindow (${maxOutputTokens} > ${contextWindow})`,
         });
       }
     }
   })
   .transform((p): Profile => {
-    if (p.runtime !== "deepseek-harness") return p;
+    if (p.runtime !== "deepseek-harness") {
+      const { native: _native, ...legacy } = p;
+      return legacy;
+    }
     return {
       ...p,
-      contextWindow: p.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-      maxOutputTokens: p.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      native: {
+        contextWindow: p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        maxOutputTokens: p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      },
     };
   });
 
