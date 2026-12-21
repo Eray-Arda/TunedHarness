@@ -3,7 +3,9 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES, isReservedMcpEnvName,
+  loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
+  CREDENTIAL_ENV_NAMES, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_RUNTIME, RUNTIMES,
+  isReservedMcpEnvName, resolveRuntime,
 } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 
@@ -109,6 +111,142 @@ describe("loadConfig", () => {
   it("scrubs CLAUDE_CODE_EFFORT_LEVEL from inherited helper env and reserves it from MCP env", () => {
     expect(SCRUBBED_ENV_NAMES).toContain("CLAUDE_CODE_EFFORT_LEVEL");
     expect(isReservedMcpEnvName("CLAUDE_CODE_EFFORT_LEVEL")).toBe(true);
+  });
+
+  it("treats DEEPSEEK_API_KEY as a reserved credential and scrubbed env variable", () => {
+    expect(CREDENTIAL_ENV_NAMES).toContain("DEEPSEEK_API_KEY");
+    expect(SCRUBBED_ENV_NAMES).toContain("DEEPSEEK_API_KEY");
+    expect(isReservedMcpEnvName("DEEPSEEK_API_KEY")).toBe(true);
+    write(DEFAULT_CONFIG_YAML + "\nhelper:\n  mcpServers:\n    brave:\n      command: npx\n      env: [DEEPSEEK_API_KEY]\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+  });
+
+  it("migrates absent profile runtime to claude-code independently of backend and keeps native unset", () => {
+    expect([...RUNTIMES]).toEqual(["claude-code", "deepseek-harness"]);
+    expect(DEFAULT_RUNTIME).toBe("claude-code");
+    write(DEFAULT_CONFIG_YAML);
+    const legacy = loadConfig(repo);
+    expect(legacy.profiles["go-deepseek"].runtime).toBe("claude-code");
+    expect(legacy.profiles["go-deepseek"].backend).toBe("opencode-go");
+    expect(legacy.profiles["go-deepseek"].native).toBeUndefined();
+    write("roles:\n  coder: { profile: p }\nprofiles:\n  p: { backend: anthropic, model: m }\n");
+    const cfg = loadConfig(repo);
+    expect(cfg.profiles.p.runtime).toBe("claude-code");
+    expect(cfg.profiles.p.native).toBeUndefined();
+    expect(resolveRuntime(cfg.profiles.p)).toBe("claude-code");
+    expect(resolveRuntime(undefined)).toBe("claude-code");
+    write("roles: {}\nprofiles:\n  p: { backend: opencode-go, model: m, runtime: claude-code }\n");
+    expect(loadConfig(repo).profiles.p.runtime).toBe("claude-code");
+  });
+
+  it("accepts deepseek-harness runtime with opencode-go provider or deepseek backend requiring tokenEnv", () => {
+    write(
+      "roles: {}\nprofiles:\n" +
+        "  go: { backend: opencode-go, model: m, runtime: deepseek-harness }\n" +
+        "  ds: { backend: deepseek, model: m, runtime: deepseek-harness, tokenEnv: DEEPSEEK_API_KEY }\n",
+    );
+    const cfg = loadConfig(repo);
+    expect(cfg.profiles.go.runtime).toBe("deepseek-harness");
+    expect(resolveRuntime(cfg.profiles.go)).toBe("deepseek-harness");
+    expect(cfg.profiles.ds.backend).toBe("deepseek");
+    expect(cfg.profiles.ds.tokenEnv).toBe("DEEPSEEK_API_KEY");
+    for (const bad of [
+      "  ds: { backend: deepseek, model: m, runtime: deepseek-harness }\n",
+      "  ds: { backend: deepseek, model: m, runtime: deepseek-harness, tokenEnv: '' }\n",
+      "  ds: { backend: deepseek, model: m, runtime: deepseek-harness, tokenEnv: '   ' }\n",
+    ]) {
+      write("roles: {}\nprofiles:\n" + bad);
+      expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    }
+  });
+
+  it("rejects unsupported anthropic and custom backends for deepseek-harness runtime", () => {
+    for (const profile of [
+      "{ backend: anthropic, model: m, runtime: deepseek-harness }",
+      "{ backend: custom, model: m, runtime: deepseek-harness, baseUrl: 'https://x.example/api', tokenEnv: MY_TOK }",
+    ]) {
+      write(`roles: {}\nprofiles:\n  p: ${profile}\n`);
+      const e = codeOf(() => loadConfig(repo));
+      expect(e.code).toBe("BAD_CONFIG");
+      expect(e.message).toContain("deepseek-harness");
+      expect(e.message).toContain("backend");
+    }
+  });
+
+  it("rejects backend deepseek for claude-code runtime (absent or explicit)", () => {
+    for (const runtime of ["", ", runtime: claude-code"]) {
+      write(`roles: {}\nprofiles:\n  ds: { backend: deepseek, model: m, tokenEnv: DEEPSEEK_API_KEY${runtime} }\n`);
+      const e = codeOf(() => loadConfig(repo));
+      expect(e.code).toBe("BAD_CONFIG");
+      expect(e.message).toContain("deepseek");
+      expect(e.message).toContain("deepseek-harness");
+    }
+  });
+
+  it("defaults nested native.contextWindow and native.maxOutputTokens and validates positive integers and output<=context", () => {
+    expect(DEFAULT_CONTEXT_WINDOW).toBe(1000000);
+    expect(DEFAULT_MAX_OUTPUT_TOKENS).toBe(49152);
+    const native = (extra = "") =>
+      `roles: {}\nprofiles:\n  n: { backend: opencode-go, model: m, runtime: deepseek-harness${extra} }\n`;
+    write(native());
+    let cfg = loadConfig(repo);
+    expect(cfg.profiles.n.native).toEqual({ contextWindow: 1000000, maxOutputTokens: 49152 });
+
+    write(native(", native: { contextWindow: 200000, maxOutputTokens: 8192 }"));
+    cfg = loadConfig(repo);
+    expect(cfg.profiles.n.native).toEqual({ contextWindow: 200000, maxOutputTokens: 8192 });
+
+    write(native(", native: { contextWindow: 200000, maxOutputTokens: 200000 }"));
+    expect(loadConfig(repo).profiles.n.native?.maxOutputTokens).toBe(200000);
+
+    write(native(", native: { contextWindow: 200000 }"));
+    expect(loadConfig(repo).profiles.n.native?.maxOutputTokens).toBe(49152);
+
+    write(native(", native: { maxOutputTokens: 8192 }"));
+    expect(loadConfig(repo).profiles.n.native).toEqual({ contextWindow: 1000000, maxOutputTokens: 8192 });
+
+    for (const bad of [
+      ", native: { contextWindow: 200000, maxOutputTokens: 200001 }",
+      ", native: { maxOutputTokens: 1000001 }",
+      ", native: { contextWindow: 41000 }",
+      ", native: { contextWindow: 0 }",
+      ", native: { contextWindow: -1 }",
+      ", native: { contextWindow: 1.5 }",
+      ", native: { contextWindow: '1000000' }",
+      ", native: { maxOutputTokens: 0 }",
+      ", native: { maxOutputTokens: -1 }",
+      ", native: { maxOutputTokens: 1.5 }",
+      ", native: { maxOutputTokens: '49152' }",
+      ", native: true",
+      ", native: 'limits'",
+    ]) {
+      write(native(bad));
+      expect(codeOf(() => loadConfig(repo)).code, bad).toBe("BAD_CONFIG");
+    }
+  });
+
+  it("rejects nested native config for claude-code runtime (absent or explicit)", () => {
+    for (const runtime of ["", ", runtime: claude-code"]) {
+      for (const native of [
+        "native: { contextWindow: 1000000, maxOutputTokens: 49152 }",
+        "native: { contextWindow: 1000000 }",
+        "native: { maxOutputTokens: 49152 }",
+        "native: {}",
+      ]) {
+        write(`roles: {}\nprofiles:\n  p: { backend: opencode-go, model: m${runtime}, ${native} }\n`);
+        const e = codeOf(() => loadConfig(repo));
+        expect(e.code).toBe("BAD_CONFIG");
+        expect(e.message).toContain("native");
+        expect(e.message).toContain("deepseek-harness");
+      }
+    }
+  });
+
+  it("rejects an unknown runtime", () => {
+    for (const runtime of ["native", "deepseek", "claude", "Claude-Code"]) {
+      write(`roles: {}\nprofiles:\n  p: { backend: opencode-go, model: m, runtime: ${runtime} }\n`);
+      expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    }
   });
 
   it("role pointing to unknown profile", () => {

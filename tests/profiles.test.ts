@@ -83,6 +83,7 @@ describe("buildHelperLaunch", () => {
           { name: "ANTHROPIC_AUTH_TOKEN", mode: "deny" },
           { name: "ANTHROPIC_API_KEY", mode: "deny" },
           { name: "OPENCODE_API_KEY", mode: "deny" },
+          { name: "DEEPSEEK_API_KEY", mode: "deny" },
         ],
       },
     });
@@ -195,7 +196,7 @@ describe("buildHelperLaunch", () => {
     expect(s.json.env.ANTHROPIC_BASE_URL).toBe("https://x.example/api");
     expect(s.text).not.toContain("secret9");
     expect(s.json.sandbox.credentials.envVars.map((e: any) => e.name)).toEqual([
-      "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "MY_TOK",
+      "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "MY_TOK",
     ]);
   });
 
@@ -205,7 +206,7 @@ describe("buildHelperLaunch", () => {
       { ANTHROPIC_API_KEY: "secret" },
     );
     const names = settingsOf(l).json.sandbox.credentials.envVars.map((e: any) => e.name);
-    expect(names).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"]);
+    expect(names).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
   });
 
   it("helper defaults: no network domains, no web tools", () => {
