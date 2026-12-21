@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -96,15 +96,14 @@ describe("stale lock recovery and mutual exclusion", () => {
   it("cleans crash-left private guard temp directories", () => {
     const f = join(tempDir(), ".lock");
     const dead = deadPid();
-    const tmpRoot = `${f}.guard.tmp`;
-    mkdirSync(tmpRoot);
-    const deadTemp = join(tmpRoot, `${dead}-0123456789abcdef`);
+    const marker = `${dead}-0123456789abcdef`;
+    const deadTemp = `${f}.guard.${marker}`;
     mkdirSync(deadTemp);
-    writeFileSync(join(deadTemp, `${dead}-0123456789abcdef`), String(dead));
+    writeFileSync(join(deadTemp, marker), String(dead));
 
     expect(tryAcquireLock(f)).toBe(true);
     expect(existsSync(f)).toBe(true);
-    expect(existsSync(tmpRoot)).toBe(false);
+    expect(existsSync(deadTemp)).toBe(false);
     releaseLock(f);
     expect(existsSync(f)).toBe(false);
   });
@@ -155,13 +154,16 @@ describe("stale lock recovery and mutual exclusion", () => {
     await crasherExited;
     expect(readFileSync(lockPath, "utf8")).toBe(String(crasher.pid));
 
-    // Also leave a stale sidecar guard from the dead owner to exercise guard crash recovery.
+    // Also leave a stale sidecar guard and a crash-left private temp directory for that dead owner.
     const staleGuard = `${lockPath}.guard`;
     mkdirSync(staleGuard);
     writeFileSync(join(staleGuard, `${crasher.pid}-deadbeef`), String(crasher.pid));
+    const staleTemp = `${lockPath}.guard.${crasher.pid}-abcdef`;
+    mkdirSync(staleTemp);
+    writeFileSync(join(staleTemp, `${crasher.pid}-abcdef`), String(crasher.pid));
 
-    const workers = 5;
-    const iterations = 4;
+    const workers = 8;
+    const iterations = 6;
     const logs = Array.from({ length: workers }, (_, i) => join(dir, `w-${i}.log`));
     const exits: Promise<number | null>[] = [];
     const errors: string[] = [];
@@ -181,7 +183,8 @@ describe("stale lock recovery and mutual exclusion", () => {
     expect(errors.join("")).toBe("");
     expect(existsSync(lockPath)).toBe(false);
     expect(existsSync(staleGuard)).toBe(false);
-    expect(existsSync(`${lockPath}.guard.tmp`)).toBe(false);
+    expect(existsSync(staleTemp)).toBe(false);
+    expect(readdirSync(dir).filter((name) => name.includes(".guard"))).toEqual([]);
 
     const seen = new Set<string>();
     let violations = 0;

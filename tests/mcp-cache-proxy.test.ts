@@ -267,8 +267,12 @@ describe("mcp cache proxy", { timeout: 20_000 }, () => {
   it("concurrent identical queries make one upstream call", async () => {
     const h = makeHarness();
     const delay = { FAKE_MCP_DELAY_MS: "800" };
-    const a = await h.connect({ env: delay });
-    const b = await h.connect({ env: delay });
+    const a = await h.connect({ env: delay, stderr: "pipe" });
+    const b = await h.connect({ env: delay, stderr: "pipe" });
+    const stderrA: string[] = [];
+    const stderrB: string[] = [];
+    a.transport.stderr?.on("data", (chunk: Buffer | string) => stderrA.push(chunk.toString()));
+    b.transport.stderr?.on("data", (chunk: Buffer | string) => stderrB.push(chunk.toString()));
     const [ra, rb] = await Promise.all([
       call(a.client, "search", { query: "same" }),
       call(b.client, "search", { query: "same" }),
@@ -281,6 +285,9 @@ describe("mcp cache proxy", { timeout: 20_000 }, () => {
     expect(text(ra)).toBe("result:same:0:noenv");
     expect(text(rb)).toBe(text(ra));
     expect(calls(h.log(), "search")).toBe(1);
+    const stderr = stderrA.join("") + stderrB.join("");
+    expect(stderr).not.toContain("mcp-cache:");
+    expect(stderr).not.toContain("without a lock");
   });
 
   it("an expired leftover is not served while another process refreshes", async () => {

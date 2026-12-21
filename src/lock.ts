@@ -3,7 +3,7 @@ import {
   rmdirSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { HarnessError } from "./errors.js";
 
 const GIVE_UP_MS = 90_000;
@@ -32,15 +32,10 @@ function readOwner(file: string): number | undefined {
 interface LockGuard {
   dir: string;
   markerPath: string;
-  tmpRoot: string;
 }
 
 function guardDirFor(file: string): string {
   return `${file}.guard`;
-}
-
-function guardTmpRootFor(file: string): string {
-  return `${file}.guard.tmp`;
 }
 
 /**
@@ -74,24 +69,29 @@ function clearStaleGuard(dir: string): "held" | "retry" {
 }
 
 /**
- * Remove private temp directories left behind by crashed guard acquirers. Each temp directory is
- * uniquely named `<pid>-<nonce>` and contains a marker with the same name, so cleanup only unlinks
- * exact observed dead-owner names and only removes the directory when empty; a fresh temp directory
- * (live pid) or a directory atomically repopulated by a fresh owner is never deleted.
+ * Remove private temp directories left behind by crashed guard acquirers. Each temp directory is a
+ * unique sibling `<guard>.<pid>-<nonce>` containing a marker with the same `<pid>-<nonce>` name;
+ * cleanup only unlinks exact observed dead-owner marker names and only removes the directory when
+ * empty. A live owner's temp directory is never touched, and there is no shared temp parent to
+ * delete/recreate concurrently.
  */
-function clearStaleGuardTemps(tmpRoot: string): void {
+function clearStaleGuardTemps(dir: string): void {
+  const parent = dirname(dir);
+  const prefix = `${basename(dir)}.`;
   let names: string[];
   try {
-    names = readdirSync(tmpRoot);
+    names = readdirSync(parent);
   } catch {
     return;
   }
   for (const name of names) {
-    const match = GUARD_MARKER_RE.exec(name);
+    if (!name.startsWith(prefix)) continue;
+    const marker = name.slice(prefix.length);
+    const match = GUARD_MARKER_RE.exec(marker);
     if (!match) continue;
     const pid = Number(match[1]);
     if (!Number.isInteger(pid) || pid <= 0 || pidAlive(pid)) continue;
-    const tempDir = join(tmpRoot, name);
+    const tempDir = join(parent, name);
     let inner: string[];
     try {
       inner = readdirSync(tempDir);
@@ -99,7 +99,7 @@ function clearStaleGuardTemps(tmpRoot: string): void {
       continue;
     }
     for (const entry of inner) {
-      if (entry === name) {
+      if (entry === marker) {
         try { unlinkSync(join(tempDir, entry)); } catch { /* already gone */ }
       }
     }
@@ -115,23 +115,18 @@ function clearStaleGuardTemps(tmpRoot: string): void {
  */
 function tryAcquireGuard(file: string): LockGuard | undefined {
   const dir = guardDirFor(file);
-  const tmpRoot = guardTmpRootFor(file);
+  clearStaleGuardTemps(dir);
   for (let attempt = 0; attempt < GUARD_RETRY_ATTEMPTS; attempt++) {
-    try {
-      mkdirSync(tmpRoot);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    clearStaleGuardTemps(tmpRoot);
     const marker = `${process.pid}-${randomBytes(8).toString("hex")}`;
-    const tmp = join(tmpRoot, marker);
+    const tmp = `${dir}.${marker}`;
+    let created = false;
     let moved = false;
     try {
       try {
         mkdirSync(tmp);
+        created = true;
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") continue; // tmpRoot was removed by a concurrent rmdir
         if (code === "EEXIST") continue; // astronomically unlikely nonce collision
         throw e;
       }
@@ -139,19 +134,17 @@ function tryAcquireGuard(file: string): LockGuard | undefined {
       try {
         renameSync(tmp, dir);
         moved = true;
-        try { rmdirSync(tmpRoot); } catch { /* another acquirer's temp or already gone */ }
-        return { dir, markerPath: join(dir, marker), tmpRoot };
+        return { dir, markerPath: join(dir, marker) };
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOTDIR" && code !== "EISDIR" && code !== "ENOENT") {
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOTDIR" && code !== "EISDIR") {
           throw e;
         }
       }
     } finally {
-      if (!moved) {
+      if (created && !moved) {
         try { unlinkSync(join(tmp, marker)); } catch { /* ignore */ }
         try { rmdirSync(tmp); } catch { /* ignore */ }
-        try { rmdirSync(tmpRoot); } catch { /* ignore */ }
       }
     }
     const status = clearStaleGuard(dir);
@@ -165,7 +158,6 @@ function releaseGuard(guard: LockGuard): void {
   // directory before the rmdir below, rmdir fails (nonempty) and the fresh guard is untouched.
   try { unlinkSync(guard.markerPath); } catch { /* already gone */ }
   try { rmdirSync(guard.dir); } catch { /* already gone or replaced by a fresh guard */ }
-  try { rmdirSync(guard.tmpRoot); } catch { /* not empty (other acquirers) or already gone */ }
 }
 
 /** Create the pid-bearing lock file only when absent; never replaces an existing file. */
