@@ -66,6 +66,23 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+/** Only real positive pids belonging to another process are safe to signal in cleanup. */
+function validPid(pid: number | undefined): pid is number {
+  return pid !== undefined && Number.isInteger(pid) && pid > 0 && pid !== process.pid;
+}
+
+/** Read a fixture pid file only once it holds a complete positive integer pid. */
+function readPidFile(file: string): number | undefined {
+  try {
+    const raw = readFileSync(file, "utf8").trim();
+    if (!/^\d+$/.test(raw)) return undefined;
+    const pid = Number(raw);
+    return validPid(pid) ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function until(cond: () => boolean, ms = 8000): Promise<boolean> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -89,15 +106,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  const pids: number[] = [...extraPids];
+  const recorded: number[] = [...extraPids];
   for (const m of managers) {
     try {
       for (const j of m.status()) {
-        if (j.pid !== undefined) pids.push(j.pid);
-        if (j.helperPid !== undefined) pids.push(j.helperPid);
+        if (j.pid !== undefined) recorded.push(j.pid);
+        if (j.helperPid !== undefined) recorded.push(j.helperPid);
       }
     } catch { /* ignore */ }
   }
+  const pids = [...new Set(recorded.filter(validPid))];
   for (const pid of pids) {
     try { process.kill(-pid, "SIGKILL"); } catch {
       try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
@@ -135,14 +153,37 @@ describe("runner robustness", { timeout: 45_000 }, () => {
     expect(readJob(jobDir(repo, jobId)).state).toBe("cancelled");
   });
 
+  it("does not spawn a helper when the job record disappears during setup", async () => {
+    const repo = makeRepo();
+    const cfg = join(repo, ".harness", "config.yaml");
+    writeFileSync(
+      cfg,
+      readFileSync(cfg, "utf8") + `worktree:\n  setup: ${JSON.stringify("echo $$ > setup.pid; sleep 1")}\n`,
+    );
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "record gone" });
+    const worktree = join(repo, ".harness", "worktrees", jobId);
+    expect(await until(() => existsSync(join(worktree, "setup.pid")), 8000)).toBe(true);
+    const runnerPid = m.status(jobId)[0].pid;
+    expect(validPid(runnerPid)).toBe(true);
+    if (!validPid(runnerPid)) throw new Error("runner pid missing");
+    rmSync(join(jobDir(repo, jobId), "job.json"), { force: true });
+    expect(await until(() => !alive(runnerPid), 6000)).toBe(true);
+    const sideDir = join(process.env.FAKE_SIDE_DIR!, jobId);
+    expect(existsSync(join(sideDir, "prompt.txt"))).toBe(false);
+    expect(existsSync(join(sideDir, "helper.pid"))).toBe(false);
+  });
+
   it("SIGKILLs a helper that ignores SIGTERM after a wrong permission mode", async () => {
     process.env.FAKE_MODE = "default-mode-ignore-term";
     const repo = makeRepo();
     const m = mgr(repo);
     const { jobId } = await m.dispatch({ role: "coder", task: "x" });
     const helperPidFile = join(process.env.FAKE_SIDE_DIR!, jobId, "helper.pid");
-    expect(await until(() => existsSync(helperPidFile))).toBe(true);
-    const helperPid = Number(readFileSync(helperPidFile, "utf8").trim());
+    expect(await until(() => readPidFile(helperPidFile) !== undefined)).toBe(true);
+    const helperPid = readPidFile(helperPidFile);
+    expect(validPid(helperPid)).toBe(true);
+    if (!validPid(helperPid)) throw new Error("helper pid fixture not readable");
     extraPids.push(helperPid);
     const runnerPid = m.status(jobId)[0].pid;
     const started = Date.now();
@@ -151,7 +192,7 @@ describe("runner robustness", { timeout: 45_000 }, () => {
     expect(job.error).toContain("permission mode 'default'");
     expect(Date.now() - started).toBeLessThan(12_000);
     expect(await until(() => !alive(helperPid), 3000)).toBe(true);
-    if (runnerPid !== undefined) expect(await until(() => !alive(runnerPid), 3000)).toBe(true);
+    if (validPid(runnerPid)) expect(await until(() => !alive(runnerPid), 3000)).toBe(true);
   });
 
   it("decodes split UTF-8 chunks without corrupting a partial final line", async () => {

@@ -411,19 +411,30 @@ verify:
     const verifyChildFile = join(worktree, "verify-child.pid");
     let verifyPid: number | undefined;
     let verifyChildPid: number | undefined;
+    const readPid = (file: string): number | undefined => {
+      try {
+        const raw = readFileSync(file, "utf8").trim();
+        if (!/^\d+$/.test(raw)) return undefined;
+        const pid = Number(raw);
+        return Number.isInteger(pid) && pid > 0 && pid !== process.pid ? pid : undefined;
+      } catch {
+        return undefined;
+      }
+    };
     const killGroup = (pid: number | undefined) => {
-      if (pid === undefined || !Number.isInteger(pid) || pid <= 0) return;
+      if (pid === undefined || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
       try { process.kill(-pid, "SIGKILL"); } catch {
         try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
       }
     };
     try {
-      const nonEmpty = (file: string): boolean => existsSync(file) && readFileSync(file, "utf8").trim() !== "";
-      expect(await until(() => nonEmpty(verifyPidFile) && nonEmpty(verifyChildFile), 20_000)).toBe(true);
-      verifyPid = Number(readFileSync(verifyPidFile, "utf8").trim());
-      verifyChildPid = Number(readFileSync(verifyChildFile, "utf8").trim());
-      expect(Number.isInteger(verifyPid) && verifyPid > 0).toBe(true);
-      expect(Number.isInteger(verifyChildPid) && verifyChildPid > 0).toBe(true);
+      expect(await until(() => readPid(verifyPidFile) !== undefined && readPid(verifyChildFile) !== undefined, 20_000))
+        .toBe(true);
+      verifyPid = readPid(verifyPidFile);
+      verifyChildPid = readPid(verifyChildFile);
+      expect(verifyPid).toBeDefined();
+      expect(verifyChildPid).toBeDefined();
+      if (verifyPid === undefined || verifyChildPid === undefined) throw new Error("verify pid fixture not readable");
       expect(alive(verifyPid)).toBe(true);
       expect(alive(verifyChildPid)).toBe(true);
       const running = m.status(c)[0];
@@ -438,12 +449,8 @@ verify:
       expect(existsSync(join(sideDir, "helper.pid"))).toBe(false);
       expect(readJob(join(repo, ".harness", "jobs", c)).state).toBe("cancelled");
     } finally {
-      if (verifyPid === undefined) {
-        try { verifyPid = Number(readFileSync(verifyPidFile, "utf8").trim()); } catch { /* never started */ }
-      }
-      if (verifyChildPid === undefined) {
-        try { verifyChildPid = Number(readFileSync(verifyChildFile, "utf8").trim()); } catch { /* never started */ }
-      }
+      if (verifyPid === undefined) verifyPid = readPid(verifyPidFile);
+      if (verifyChildPid === undefined) verifyChildPid = readPid(verifyChildFile);
       killGroup(verifyPid);
       killGroup(verifyChildPid);
     }

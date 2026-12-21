@@ -112,8 +112,10 @@ async function main(): Promise<void> {
     t.unref();
   };
   process.on("SIGTERM", onSigterm);
+  // A missing or unreadable job record means the job is gone (deleted or cleaned): treat it as
+  // stopped so cancellation checks never spawn a helper or terminalize a record that no longer exists.
   const jobNotRunning = (): boolean => {
-    try { return readJob(jobDir).state !== "running"; } catch { return false; }
+    try { return readJob(jobDir).state !== "running"; } catch { return true; }
   };
   const stopRequested = (): boolean => stopping || verifyAbort.signal.aborted;
   const cancelled = (): boolean => stopRequested() || jobNotRunning();
