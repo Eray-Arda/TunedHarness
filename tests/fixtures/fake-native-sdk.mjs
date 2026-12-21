@@ -6,6 +6,8 @@ const statePath = join(home, "fake-session.json");
 let state = { sessionId: "", seq: 0, turn: 0 };
 let timer;
 let running = false;
+let idleFirst = false;
+let interruptFails = false;
 const send = (method, params) => console.log(JSON.stringify({ jsonrpc: "2.0", method, params }));
 const response = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
 const event = (type, data) => {
@@ -19,6 +21,12 @@ function finish(reason, text) {
   if (!running) return;
   running = false;
   if (text) event("assistant/message", { turn: state.turn, step: 1, message: { content: [{ type: "text", text }] }, usage: { inputTokens: 11, outputTokens: 4, cacheReadTokens: 2 } });
+  if (idleFirst) {
+    // Simulate the runtime reporting idle before the settled turn/end event.
+    status("idle");
+    setTimeout(() => event("turn/end", { turn: state.turn, reason: { kind: reason } }), 15);
+    return;
+  }
   event("turn/end", { turn: state.turn, reason: { kind: reason } });
   status("idle");
 }
@@ -26,6 +34,8 @@ process.on("message", frame => {
   if (frame.method === "ready") {
     const tools = ["read_file", "bash", "write_file", "edit_file"].map(name => "mcp__tuned_workspace__" + name);
     process.send({ type: "tuned-control-result", id: frame.id, ok: true, tools });
+  } else if (frame.method === "interrupt" && interruptFails) {
+    process.send({ type: "tuned-control-result", id: frame.id, ok: false, error: "interrupt rejected for test" });
   } else {
     if (frame.method === "interrupt") finish("aborted", "");
     process.send({ type: "tuned-control-result", id: frame.id, ok: true });
@@ -42,6 +52,8 @@ createInterface({ input: process.stdin }).on("line", line => {
   } else if (frame.method === "session/prompt") {
     state.sessionId = p.sessionId; state.turn++;
     const text = p.contentBlocks[0].text;
+    idleFirst = text.includes("idle-first");
+    interruptFails = text.includes("interrupt-error");
     const id = "message-" + state.turn;
     running = true;
     status("running");
@@ -51,7 +63,8 @@ createInterface({ input: process.stdin }).on("line", line => {
     event("user/message", { id, source: { kind: "user" }, content: p.contentBlocks });
     event("step/start", { turn: state.turn, step: 1 });
     if (text.includes("write-test")) writeFileSync(join(process.cwd(), "native.txt"), "native\n");
-    timer = setTimeout(() => finish("completed", "native answer: " + text), text.includes("slow-test") ? 120000 : 25);
+    const delay = text.includes("slow-test") ? 120000 : interruptFails ? 500 : 25;
+    timer = setTimeout(() => finish("completed", "native answer: " + text), delay);
   } else if (frame.method === "shutdown") {
     finish("aborted", "");
     response(frame.id, {});
