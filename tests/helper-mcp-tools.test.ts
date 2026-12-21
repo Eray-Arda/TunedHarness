@@ -248,6 +248,52 @@ describe("helper MCP orchestrator tools", { timeout: 30_000 }, () => {
     }
   });
 
+  it("manages existing legacy-named servers through the MCP tools", async () => {
+    writeFileSync(
+      join(repo, ".harness", "config.yaml"),
+      `roles:
+  coder: { profile: p }
+  explorer: { profile: p, readOnly: true }
+profiles:
+  p: { backend: anthropic, model: m }
+helper:
+  mcpServers:
+    Legacy.Server:
+      command: npx
+    harness:
+      command: npx
+`,
+    );
+    const client = await connect(repo);
+    const listed = await call(client, "mcpList");
+    expect(listed.data.servers.map((s: { name: string }) => s.name)).toEqual([
+      "Legacy.Server",
+      "harness",
+    ]);
+
+    const roles = await call(client, "mcpRoles", { name: "Legacy.Server", roles: ["coder"] });
+    expect(roles.isError).toBe(false);
+    expect(loadConfig(repo).helper.mcpServers["Legacy.Server"]!.roles).toEqual(["coder"]);
+
+    const replaced = await call(client, "mcpAdd", {
+      name: "harness",
+      command: "node",
+      args: ["harness.js"],
+      replace: true,
+    });
+    expect(replaced.isError).toBe(false);
+    expect(loadConfig(repo).helper.mcpServers.harness!.command).toBe("node");
+
+    const badNew = await call(client, "mcpAdd", { name: "New.Bad", command: "node" });
+    expect(badNew.isError).toBe(true);
+    expect(badNew.data.code).toBe("BAD_ARGS");
+
+    const removed = await call(client, "mcpRemove", { name: "Legacy.Server" });
+    expect(removed.isError).toBe(false);
+    expect(loadConfig(repo).helper.mcpServers["Legacy.Server"]).toBeUndefined();
+    expect(loadConfig(repo).helper.mcpServers.harness).toBeDefined();
+  });
+
   it("mcpTest probes the fake server and reports missing-key failures", async () => {
     const client = await connect(repo);
     await call(client, "mcpAdd", {

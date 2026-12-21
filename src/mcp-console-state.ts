@@ -1,9 +1,6 @@
 import { isReservedMcpEnvName } from "./config.js";
 import { parseCommandLine } from "./helper-mcp/command-line.js";
-import {
-  validServerName,
-  type ServerEntry,
-} from "./helper-mcp/config-edit.js";
+import { validServerName, type ServerEntry } from "./helper-mcp/config-edit.js";
 import { PRESETS, findPreset } from "./helper-mcp/presets.js";
 import type { ProbeResult } from "./helper-mcp/probe.js";
 import type { Key } from "./watch-state.js";
@@ -482,13 +479,15 @@ function reduceWizard(s: ConsoleState, w: WizardState, k: Key, ctx: ConsoleConte
 
   if (w.step === "name") {
     if (isEnter(k)) {
-      const name = w.name.trim();
-      if (!validServerName(name)) {
+      const keepingOriginal =
+        w.flow === "edit" && w.originalName !== undefined && w.name === w.originalName;
+      // Keep an existing name byte-for-byte (including surrounding whitespace); trim only edits/new names.
+      const name = keepingOriginal ? w.originalName! : w.name.trim();
+      if (!keepingOriginal && !validServerName(name)) {
         const error = `Invalid server name '${name}'. Use lowercase letters, digits, '-' and '_'; 'harness' is reserved.`;
         return { state: { ...s, screen: { ...w, error } }, effects };
       }
-      const clash = s.servers.some((sv) => sv.name === name)
-        && !(w.flow === "edit" && name === w.originalName);
+      const clash = s.servers.some((sv) => sv.name === name) && !keepingOriginal;
       if (clash) {
         const error = `MCP server '${name}' already exists.`;
         return { state: { ...s, screen: { ...w, error } }, effects };

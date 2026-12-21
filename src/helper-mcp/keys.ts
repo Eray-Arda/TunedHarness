@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { isReservedMcpEnvName, mcpEnvNames, type HarnessConfig } from "../config.js";
 import { HarnessError } from "../errors.js";
+import { withLockSync } from "../lock.js";
 import { harnessHome } from "../paths.js";
 
 const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -10,6 +11,11 @@ const KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Path of the harness-owned key store: `$HARNESS_HOME/secrets.env`. */
 export function secretsFile(env: NodeJS.ProcessEnv = process.env): string {
   return join(harnessHome(env), "secrets.env");
+}
+
+/** Path of the lock file serializing key-store read-modify-write operations. */
+export function secretsLockFile(env: NodeJS.ProcessEnv = process.env): string {
+  return `${secretsFile(env)}.lock`;
 }
 
 function parseStore(text: string): Record<string, string> {
@@ -49,11 +55,16 @@ function checkKeyName(name: string): void {
   }
 }
 
-function writeStore(keys: Record<string, string>, env: NodeJS.ProcessEnv): void {
-  const file = secretsFile(env);
-  const dir = dirname(file);
+function ensureStoreDir(env: NodeJS.ProcessEnv): string {
+  const dir = dirname(secretsFile(env));
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
+  return dir;
+}
+
+function writeStore(keys: Record<string, string>, env: NodeJS.ProcessEnv): void {
+  const file = secretsFile(env);
+  ensureStoreDir(env);
   const text = Object.entries(keys)
     .map(([name, value]) => `${name}=${value}\n`)
     .join("");
@@ -78,18 +89,24 @@ export function setKey(name: string, value: string, env: NodeJS.ProcessEnv = pro
   if (value === "" || /[\r\n]/.test(value)) {
     throw new HarnessError("BAD_ARGS", `Key '${name}' must have a non-empty value without newlines.`);
   }
-  const keys = readKeys(env);
-  keys[name] = value;
-  writeStore(keys, env);
+  ensureStoreDir(env);
+  withLockSync(secretsLockFile(env), () => {
+    const keys = readKeys(env);
+    keys[name] = value;
+    writeStore(keys, env);
+  });
 }
 
 /** Remove a key from the store (no-op when absent). */
 export function unsetKey(name: string, env: NodeJS.ProcessEnv = process.env): void {
   checkKeyName(name);
-  const keys = readKeys(env);
-  if (!Object.hasOwn(keys, name)) return;
-  delete keys[name];
-  writeStore(keys, env);
+  ensureStoreDir(env);
+  withLockSync(secretsLockFile(env), () => {
+    const keys = readKeys(env);
+    if (!Object.hasOwn(keys, name)) return;
+    delete keys[name];
+    writeStore(keys, env);
+  });
 }
 
 /** Presence and source of each key name: stored key, process environment, or neither. Never returns values. */

@@ -462,3 +462,141 @@ describe("MCP server presets", () => {
     }
   });
 });
+
+const LEGACY_CONFIG = `roles:
+  coder: { profile: p }
+  explorer: { profile: p }
+profiles:
+  p:
+    backend: opencode-go
+    model: m1
+helper:
+  mcpServers:
+    Legacy.Server:
+      command: npx
+      args:
+        - -y
+        - legacy@1
+      env:
+        - LEGACY_KEY
+    harness:
+      command: npx
+    HARNESS:
+      command: node
+`;
+
+describe("legacy MCP server names", () => {
+  it("lists and manages existing legacy entries (uppercase, dotted, reserved harness)", () => {
+    const repo = makeRepo(LEGACY_CONFIG);
+    expect(listServers(repo).map((s) => s.name)).toEqual(["Legacy.Server", "harness", "HARNESS"]);
+
+    setServerRoles(repo, "Legacy.Server", ["coder"]);
+    expect(loadConfig(repo).helper.mcpServers["Legacy.Server"]!.roles).toEqual(["coder"]);
+    expect(loadConfig(repo).helper.mcpServers.harness!.command).toBe("npx");
+
+    setServerRoles(repo, "harness", ["explorer"]);
+    expect(loadConfig(repo).helper.mcpServers.harness!.roles).toEqual(["explorer"]);
+    setServerRoles(repo, "harness", undefined);
+    expect(loadConfig(repo).helper.mcpServers.harness!.roles).toBeUndefined();
+
+    const before = readFileSync(configPath(repo), "utf8");
+    const exists = codeOf(() =>
+      upsertServer(repo, "Legacy.Server", { command: "node", args: ["new.js"] }),
+    );
+    expect(exists.code).toBe("EXISTS");
+    expect(readFileSync(configPath(repo), "utf8")).toBe(before);
+
+    upsertServer(repo, "Legacy.Server", { command: "node", args: ["new.js"] }, { replace: true });
+    expect(loadConfig(repo).helper.mcpServers["Legacy.Server"]).toEqual({
+      command: "node",
+      args: ["new.js"],
+    });
+    expect(loadConfig(repo).helper.mcpServers.harness).toEqual({ command: "npx" });
+
+    upsertServer(repo, "harness", { command: "node", args: ["harness.js"] }, { replace: true });
+    expect(loadConfig(repo).helper.mcpServers.harness).toEqual({
+      command: "node",
+      args: ["harness.js"],
+    });
+
+    removeServer(repo, "Legacy.Server");
+    expect(listServers(repo).map((s) => s.name)).toEqual(["harness", "HARNESS"]);
+    removeServer(repo, "HARNESS");
+    expect(listServers(repo).map((s) => s.name)).toEqual(["harness"]);
+    expect(existsSync(lockPath(repo))).toBe(false);
+  });
+
+  it("keeps new-name validation and rejects prototype keys and path-like names", () => {
+    const repo = makeRepo(COMMENTED_CONFIG);
+    for (const name of [
+      "Bad.Name",
+      "HARNESS",
+      "harness",
+      "constructor",
+      "prototype",
+      "__proto__",
+      "../escape",
+      "a/b",
+      "a\\b",
+      "..",
+      "  padded  ",
+    ]) {
+      const e = codeOf(() => upsertServer(repo, name, { command: "npx" }));
+      expect(e.code).toBe("BAD_ARGS");
+    }
+    expect(readFileSync(configPath(repo), "utf8")).toBe(COMMENTED_CONFIG);
+
+    expect(validServerName("constructor")).toBe(false);
+    expect(validServerName("prototype")).toBe(false);
+    expect(validServerName("__proto__")).toBe(false);
+    expect(validServerName("a/b")).toBe(false);
+
+    expect(codeOf(() => removeServer(repo, "Bad.Name")).code).toBe("BAD_ARGS");
+    expect(codeOf(() => setServerRoles(repo, "Bad.Name", ["coder"])).code).toBe("BAD_ARGS");
+    expect(codeOf(() => removeServer(repo, "missing")).code).toBe("NOT_FOUND");
+    expect(codeOf(() => setServerRoles(repo, "missing", ["coder"])).code).toBe("NOT_FOUND");
+  });
+
+  it("manages every exact existing legacy key, including path-like, long and padded names", () => {
+    const names = [
+      "../escape",
+      "foo..bar",
+      "team/server",
+      "  Padded.Legacy  ",
+      "Bad Name",
+      "constructor",
+      "prototype",
+      "long-" + "x".repeat(300),
+    ];
+    const serversYaml = names
+      .map((name) => `    ${JSON.stringify(name)}:\n      command: npx\n`)
+      .join("");
+    const yaml = `roles:
+  coder: { profile: p }
+profiles:
+  p:
+    backend: opencode-go
+    model: m1
+helper:
+  mcpServers:
+${serversYaml}`;
+    const repo = makeRepo(yaml);
+    expect(listServers(repo).map((s) => s.name)).toEqual(names);
+
+    for (const name of names) {
+      setServerRoles(repo, name, ["coder"]);
+      expect(loadConfig(repo).helper.mcpServers[name]!.roles).toEqual(["coder"]);
+    }
+    for (const name of names) {
+      upsertServer(repo, name, { command: "node", args: ["edited.js"] }, { replace: true });
+      expect(loadConfig(repo).helper.mcpServers[name]!.command).toBe("node");
+    }
+    expect(listServers(repo).map((s) => s.name)).toEqual(names);
+
+    for (const name of names) {
+      removeServer(repo, name);
+    }
+    expect(listServers(repo)).toEqual([]);
+    expect(existsSync(lockPath(repo))).toBe(false);
+  });
+});
