@@ -31,7 +31,7 @@ const ENV_KEYS = [
   "CLI_KEY",
   "NEVER_SET_KEY",
   "FAKE_MCP_EXIT_AT_START",
-  "FAKE_MCP_SECRET",
+  "FAKE_PROBE_LEAK_SECRET",
   "FAKE_MCP_FAIL_LIST_ONCE",
 ];
 
@@ -113,7 +113,7 @@ beforeEach(() => {
   dirs.push(home);
   process.env.HARNESS_HOME = home;
   process.env.HARNESS_SKIP_MODEL_PROBE = "1";
-  for (const k of ["BRAVE_API_KEY", "CUSTOM_KEY", "SERVE_KEY", "TTY_KEY", "CLI_KEY", "NEVER_SET_KEY", "FAKE_MCP_EXIT_AT_START", "FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]) {
+  for (const k of ["BRAVE_API_KEY", "CUSTOM_KEY", "SERVE_KEY", "TTY_KEY", "CLI_KEY", "NEVER_SET_KEY", "FAKE_MCP_EXIT_AT_START", "FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]) {
     delete process.env[k];
   }
   repo = makeRepo();
@@ -314,11 +314,11 @@ describe("harness mcp CLI commands", { timeout: 30_000 }, () => {
 
   it("test redacts configured key values from success and failure output", async () => {
     const secret = "cli-s3cr3t-value";
-    process.env.FAKE_MCP_SECRET = secret;
+    process.env.FAKE_PROBE_LEAK_SECRET = secret;
     await mcpAddCmd(
       repo,
       "leaky",
-      { command: [process.execPath, FAKE], env: ["FAKE_MCP_SECRET"] },
+      { command: [process.execPath, FAKE], env: ["FAKE_PROBE_LEAK_SECRET"] },
       out,
     );
     lines = [];
@@ -336,7 +336,7 @@ describe("harness mcp CLI commands", { timeout: 30_000 }, () => {
       "leaky-fail",
       {
         command: [process.execPath, FAKE],
-        env: ["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
+        env: ["FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
       },
       out,
     );

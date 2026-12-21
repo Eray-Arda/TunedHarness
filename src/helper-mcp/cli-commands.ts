@@ -6,7 +6,7 @@ import { repoRootOf } from "../git.js";
 import { listServers, removeServer, setServerRoles, upsertServer, type ServerEntry } from "./config-edit.js";
 import { keyStatus, launchEnv, setKey, unsetKey } from "./keys.js";
 import { PRESETS, findPreset } from "./presets.js";
-import { probeServer, redactProbeResult, type ProbeResult } from "./probe.js";
+import { probeServer, type ProbeResult } from "./probe.js";
 import { serverRows, type ServerRow } from "./view.js";
 
 export { redactEnvValues } from "./redact.js";
@@ -195,7 +195,7 @@ export async function mcpTestCmd(
   if (!server) throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found.`);
   const cfg = loadConfig(root);
   const baseEnv = launchEnv(cfg.helper, env);
-  const result = redactProbeResult(await probeServer(server.entry, baseEnv), server.entry, baseEnv);
+  const result = await probeServer(server.entry, baseEnv);
   if (result.ok) {
     const names = result.tools.map((t) => t.name);
     out(

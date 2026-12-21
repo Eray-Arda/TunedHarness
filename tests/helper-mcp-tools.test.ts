@@ -19,7 +19,7 @@ const ENV_KEYS = [
   "SRV_KEY",
   "NO_SUCH_KEY_XYZ",
   "OPENCODE_API_KEY",
-  "FAKE_MCP_SECRET",
+  "FAKE_PROBE_LEAK_SECRET",
   "FAKE_MCP_FAIL_LIST_ONCE",
 ];
 
@@ -85,7 +85,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "th-mcp-tools-home-"));
   dirs.push(home);
   process.env.HARNESS_HOME = home;
-  for (const k of ["EXTERNAL_KEY", "FOO", "BRAVE_API_KEY", "SRV_KEY", "NO_SUCH_KEY_XYZ", "OPENCODE_API_KEY", "FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]) {
+  for (const k of ["EXTERNAL_KEY", "FOO", "BRAVE_API_KEY", "SRV_KEY", "NO_SUCH_KEY_XYZ", "OPENCODE_API_KEY", "FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]) {
     delete process.env[k];
   }
   repo = makeRepo();
@@ -276,13 +276,13 @@ describe("helper MCP orchestrator tools", { timeout: 30_000 }, () => {
   it("mcpTest redacts configured key values from success and failure probe fields", async () => {
     const client = await connect(repo);
     const secret = "mcp-s3cr3t-value";
-    process.env.FAKE_MCP_SECRET = secret;
+    process.env.FAKE_PROBE_LEAK_SECRET = secret;
 
     await call(client, "mcpAdd", {
       name: "leaky",
       command: process.execPath,
       args: [FAKE],
-      env: ["FAKE_MCP_SECRET"],
+      env: ["FAKE_PROBE_LEAK_SECRET"],
     });
     const ok = await call(client, "mcpTest", { name: "leaky" });
     expect(ok.isError).toBe(false);
@@ -300,7 +300,7 @@ describe("helper MCP orchestrator tools", { timeout: 30_000 }, () => {
       name: "leaky-fail",
       command: process.execPath,
       args: [FAKE],
-      env: ["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
+      env: ["FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
     });
     const bad = await call(client, "mcpTest", { name: "leaky-fail" });
     expect(bad.isError).toBe(false);

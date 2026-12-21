@@ -7,7 +7,7 @@ import { runMcpConsole } from "../src/mcp-console-app.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-mcp-server.mjs");
-const ENV_KEYS = ["HARNESS_HOME", "FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"];
+const ENV_KEYS = ["HARNESS_HOME", "FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"];
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -106,8 +106,8 @@ const visible = (s: string): string => s.replace(ANSI_RE, "");
 describe("runMcpConsole probe redaction", { timeout: 30_000 }, () => {
   it("renders redacted tool names and descriptions from a successful probe", async () => {
     const secret = "console-s3cr3t-ok";
-    process.env.FAKE_MCP_SECRET = secret;
-    writeConfig(["FAKE_MCP_SECRET"]);
+    process.env.FAKE_PROBE_LEAK_SECRET = secret;
+    writeConfig(["FAKE_PROBE_LEAK_SECRET"]);
 
     const input = new FakeInput();
     const chunks: string[] = [];
@@ -144,11 +144,11 @@ describe("runMcpConsole probe redaction", { timeout: 30_000 }, () => {
 
   it("renders redacted failure messages and stderr from a failing probe", async () => {
     const secret = "console-s3cr3t-fail";
-    process.env.FAKE_MCP_SECRET = secret;
+    process.env.FAKE_PROBE_LEAK_SECRET = secret;
     const markerDir = mkdtempSync(join(tmpdir(), "th-mcp-console-marker-"));
     dirs.push(markerDir);
     process.env.FAKE_MCP_FAIL_LIST_ONCE = join(markerDir, "fail-once");
-    writeConfig(["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]);
+    writeConfig(["FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"]);
 
     const input = new FakeInput();
     const chunks: string[] = [];

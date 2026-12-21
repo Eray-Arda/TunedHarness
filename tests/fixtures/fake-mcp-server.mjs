@@ -6,6 +6,7 @@
 //   FAKE_MCP_START_DELAY_MS  delay before connecting the stdio transport (default 0)
 //   FAKE_MCP_FAIL_LIST_ONCE  if this path does not exist, create it and fail tools/list once
 //   FAKE_MCP_EXIT_AT_START   if "1", write a stderr line and exit 3 before serving
+//   FAKE_PROBE_LEAK_SECRET   if set, echo this value in stderr, a tool name/description and list failures
 import { appendFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -18,7 +19,7 @@ const record = (line) => {
   if (logFile) appendFileSync(logFile, `${line}\n`);
 };
 
-const secret = process.env.FAKE_MCP_SECRET;
+const secret = process.env.FAKE_PROBE_LEAK_SECRET;
 record("start");
 process.stderr.write("fake-mcp-server: started\n");
 if (secret) writeSync(2, `fake-mcp-server: secret=${secret}\n`);

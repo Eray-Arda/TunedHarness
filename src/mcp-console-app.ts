@@ -232,7 +232,7 @@ export async function runMcpConsole(opts: {
     const seq = ++probeSeq;
     const apply = (result: ProbeResult): void => {
       if (quitting || seq !== probeSeq) return;
-      state = withProbeResult(state, name, redactProbeResult(result, entry, env));
+      state = withProbeResult(state, name, result);
       try {
         renderCurrent();
       } catch (e) {
@@ -240,7 +240,13 @@ export async function runMcpConsole(opts: {
       }
     };
     void probeServer(entry, env).then(apply, (e: unknown) => {
-      apply({ ok: false, stage: "spawn", message: errorText(e), stderrTail: "" });
+      apply(
+        redactProbeResult(
+          { ok: false, stage: "spawn", message: errorText(e), stderrTail: "" },
+          entry,
+          env,
+        ),
+      );
     });
   };
 

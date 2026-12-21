@@ -160,8 +160,8 @@ describe("probeServer", () => {
   it("redacts configured key values from tool names and descriptions on success", async () => {
     const secret = "probe-s3cr3t-tool-token";
     const r = await probeServer(
-      { command: process.execPath, args: [FAKE], env: ["FAKE_MCP_SECRET"] },
-      { FAKE_MCP_SECRET: secret },
+      { command: process.execPath, args: [FAKE], env: ["FAKE_PROBE_LEAK_SECRET"] },
+      { FAKE_PROBE_LEAK_SECRET: secret },
     );
     expect(r.ok).toBe(true);
     if (r.ok) {
@@ -188,9 +188,9 @@ describe("probeServer", () => {
       {
         command: process.execPath,
         args: [FAKE],
-        env: ["FAKE_MCP_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
+        env: ["FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE"],
       },
-      { FAKE_MCP_SECRET: secret, FAKE_MCP_FAIL_LIST_ONCE: marker },
+      { FAKE_PROBE_LEAK_SECRET: secret, FAKE_MCP_FAIL_LIST_ONCE: marker },
     );
     expect(r.ok).toBe(false);
     if (!r.ok) {
@@ -210,9 +210,9 @@ describe("probeServer", () => {
       {
         command: process.execPath,
         args: [FAKE],
-        env: ["FAKE_MCP_SECRET", "FAKE_MCP_EXIT_AT_START"],
+        env: ["FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_EXIT_AT_START"],
       },
-      { FAKE_MCP_SECRET: secret, FAKE_MCP_EXIT_AT_START: "1" },
+      { FAKE_PROBE_LEAK_SECRET: secret, FAKE_MCP_EXIT_AT_START: "1" },
     );
     expect(r.ok).toBe(false);
     if (!r.ok) {
