@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, isAbsolute } from "node:path";
+import { basename, dirname, join, isAbsolute } from "node:path";
 import { buildHelperLaunch } from "../src/profiles.js";
 
 let home: string;
@@ -72,9 +72,12 @@ describe("buildHelperLaunch cache-enabled MCP config", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k", BRAVE_API_KEY: "test-key-123" }, "do it", "p1", {
       helper: helperWith({ brave: { ...BRAVE, cache: CACHE } }),
     });
-    const entry = mcpConfigOf(l).json.mcpServers.brave;
+    const cfg = mcpConfigOf(l);
+    const entry = cfg.json.mcpServers.brave;
     expect(entry.args[1]).toBe("--config");
-    expect(entry.args[2]).toBe(join(home, "profiles", "p1.mcp-cache.brave.json"));
+    expect(basename(entry.args[2])).toBe("p1.mcp-cache.brave.json");
+    expect(entry.args[2].startsWith(join(home, "profiles"))).toBe(true);
+    expect(dirname(entry.args[2])).toBe(dirname(cfg.file));
     const proxy = JSON.parse(readFileSync(entry.args[2], "utf8"));
     expect(proxy).toEqual({
       server: "brave",
@@ -111,6 +114,7 @@ describe("buildHelperLaunch cache-enabled MCP config", () => {
         },
       },
     });
-    expect(readdirSync(join(home, "profiles")).sort()).toEqual(["p1.coder.mcp.json", "p1.json"]);
+    const file = l.args[l.args.indexOf("--mcp-config") + 1];
+    expect(readdirSync(dirname(file)).sort()).toEqual(["p1.coder.mcp.json", "p1.json"]);
   });
 });

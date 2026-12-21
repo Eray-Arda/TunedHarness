@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { loadConfig, parseConfig, serversForRole, type HarnessConfig } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 import { launchEnv, setKey } from "../src/helper-mcp/keys.js";
@@ -141,8 +141,9 @@ helper:
     const launch = build(cfg, "coder", { HARNESS_HOME: home });
     expect(launch.args).toContain("--mcp-config");
     const file = launch.args[launch.args.indexOf("--mcp-config") + 1];
-    expect(file).toBe(join(home, "profiles", "p.coder.mcp.json"));
+    expect(basename(file)).toBe("p.coder.mcp.json");
     expect(file).toContain(".coder.mcp.json");
+    expect(file.startsWith(join(home, "profiles"))).toBe(true);
     const text = readFileSync(file, "utf8");
     expect(JSON.parse(text)).toEqual({
       mcpServers: { shared: { command: "npx", args: [], env: {} } },
@@ -160,7 +161,7 @@ helper:
     const cfg = loadConfig(repo);
     const launch = build(cfg, "explorer", { HARNESS_HOME: home, EXPLORER_ONLY_KEY: "k" });
     const file = launch.args[launch.args.indexOf("--mcp-config") + 1];
-    expect(file).toBe(join(home, "profiles", "p.explorer.mcp.json"));
+    expect(basename(file)).toBe("p.explorer.mcp.json");
     expect(file).toContain(".explorer.mcp.json");
     const json = JSON.parse(readFileSync(file, "utf8"));
     expect(Object.keys(json.mcpServers).sort()).toEqual(["explorer-only", "shared"]);

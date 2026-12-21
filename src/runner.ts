@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { loadConfig, resolveEffort, resolveRole, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
@@ -154,7 +154,10 @@ async function main(): Promise<void> {
       : resumed
         ? [...wrappedPending, job.task].join("\n\n")
         : [job.task, ...wrappedPending].join("\n\n");
-    // The token comes from our inherited environment only; nothing is persisted.
+    // The token comes from our inherited environment only; nothing is persisted. Runtime config
+    // lives under the job dir and stays until the next run replaces it (or the job dir is cleaned).
+    const runtimeRoot = join(jobDir, "runtime");
+    try { rmSync(runtimeRoot, { recursive: true, force: true }); } catch { /* best effort */ }
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: launchEnv(cfg.helper),
       helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly, gitCommonDir: commonGitDir,
@@ -162,6 +165,7 @@ async function main(): Promise<void> {
       roleInstructions: cfg.roles[job.role].instructions,
       effort: job.effort ?? resolveEffort(cfg.roles[job.role], profile),
       resumeSessionId: resumed ? job.sessionId : undefined,
+      configRoot: runtimeRoot,
     });
 
     const streamFile = join(jobDir, "stream.jsonl");
