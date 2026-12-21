@@ -11,6 +11,8 @@ const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-claude.mjs");
 
 let tmpDirs: string[] = [];
+let repoDirs: string[] = [];
+let sideDirs: string[] = [];
 const saved: Record<string, string | undefined> = {};
 const ENV_KEYS = ["FAKE_SIDE_DIR", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY", "FAKE_MODE", "FAKE_SLEEP_SEC"];
 
@@ -36,6 +38,7 @@ function makeRepo(): string {
   );
   git(r, "add", "-A");
   git(r, "commit", "-q", "-m", "init");
+  repoDirs.push(r);
   return r;
 }
 
@@ -84,7 +87,9 @@ beforeEach(() => {
   process.env.HARNESS_HOME = home;
   process.env.HARNESS_CLAUDE_BIN = FAKE;
   process.env.OPENCODE_API_KEY = "sk-dummy";
-  process.env.FAKE_SIDE_DIR = join(home, "side");
+  const side = join(home, "side");
+  sideDirs.push(side);
+  process.env.FAKE_SIDE_DIR = side;
   process.env.FAKE_MODE = "ok";
 });
 
@@ -92,51 +97,69 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-/** Fixture runner/helper pids recorded under a temp repo or side dir, so teardown waits for them. */
-function fixturePids(dir: string): number[] {
-  const pids: number[] = [];
-  const jobsRoot = join(dir, "my repo", ".harness", "jobs");
-  if (existsSync(jobsRoot)) {
+/** Positive integer pid other than this test process; rejects empty/zero/NaN values. */
+function validPid(value: unknown): number | undefined {
+  const text = typeof value === "string" ? value.trim() : value;
+  const pid = typeof text === "number" ? text
+    : typeof text === "string" && /^\d+$/.test(text) ? Number(text) : NaN;
+  return Number.isInteger(pid) && pid > 0 && pid !== process.pid ? pid : undefined;
+}
+
+/** Fixture runner/helper pids recorded under the actual temp repo and side paths. */
+function fixturePids(): number[] {
+  const pids = new Set<number>();
+  const add = (value: unknown) => {
+    const pid = validPid(value);
+    if (pid !== undefined) pids.add(pid);
+  };
+  for (const repo of repoDirs) {
+    const jobsRoot = join(repo, ".harness", "jobs");
+    if (!existsSync(jobsRoot)) continue;
     for (const e of readdirSync(jobsRoot, { withFileTypes: true })) {
       if (!e.isDirectory() || e.name.startsWith(".")) continue;
       try {
         const job = JSON.parse(readFileSync(join(jobsRoot, e.name, "job.json"), "utf8")) as {
-          pid?: number; helperPid?: number;
+          pid?: unknown; helperPid?: unknown;
         };
-        for (const pid of [job.pid, job.helperPid]) {
-          if (typeof pid === "number" && Number.isFinite(pid)) pids.push(pid);
-        }
+        add(job.pid);
+        add(job.helperPid);
       } catch { /* ignore */ }
     }
   }
-  const sideRoot = join(dir, "side");
-  if (existsSync(sideRoot)) {
+  for (const sideRoot of sideDirs) {
+    if (!existsSync(sideRoot)) continue;
     for (const e of readdirSync(sideRoot, { withFileTypes: true })) {
       if (!e.isDirectory()) continue;
       try {
-        const pid = Number(readFileSync(join(sideRoot, e.name, "helper.pid"), "utf8"));
-        if (Number.isFinite(pid)) pids.push(pid);
+        add(readFileSync(join(sideRoot, e.name, "helper.pid"), "utf8"));
       } catch { /* ignore */ }
     }
   }
-  return pids;
+  return [...pids];
 }
 
 afterEach(async () => {
-  for (let round = 0; round < 3; round++) {
-    const pids = tmpDirs.flatMap(fixturePids).filter(alive);
-    if (pids.length === 0) break;
-    for (const pid of pids) {
-      try { process.kill(-pid, "SIGKILL"); } catch {
-        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  try {
+    for (let round = 0; round < 3; round++) {
+      const pids = fixturePids().filter(alive);
+      if (pids.length === 0) break;
+      for (const pid of pids) {
+        try { process.kill(-pid, "SIGKILL"); } catch {
+          try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+        }
+      }
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline && fixturePids().some(alive)) {
+        await new Promise((r) => setTimeout(r, 20));
       }
     }
-    const deadline = Date.now() + 500;
-    while (Date.now() < deadline && pids.some(alive)) await new Promise((r) => setTimeout(r, 20));
-  }
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
-  for (const k of ENV_KEYS) {
-    if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  } finally {
+    repoDirs = [];
+    sideDirs = [];
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
   }
 });
 
