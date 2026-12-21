@@ -10,7 +10,9 @@ import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import { type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, readJob, runTeardown } from "./jobs.js";
 import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
-import { getMode, setMode, type Mode } from "./state.js";
+import { getMode, repoKey, setMode, type Mode } from "./state.js";
+import { withLock } from "./lock.js";
+import { cleanText, stripAnsi } from "./text.js";
 import { doctorCmd } from "./doctor.js";
 import { watchCmd } from "./watch.js";
 import { cacheSummary, clearCache, readStats } from "./mcp-cache-store.js";
@@ -33,6 +35,16 @@ export type Out = (line: string) => void;
 const START = "<!-- harness:start -->";
 const END = "<!-- harness:end -->";
 const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
+
+/** Sanitize untrusted text for one line of terminal output: drop escapes/control/bidi and collapse whitespace. */
+function oneLine(value: unknown): string {
+  return cleanText(stripAnsi(String(value ?? "")));
+}
+
+/** Mode changes for a repo are serialized so concurrent commands cannot interleave host/state writes. */
+function modeLockPath(root: string): string {
+  return join(harnessHome(), "locks", `${repoKey(root)}.mode.lock`);
+}
 
 function template(): string {
   return readFileSync(fileURLToPath(new URL("../templates/orchestrate.md", import.meta.url)), "utf8");
@@ -165,9 +177,12 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   writeIfChanged(join(root, ".claude", "skills", "orchestrate", "SKILL.md"), tpl);
   writeAgentsSection(root, body);
 
-  const mode = getMode(root);
-  applyClaudePermissions(root, mode);
-  applyCodexPermissions(root, mode);
+  const mode = await withLock(modeLockPath(root), () => {
+    const current = getMode(root);
+    applyClaudePermissions(root, current);
+    applyCodexPermissions(root, current);
+    return current;
+  });
 
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
   out("Claude Code: registered in .mcp.json (command 'harness-mcp'; run `npm run install:copy` in the TunedHarness checkout so it is on PATH).");
@@ -202,9 +217,42 @@ export async function modeCmd(cwd: string, arg: string | undefined, out: Out = c
     throw new HarnessError("BAD_MODE", `Unknown mode '${arg}'. Use 'supervised' or 'autonomous'.`);
   }
   const mode: Mode = arg;
-  setMode(root, mode);
-  applyClaudePermissions(root, mode);
-  const { perTool } = applyCodexPermissions(root, mode);
+  const perTool = await withLock(modeLockPath(root), () => {
+    const previous = getMode(root);
+    let claudeChanged = false;
+    let codexChanged = false;
+    try {
+      applyClaudePermissions(root, mode);
+      claudeChanged = true;
+      const { perTool: codexPerTool } = applyCodexPermissions(root, mode);
+      codexChanged = true;
+      // Commit state last: if any host write or the state write fails, roll back every host file
+      // already changed so mode state and permissions never disagree.
+      setMode(root, mode);
+      return codexPerTool;
+    } catch (e) {
+      const rollbackErrors: string[] = [];
+      if (codexChanged) {
+        try { applyCodexPermissions(root, previous); } catch (err) {
+          rollbackErrors.push(`Codex: ${errText(err)}`);
+        }
+      }
+      if (claudeChanged) {
+        try { applyClaudePermissions(root, previous); } catch (err) {
+          rollbackErrors.push(`Claude: ${errText(err)}`);
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        const code = e instanceof HarnessError ? e.code : "MODE_UPDATE_FAILED";
+        const detail = e instanceof Error ? e.message : String(e);
+        throw new HarnessError(
+          code,
+          `${detail}; rollback to ${previous} incomplete (${rollbackErrors.join("; ")})`,
+        );
+      }
+      throw e;
+    }
+  });
   out(`Mode set to ${mode}.`);
   warnProjectAllows(root, out);
   if (!perTool) {
@@ -244,17 +292,17 @@ export async function statusCmd(cwd: string, out: Out = console.log): Promise<vo
       : "") + (blocked.length > 0 ? `${j.lastActivity ? " " : ""}(blocked: ${blocked.join(", ")})` : "");
     rows.push([
       j.id, j.role, j.state, age(j.createdAt), tokenCell(j.tokens), costCell(j.costUsd), activity,
-    ]);
+    ].map(oneLine));
   }
   const w = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
   for (const r of rows) out(r.map((c, i) => c.padEnd(w[i])).join("  ").trimEnd());
   const t = jobTotals(jobs);
   const states = Object.entries(t.byState).filter(([, n]) => n > 0).map(([state, n]) => `${n} ${state}`).join(", ");
-  out(
+  out(oneLine(
     `${jobs.length} ${jobs.length === 1 ? "job" : "jobs"} (${states}) | tokens in/out/cache ` +
     `${t.tokens.input}/${t.tokens.output}/${t.tokens.cacheRead}` +
     (t.costUsd !== undefined ? ` | cost ${costCell(t.costUsd)}` : ""),
-  );
+  ));
 }
 
 export async function revertCmd(cwd: string, jobId: string, out: Out = console.log): Promise<void> {
@@ -273,7 +321,7 @@ export async function revertCmd(cwd: string, jobId: string, out: Out = console.l
 
 function short(v: unknown, n = 80): string {
   const s = typeof v === "string" ? v : JSON.stringify(v);
-  const one = (s ?? "").replace(/\s+/g, " ");
+  const one = oneLine(s ?? "");
   return one.length > n ? one.slice(0, n - 1) + "…" : one;
 }
 
@@ -287,19 +335,25 @@ export function renderEvent(ev: any): string[] {
   if (!ev || typeof ev !== "object") return [];
   if (ev.type === "system" && ev.subtype === "init") {
     const tools = Array.isArray(ev.tools) ? ` tools=${ev.tools.length}` : "";
-    const session = typeof ev.session_id === "string" ? ` session=${ev.session_id.slice(0, 8)}` : "";
-    const mode = typeof ev.permissionMode === "string" ? ` mode=${ev.permissionMode}` : "";
-    return [`init: model=${ev.model ?? "?"}${session}${tools}${mode}`];
+    const session = typeof ev.session_id === "string"
+      ? ` session=${oneLine(ev.session_id).slice(0, 8)}` : "";
+    const mode = typeof ev.permissionMode === "string" ? ` mode=${oneLine(ev.permissionMode)}` : "";
+    return [`init: model=${oneLine(String(ev.model ?? "?"))}${session}${tools}${mode}`];
   }
   if (ev.type === "system" && ev.subtype === "api_retry") {
-    const status = ev.error_status ? ` HTTP ${ev.error_status}` : "";
-    return [`api retry ${ev.attempt ?? "?"}${status}`];
+    const status = ev.error_status ? ` HTTP ${oneLine(String(ev.error_status))}` : "";
+    return [`api retry ${oneLine(String(ev.attempt ?? "?"))}${status}`];
   }
   if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
     const lines: string[] = [];
     for (const c of ev.message.content) {
-      if (c?.type === "text" && typeof c.text === "string" && c.text.trim()) lines.push(`assistant: ${c.text.trim()}`);
-      else if (c?.type === "tool_use") lines.push(`tool: ${c.name} ${toolInput(c.input)}`);
+      if (c?.type === "text" && typeof c.text === "string") {
+        // Multi-line assistant text keeps its newlines (stripping escapes/control/bidi), preserving readability.
+        const text = stripAnsi(c.text).trim();
+        if (text) lines.push(`assistant: ${text}`);
+      } else if (c?.type === "tool_use") {
+        lines.push(`tool: ${oneLine(String(c.name ?? ""))} ${toolInput(c.input)}`);
+      }
     }
     return lines;
   }
@@ -317,7 +371,7 @@ export function renderEvent(ev: any): string[] {
     const turns = typeof ev.num_turns === "number" ? `${ev.num_turns} turns` : "";
     const dur = typeof ev.duration_ms === "number" ? `${(ev.duration_ms / 1000).toFixed(1)}s` : "";
     const telemetry = turns || dur ? ` (${[turns, dur].filter(Boolean).join(", ")})` : "";
-    return [`result [${ev.subtype ?? "?"}]: ${short(ev.result ?? "", 300)}${tokens}${cost}${telemetry}`];
+    return [`result [${oneLine(String(ev.subtype ?? "?"))}]: ${short(ev.result ?? "", 300)}${tokens}${cost}${telemetry}`];
   }
   return [];
 }

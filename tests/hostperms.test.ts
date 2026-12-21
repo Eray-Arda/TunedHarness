@@ -93,6 +93,20 @@ describe("applyCodexPermissions", () => {
     expect(c.mcp_servers.harness.command).toBe("harness-mcp");
     expect(c.mcp_servers.harness.tools.dispatch?.approval_mode).not.toBe("approve");
   });
+  it("preserves unrelated harness server fields and tool entries", () => {
+    const r = mkRepo();
+    mkdirSync(join(r, ".codex"));
+    writeFileSync(
+      file(r),
+      '[mcp_servers.harness]\ncommand = "keep-me"\n[mcp_servers.harness.tools.custom_tool]\napproval_mode = "approve"\n',
+    );
+    applyCodexPermissions(r, "supervised");
+    const c = read(r);
+    expect(c.mcp_servers.harness.command).toBe("keep-me");
+    expect(c.mcp_servers.harness.tools.custom_tool.approval_mode).toBe("approve");
+    expect(c.mcp_servers.harness.tools.dispatch.approval_mode).toBe("prompt");
+    expect(c.mcp_servers.harness.tools.status.approval_mode).toBe("approve");
+  });
   it("never writes outside the repo", () => {
     const r = mkRepo();
     applyCodexPermissions(r, "supervised");

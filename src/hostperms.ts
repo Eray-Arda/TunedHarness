@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { ALWAYS_ALLOWED, HARNESS_TOOLS, type Mode } from "./state.js";
@@ -8,8 +8,13 @@ const PREFIX = "mcp__harness__";
 /** Write via a temp file and rename so a crash never leaves a truncated settings file. */
 function writeAtomic(file: string, text: string): void {
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, text);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* best effort cleanup */ }
+    throw e;
+  }
 }
 
 function readJson(file: string): Record<string, any> {
@@ -57,9 +62,19 @@ export function applyCodexPermissions(repoRoot: string, mode: Mode): { perTool: 
   const server = (servers.harness ??= {});
   server.default_tools_approval_mode = "prompt";
   const approved = new Set<string>(mode === "autonomous" ? HARNESS_TOOLS : ALWAYS_ALLOWED);
-  server.tools = Object.fromEntries(
-    HARNESS_TOOLS.map((t) => [t, { approval_mode: approved.has(t) ? "approve" : "prompt" }]),
-  );
+  // Keep unrelated tool entries and extra fields on existing entries intact.
+  const existingTools: Record<string, any> =
+    server.tools && typeof server.tools === "object" && !Array.isArray(server.tools)
+      ? (server.tools as Record<string, any>)
+      : {};
+  const tools: Record<string, any> = { ...existingTools };
+  for (const t of HARNESS_TOOLS) {
+    const prev = existingTools[t];
+    const entry: Record<string, any> =
+      prev && typeof prev === "object" && !Array.isArray(prev) ? (prev as Record<string, any>) : {};
+    tools[t] = { ...entry, approval_mode: approved.has(t) ? "approve" : "prompt" };
+  }
+  server.tools = tools;
   mkdirSync(dir, { recursive: true });
   writeAtomic(file, stringify(cfg) + "\n");
   return { perTool: true };

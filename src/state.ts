@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { harnessHome } from "./paths.js";
 
@@ -33,6 +33,11 @@ export function setMode(repoRoot: string, mode: Mode): void {
   const file = stateFile(repoRoot);
   mkdirSync(join(harnessHome(), "state"), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ mode }) + "\n");
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, JSON.stringify({ mode }) + "\n");
+    renameSync(tmp, file);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* best effort cleanup */ }
+    throw e;
+  }
 }
