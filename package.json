@@ -1,6 +1,23 @@
 {
   "name": "tuned-harness",
   "version": "0.1.0",
+  "description": "Let Claude Code or Codex plan and review while cheaper models do the work in parallel git worktrees.",
+  "license": "MIT",
+  "author": "Arda Eray Başparmak",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Eray-Arda/TunedHarness.git"
+  },
+  "homepage": "https://github.com/Eray-Arda/TunedHarness#readme",
+  "bugs": "https://github.com/Eray-Arda/TunedHarness/issues",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "mcp",
+    "ai-agents",
+    "git-worktree",
+    "orchestration"
+  ],
   "private": true,
   "type": "module",
   "engines": {
