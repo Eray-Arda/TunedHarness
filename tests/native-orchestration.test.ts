@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager } from "../src/jobs.js";
 import { NATIVE_VERSION } from "../src/runtime/native-launch.js";
 import { listMessages } from "../src/messages.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const ENV = ["HARNESS_HOME", "HARNESS_DSH_NODE", "HARNESS_DSH_BIN", "OPENCODE_API_KEY",
@@ -72,7 +73,7 @@ afterEach(async () => {
     }
   }
   await new Promise(resolve => setTimeout(resolve, 100));
-  rmSync(directory, { recursive: true, force: true });
+  removeTree(directory);
   for (const [name, value] of saved) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;

@@ -1,13 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager, patchJob, readJob, type Job } from "../src/jobs.js";
 import { compactJob } from "../src/mcp.js";
 import { createWorktree, headSha, mergeMainHead, parentCount } from "../src/git.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -121,7 +122,7 @@ afterEach(async () => {
   await until(() => pids.every((p) => !alive(p)), 3000);
   managers = [];
   repos = [];
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) removeTree(tmpDirs.pop()!);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
   }

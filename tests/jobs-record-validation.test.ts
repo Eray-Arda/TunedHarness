@@ -1,11 +1,12 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager, type Job } from "../src/jobs.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -71,7 +72,7 @@ function doneJobWithCommit(repo: string, id: string): { job: Job; wt: string; br
 }
 
 afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) removeTree(dirs.pop()!);
 });
 
 describe("tampered job records", () => {

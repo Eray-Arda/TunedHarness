@@ -1,20 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync, chmodSync,
+  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager, readJob, type Job } from "../src/jobs.js";
 import { listMessages } from "../src/messages.js";
 import { runVerification } from "../src/verify.js";
+import { removeTree } from "./remove-tree.js";
 
 let dirs: string[] = [];
 beforeEach(() => {
   dirs = [];
 });
 afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) removeTree(dirs.pop()!);
 });
 function dir(prefix = "th-verify-"): string {
   const d = mkdtempSync(join(tmpdir(), prefix));
@@ -479,7 +480,7 @@ verify:
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    while (cleanupDirs.length) rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    while (cleanupDirs.length) removeTree(cleanupDirs.pop()!);
   });
 
   it("requeues instead of done when a message arrives during verify", async () => {

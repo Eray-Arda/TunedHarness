@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -10,6 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { readCurrentActivity } from "../src/activity.js";
 import { JobManager, readJob } from "../src/jobs.js";
 import { compactJob, createServer } from "../src/mcp.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -155,7 +156,7 @@ afterEach(async () => {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
   }
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) removeTree(dirs.pop()!);
 });
 
 describe("readCurrentActivity with stream offset", () => {

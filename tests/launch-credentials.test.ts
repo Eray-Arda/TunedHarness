@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CREDENTIAL_ENV_NAMES, type Profile } from "../src/config.js";
@@ -8,12 +8,13 @@ import { helperProcessStart, processCommand } from "../src/jobs.js";
 import { buildNotifyEnv } from "../src/notify.js";
 import { buildHelperLaunch } from "../src/profiles.js";
 import { linuxSandboxArgs, runVerification } from "../src/verify.js";
+import { removeTree } from "./remove-tree.js";
 
 const dirs: string[] = [];
 const savedPath = process.env.PATH;
 afterEach(() => {
   process.env.PATH = savedPath;
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) removeTree(dirs.pop()!);
 });
 function tmp(): string {
   const d = realpathSync(mkdtempSync(join(tmpdir(), "th-cred-")));

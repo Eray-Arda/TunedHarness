@@ -14,6 +14,7 @@ import { parseConfig } from "../src/config.js";
 import { confineDecision } from "../src/hooks/confine.js";
 import { JobManager, readJob, runTeardown } from "../src/jobs.js";
 import { resolveVerifyCacheContext } from "../src/verify-cache.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -22,7 +23,7 @@ const dirs: string[] = [];
 const savedEnv = { ...process.env };
 afterEach(() => {
   process.env = { ...savedEnv };
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) removeTree(dirs.pop()!);
 });
 
 function git(cwd: string, ...args: string[]): string {

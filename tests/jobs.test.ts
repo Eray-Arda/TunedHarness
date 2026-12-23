@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { JobManager, jobTotals, normalizeGoal, patchJob, readJob, type Job } from "../src/jobs.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -111,7 +112,7 @@ afterEach(async () => {
   for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }
   await until(() => pids.every((p) => !alive(p)), 3000);
   managers = [];
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) removeTree(tmpDirs.pop()!);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
   }
