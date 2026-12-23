@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
-  mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
+  chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
   type Dirent,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -53,25 +53,46 @@ function sha256(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
 }
 
-/** Cache key for a tool result: upstream command/args (not the config server name), tool, args. */
+/** What identifies an upstream server in cache keys. */
+export interface UpstreamIdentity {
+  command: string;
+  args: string[];
+  /** Fingerprint of the server's declared env values (see `envFingerprint`), so accounts never share answers. */
+  envFingerprint?: string;
+  /** Main repo root, set only for project-local servers (run from a file inside the repo). */
+  repoScope?: string;
+}
+
+/** Hash of the declared env values; undefined when the server declares none. Never persist or log it. */
+export function envFingerprint(names: string[] | undefined, env: NodeJS.ProcessEnv): string | undefined {
+  if (!names || names.length === 0) return undefined;
+  return sha256(Object.fromEntries(names.map((name) => [name, env[name] ?? null])));
+}
+
+function identity({ command, args, envFingerprint, repoScope }: UpstreamIdentity): UpstreamIdentity {
+  // Undefined fields are dropped by JSON.stringify, so unscoped keys do not change.
+  return { command, args, envFingerprint, repoScope };
+}
+
+/** Cache key for a tool result: upstream identity (not the config server name), tool, args. */
 export function resultKey(
-  upstream: { command: string; args: string[] },
+  upstream: UpstreamIdentity,
   tool: string,
   normalisedArgs: Record<string, unknown>,
 ): string {
   return sha256({
     kind: "result",
-    upstream: { command: upstream.command, args: upstream.args },
+    upstream: identity(upstream),
     tool,
     args: normalisedArgs,
   });
 }
 
 /** Cache key for the stored server description (distinct namespace from result keys). */
-export function descriptionKey(upstream: { command: string; args: string[] }): string {
+export function descriptionKey(upstream: UpstreamIdentity): string {
   return sha256({
     kind: "description",
-    upstream: { command: upstream.command, args: upstream.args },
+    upstream: identity(upstream),
   });
 }
 
@@ -103,6 +124,13 @@ export function lockPath(cacheDir: string, key: string): string {
   return join(cacheDir, key.slice(0, 2), `${key}.lock`);
 }
 
+/** Create `dir` (inside `cacheDir`) readable by the current user only, tightening older directories. */
+export function ensureCacheDir(cacheDir: string, dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(cacheDir, 0o700);
+  chmodSync(dir, 0o700);
+}
+
 /** Read a fresh cached entry; undefined when missing, unparseable or `now >= expiresAt`. */
 export function readFresh<T extends { expiresAt: number }>(
   cacheDir: string,
@@ -123,10 +151,10 @@ export function readFresh<T extends { expiresAt: number }>(
 /** Write an entry atomically (temp file in the shard dir, then rename). */
 export function writeEntry(cacheDir: string, key: string, entry: ResultEntry | DescriptionEntry): void {
   const file = entryPath(cacheDir, key);
-  mkdirSync(dirname(file), { recursive: true });
+  ensureCacheDir(cacheDir, dirname(file));
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(entry));
+    writeFileSync(tmp, JSON.stringify(entry), { mode: 0o600 });
     renameSync(tmp, file);
   } catch (e) {
     try { unlinkSync(tmp); } catch { /* ignore */ }
@@ -153,13 +181,14 @@ function readCounts(file: string): { hits: number; misses: number } {
 export function recordStat(cacheDir: string, kind: "hit" | "miss", now = Date.now()): void {
   const dir = join(cacheDir, "stats");
   const file = join(dir, `${utcDate(now)}.json`);
+  ensureCacheDir(cacheDir, dir);
   withLockSync(`${file}.lock`, () => {
     const counts = readCounts(file);
     if (kind === "hit") counts.hits++;
     else counts.misses++;
     const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
-      writeFileSync(tmp, JSON.stringify({ hits: counts.hits, misses: counts.misses }));
+      writeFileSync(tmp, JSON.stringify({ hits: counts.hits, misses: counts.misses }), { mode: 0o600 });
       renameSync(tmp, file);
     } catch (e) {
       try { unlinkSync(tmp); } catch { /* ignore */ }

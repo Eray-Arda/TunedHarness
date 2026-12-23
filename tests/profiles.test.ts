@@ -84,14 +84,15 @@ describe("buildHelperLaunch", () => {
           { name: "ANTHROPIC_API_KEY", mode: "deny" },
           { name: "OPENCODE_API_KEY", mode: "deny" },
           { name: "DEEPSEEK_API_KEY", mode: "deny" },
+          { name: "CLAUDE_CODE_OAUTH_TOKEN", mode: "deny" },
         ],
       },
+      filesystem: { denyWrite: ["/wt/a b/.git"] },
     });
     expect(s.json.permissions).toEqual({
       blockReadsOutsideWorkingDirectories: true,
       blockWritesOutsideWorkingDirectories: true,
     });
-    expect(s.json.sandbox.filesystem).toBeUndefined();
     const hook = s.json.hooks.PreToolUse[0];
     expect(hook.matcher).toBe("Edit|Write|MultiEdit|NotebookEdit");
     expect(hook.hooks[0].type).toBe("command");
@@ -112,6 +113,7 @@ describe("buildHelperLaunch", () => {
     ]);
     expect(l.args).not.toContain(l.prompt);
     expect(l.args).toContain("--strict-mcp-config");
+    expect(l.args).toContain("--include-partial-messages");
     expect(l.args).not.toContain("--mcp-config");
     expect(l.args).not.toContain("--max-turns");
     expect(disallowedOf(l)).toBe([...BASE_DISALLOWED, "WebFetch", "WebSearch"].join(","));
@@ -196,7 +198,7 @@ describe("buildHelperLaunch", () => {
     expect(s.json.env.ANTHROPIC_BASE_URL).toBe("https://x.example/api");
     expect(s.text).not.toContain("secret9");
     expect(s.json.sandbox.credentials.envVars.map((e: any) => e.name)).toEqual([
-      "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "MY_TOK",
+      "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "MY_TOK",
     ]);
   });
 
@@ -206,7 +208,7 @@ describe("buildHelperLaunch", () => {
       { ANTHROPIC_API_KEY: "secret" },
     );
     const names = settingsOf(l).json.sandbox.credentials.envVars.map((e: any) => e.name);
-    expect(names).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
+    expect(names).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]);
   });
 
   it("helper defaults: no network domains, no web tools", () => {
@@ -308,7 +310,10 @@ describe("buildHelperLaunch", () => {
   it("writable roles do not block shell writes to the worktree", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { gitCommonDir: "/repo/.git" });
     const deny = settingsOf(l).json.sandbox.filesystem.denyWrite;
-    expect(deny).toEqual(["/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude"]);
+    expect(deny).toEqual([
+      "/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude",
+      "/repo/.git/commondir", "/repo/.git/config.worktree", "/wt/a b/.git",
+    ]);
     expect(deny).not.toContain("/wt/a b");
   });
 
@@ -316,10 +321,14 @@ describe("buildHelperLaunch", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { gitCommonDir: "/repo/.git" });
     expect(l.args).not.toContain("--max-turns");
     const deny = settingsOf(l).json.sandbox.filesystem.denyWrite;
-    expect(deny).toEqual(["/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude"]);
+    expect(deny).toEqual([
+      "/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude",
+      "/repo/.git/commondir", "/repo/.git/config.worktree", "/wt/a b/.git",
+    ]);
     const ro = build(goProfile, { OPENCODE_API_KEY: "k" }, "do it", "p1", { readOnly: true, gitCommonDir: "/repo/.git" });
     expect(settingsOf(ro).json.sandbox.filesystem.denyWrite).toEqual([
-      "/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude", "/wt/a b",
+      "/repo/.git/hooks", "/repo/.git/config", "/repo/.git/info/exclude",
+      "/repo/.git/commondir", "/repo/.git/config.worktree", "/wt/a b/.git", "/wt/a b",
     ]);
   });
 
@@ -407,13 +416,15 @@ describe("buildHelperLaunch", () => {
     expect(settingsOf(first).text).toBe(firstSettings.text);
     expect(settingsOf(first).json.sandbox.filesystem.denyWrite).toEqual(firstDeny);
     expect(firstDeny).toEqual([
-      "/repo-one/.git/hooks", "/repo-one/.git/config", "/repo-one/.git/info/exclude", "/wt/one",
+      "/repo-one/.git/hooks", "/repo-one/.git/config", "/repo-one/.git/info/exclude",
+      "/repo-one/.git/commondir", "/repo-one/.git/config.worktree", "/wt/one/.git", "/wt/one",
     ]);
     expect(firstSettings.json.sandbox.network).toEqual({
       allowedDomains: ["one.example"], strictAllowlist: true, allowLocalBinding: true,
     });
     expect(secondSettings.json.sandbox.filesystem.denyWrite).toEqual([
       "/repo-two/.git/hooks", "/repo-two/.git/config", "/repo-two/.git/info/exclude",
+      "/repo-two/.git/commondir", "/repo-two/.git/config.worktree", "/wt/two/.git",
     ]);
     expect(secondSettings.json.sandbox.network).toEqual({
       allowedDomains: ["two.example"], strictAllowlist: true,

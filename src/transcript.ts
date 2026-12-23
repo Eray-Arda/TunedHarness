@@ -4,8 +4,8 @@ import type { JobState } from "./jobs.js";
 import { listMessages, messageLabel, parseMessageIds, type JobMessage } from "./messages.js";
 import { stripAnsi, truncate, wrap } from "./text.js";
 
-/** Default maximum bytes read from the end of `stream.jsonl`. */
-export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+/** Default maximum bytes read from the end of `stream.jsonl` (partial-message events take most of them). */
+export const TRANSCRIPT_MAX_BYTES = 24 * 1024 * 1024;
 /** Default maximum characters returned by `peekPage`. */
 export const PEEK_MAX_CHARS = 8000;
 /** Width used when `peekPage` formats entries. */
@@ -170,7 +170,7 @@ function entriesFromEvent(ev: unknown, end: number): Entry[] {
 }
 
 /** Read complete lines from `stream.jsonl` starting at byte `start` and append entries. */
-function parseBuffer(buf: Buffer, baseOffset: number, entries: Entry[]): number {
+function parseBuffer(buf: Buffer, baseOffset: number, entries: Entry[] | undefined, observe?: (event: unknown, end: number) => void): number {
   let pos = 0;
   let consumed = baseOffset;
   while (pos < buf.length) {
@@ -182,21 +182,40 @@ function parseBuffer(buf: Buffer, baseOffset: number, entries: Entry[]): number 
     consumed = lineEnd;
     if (lineBuf.length === 0) continue;
     const raw = lineBuf.toString("utf8");
-    if (THINKING_RE.test(raw)) continue;
+    const thinking = THINKING_RE.test(raw);
+    if (thinking && !observe) continue;
     let ev: unknown;
     try {
       ev = JSON.parse(raw);
     } catch {
       continue;
     }
-    entries.push(...entriesFromEvent(ev, lineEnd));
+    observe?.(ev, lineEnd);
+    if (!thinking && entries) entries.push(...entriesFromEvent(ev, lineEnd));
   }
   return consumed;
 }
 
+/** Scan telemetry before a truncated transcript tail without retaining old transcript entries. */
+function observePrefix(
+  file: string, from: number, end: number, observe: (event: unknown, end: number) => void,
+): void {
+  let offset = from;
+  let pending = Buffer.alloc(0);
+  while (offset < end) {
+    const chunk = readBytes(file, offset, Math.min(1024 * 1024, end - offset));
+    if (!chunk || chunk.length === 0) break;
+    const base = offset - pending.length;
+    const buf = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
+    const consumed = parseBuffer(buf, base, undefined, observe);
+    pending = Buffer.from(buf.subarray(consumed - base));
+    offset += chunk.length;
+  }
+}
+
 export function readTranscript(
   jobDir: string,
-  o?: { from?: number; maxBytes?: number },
+  o?: { from?: number; maxBytes?: number; observeFrom?: number; observe?: (event: unknown, end: number) => void },
 ): { entries: Entry[]; end: number; truncated: boolean } {
   const file = join(jobDir, "stream.jsonl");
   const hasFrom = typeof o?.from === "number" && Number.isFinite(o.from);
@@ -217,7 +236,7 @@ export function readTranscript(
     if (from >= size) return { entries, end: from, truncated: false };
     const buf = readBytes(file, from, size - from);
     if (!buf) return { entries, end: from, truncated: false };
-    const end = parseBuffer(buf, from, entries);
+    const end = parseBuffer(buf, from, entries, o?.observe);
     return { entries, end, truncated: false };
   }
 
@@ -242,14 +261,18 @@ export function readTranscript(
   const buf = readBytes(file, start, size - start);
   if (!buf) return { entries, end: start, truncated };
   if (start === 0) {
-    const end = parseBuffer(buf, 0, entries);
+    const end = parseBuffer(buf, 0, entries, o?.observe);
     return { entries, end, truncated };
   }
   // Drop the partial first line of a tail read.
   const nl = buf.indexOf(0x0a);
+  const prefixEnd = nl < 0 ? start : start + nl + 1;
+  if (o?.observe && o.observeFrom !== undefined && o.observeFrom < prefixEnd) {
+    observePrefix(file, Math.max(0, o.observeFrom), prefixEnd, o.observe);
+  }
   if (nl < 0) return { entries, end: start, truncated };
   const shifted = buf.subarray(nl + 1);
-  const end = parseBuffer(shifted, start + nl + 1, entries);
+  const end = parseBuffer(shifted, start + nl + 1, entries, o?.observe);
   return { entries, end, truncated };
 }
 

@@ -2,8 +2,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
+  ftruncateSync,
+  openSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -14,9 +18,11 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
+import { createContext, Script } from "node:vm";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -46,6 +52,9 @@ const MAX_WALK_DEPTH = 32;
 const MAX_GREP_MATCHES = 200;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
+/** Only this much of each line is matched, and regex execution per call has this total budget. */
+const MAX_GREP_MATCH_CHARS = 10_000;
+const GREP_REGEX_BUDGET_MS = 5000;
 const MAX_BASH_COMMAND_CHARS = 100_000;
 const DEFAULT_BASH_TIMEOUT_MS = 120_000;
 const MAX_BASH_TIMEOUT_MS = 600_000;
@@ -285,7 +294,8 @@ function assertNotGitMetadata(config: NativeToolsConfig, resolved: ConfinedPath,
   if (config.gitCommonDir && isInsideOrEqual(config.gitCommonDir, resolved.absolute)) {
     throw new HarnessError("FORBIDDEN_PATH", `Refusing to modify Git metadata: ${rawPath}`);
   }
-  const segments = resolved.relative === "" ? [] : resolved.relative.split(sep);
+  // Check the requested spelling too: a `.git` symlink resolves to a path without that segment.
+  const segments = [...rawPath.split(/[\\/]/), ...resolved.relative.split(sep)];
   if (segments.some((segment) => segment.toLowerCase() === ".git")) {
     throw new HarnessError("FORBIDDEN_PATH", `Refusing to modify Git metadata: ${rawPath}`);
   }
@@ -295,6 +305,34 @@ function assertNotHardLinked(st: { nlink: number }, rawPath: string): void {
   if (st.nlink > 1) {
     throw new HarnessError("FORBIDDEN_PATH", `Refusing to write hard-linked file: ${rawPath}`);
   }
+}
+
+/**
+ * Open a confined file and check, before any content is read or written, that the descriptor is the
+ * file found inside the workspace. A parent swapped for a symlink after the first check opens some
+ * other inode. Node has no openat, so this narrows the race without closing it.
+ */
+function openConfined(config: NativeToolsConfig, path: string, flags: number, rawPath: string): number {
+  const fd = openSync(path, flags | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK, 0o666);
+  try {
+    const opened = fstatSync(fd);
+    assertNotHardLinked(opened, rawPath);
+    const real = resolvePathStrict(path);
+    const found = real !== null && isInsideOrEqual(config.worktree, real) ? lstatSync(real) : undefined;
+    if (!opened.isFile() || found?.dev !== opened.dev || found.ino !== opened.ino) {
+      throw new HarnessError("FORBIDDEN_PATH", `Path changed while opening: ${rawPath}`);
+    }
+    return fd;
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+}
+
+function replaceContent(fd: number, text: string): void {
+  const bytes = Buffer.from(text, "utf8");
+  ftruncateSync(fd, 0);
+  for (let done = 0; done < bytes.length; ) done += writeSync(fd, bytes, done, bytes.length - done, done);
 }
 
 function asArgsObject(value: unknown): Record<string, unknown> {
@@ -410,7 +448,12 @@ function writeFileTool(config: NativeToolsConfig, args: Record<string, unknown>)
     if (verified === null || !isInsideOrEqual(config.worktree, verified)) {
       throw new HarnessError("FORBIDDEN_PATH", `Path is outside the workspace: ${filePath}`);
     }
-    writeFileSync(resolved.absolute, text, "utf8");
+    const fd = openConfined(config, resolved.absolute, fsConstants.O_WRONLY | fsConstants.O_CREAT, filePath);
+    try {
+      replaceContent(fd, text);
+    } finally {
+      closeSync(fd);
+    }
   } catch (e) {
     if (e instanceof HarnessError) throw e;
     throw new HarnessError("IO_ERROR", `Cannot write ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
@@ -446,22 +489,35 @@ function editFileTool(config: NativeToolsConfig, args: Record<string, unknown>):
   if (st.size > MAX_READ_FILE_BYTES) {
     throw new HarnessError("TOO_LARGE", `File is too large to edit (${st.size} bytes): ${filePath}`);
   }
-  const content = readFileSync(resolved.absolute, "utf8");
-  const first = content.indexOf(oldString);
-  if (first === -1) {
-    throw new HarnessError("NOT_FOUND", `old_string was not found in ${filePath}`);
+  let fd: number;
+  try {
+    fd = openConfined(config, resolved.absolute, fsConstants.O_RDWR, filePath);
+  } catch (e) {
+    if (e instanceof HarnessError) throw e;
+    throw new HarnessError("IO_ERROR", `Cannot open ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
   }
-  const second = content.indexOf(oldString, first + 1);
-  if (second !== -1) {
-    throw new HarnessError("CONFLICT", `old_string occurs more than once in ${filePath}`);
-  }
-  const updated = content.slice(0, first) + newString + content.slice(first + oldString.length);
-  if (updated !== content) {
-    try {
-      writeFileSync(resolved.absolute, updated, "utf8");
-    } catch (e) {
-      throw new HarnessError("IO_ERROR", `Cannot write ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
+  let content: string;
+  let updated: string;
+  try {
+    content = readFileSync(fd, "utf8");
+    const first = content.indexOf(oldString);
+    if (first === -1) {
+      throw new HarnessError("NOT_FOUND", `old_string was not found in ${filePath}`);
     }
+    const second = content.indexOf(oldString, first + 1);
+    if (second !== -1) {
+      throw new HarnessError("CONFLICT", `old_string occurs more than once in ${filePath}`);
+    }
+    updated = content.slice(0, first) + newString + content.slice(first + oldString.length);
+    if (updated !== content) {
+      try {
+        replaceContent(fd, updated);
+      } catch (e) {
+        throw new HarnessError("IO_ERROR", `Cannot write ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  } finally {
+    closeSync(fd);
   }
   return {
     path: displayPath(resolved.relative),
@@ -668,6 +724,26 @@ function grepTool(config: NativeToolsConfig, args: Record<string, unknown>): unk
   }
   const state: WalkState = { entries: 0, truncated: false };
   const matches: { file: string; line: number; text: string }[] = [];
+  // The vm timeout interrupts catastrophic backtracking, which would otherwise freeze the server.
+  const context = createContext({ re, lines: [] as string[], room: 0 });
+  const matcher = new Script(
+    "(() => { const hits = []; for (let i = 0; i < lines.length && hits.length < room; i++) if (re.test(lines[i])) hits.push(i); return hits; })()",
+  );
+  let regexMs = 0;
+  const matchingLines = (lines: string[]): number[] => {
+    context.lines = lines.map((line) => line.slice(0, MAX_GREP_MATCH_CHARS));
+    context.room = MAX_GREP_MATCHES - matches.length;
+    const started = Date.now();
+    try {
+      const timeout = Math.max(1, GREP_REGEX_BUDGET_MS - regexMs);
+      return matcher.runInContext(context, { timeout }) as number[];
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw e;
+      throw new HarnessError("TIMEOUT", "Regular expression took too long to match; simplify the pattern.");
+    } finally {
+      regexMs += Date.now() - started;
+    }
+  };
   const searchFile = (absolute: string, relPath: string): boolean => {
     let content: string;
     try {
@@ -680,9 +756,8 @@ function grepTool(config: NativeToolsConfig, args: Record<string, unknown>): unk
       return true;
     }
     const lines = content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
+    for (const i of matchingLines(lines)) {
       const line = lines[i]!;
-      if (!re.test(line)) continue;
       matches.push({
         file: relPath,
         line: i + 1,
@@ -1204,7 +1279,7 @@ export function buildDarwinSandboxProfile(config: NativeToolsConfig): string {
     "(deny default)",
     "(allow process-fork process-exec)",
     "(allow process-info* (target self))",
-    "(allow signal (target self))",
+    "(allow signal (target same-sandbox))",
     "(allow mach-lookup)",
     "(allow sysctl-read)",
     "(allow file-ioctl)",
@@ -1788,6 +1863,48 @@ export interface WorkspaceTools {
   invoke(name: string, args: unknown, options?: ToolInvokeOptions): Promise<ToolCallOutcome>;
 }
 
+let shuttingDown = false;
+
+/** Stop queued tool calls from starting once the server is closing. */
+export function beginShutdown(): void {
+  shuttingDown = true;
+}
+
+/**
+ * One tool call at a time. The file tools run outside the sandbox, so a concurrent shell could swap
+ * a path between their confinement check and their use of it. A queued call leaves the queue on
+ * cancel, or after `waitMs`, without letting later calls overtake the running one.
+ */
+function createCallQueue() {
+  let tail: Promise<void> = Promise.resolve();
+  return async <T>(call: () => T | Promise<T>, signal?: AbortSignal, waitMs?: number): Promise<T> => {
+    const previous = tail;
+    let release!: () => void;
+    const done = new Promise<void>((r) => { release = r; });
+    tail = previous.then(() => done);
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await new Promise<void>((ready, reject) => {
+        const cancel = () => reject(new HarnessError("CANCELLED", "Tool call was cancelled before it started."));
+        if (signal?.aborted) return cancel();
+        onAbort = cancel;
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (waitMs !== undefined) {
+          timer = setTimeout(() => reject(new HarnessError("TIMEOUT", "Timed out waiting for earlier tool calls; not run.")), waitMs);
+        }
+        void previous.then(ready);
+      });
+      if (shuttingDown) throw new HarnessError("CANCELLED", "Tool server is shutting down.");
+      return await call();
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      release();
+    }
+  };
+}
+
 /** Create the workspace tool implementation for a validated config (validates again defensively). */
 export function createWorkspaceTools(input: NativeToolsConfig): WorkspaceTools {
   const config = validateNativeToolsConfig(input);
@@ -1799,6 +1916,7 @@ export function createWorkspaceTools(input: NativeToolsConfig): WorkspaceTools {
     ...(config.readOnly ? [] : ["write_file", "edit_file"]),
     ...(sandbox.available ? ["bash"] : []),
   ];
+  const enqueue = createCallQueue();
   const invoke = async (
     name: string,
     rawArgs: unknown,
@@ -1809,22 +1927,29 @@ export function createWorkspaceTools(input: NativeToolsConfig): WorkspaceTools {
         throw new HarnessError("READ_ONLY", `Role is read-only: ${name} is disabled.`);
       }
       const args = asArgsObject(rawArgs);
-      switch (name) {
-        case "read_file":
-          return { ok: true, value: readFileTool(config, args) };
-        case "glob":
-          return { ok: true, value: globTool(config, args) };
-        case "grep":
-          return { ok: true, value: grepTool(config, args) };
-        case "write_file":
-          return { ok: true, value: writeFileTool(config, args) };
-        case "edit_file":
-          return { ok: true, value: editFileTool(config, args) };
-        case "bash":
-          return { ok: true, value: await bashTool(config, sandbox, args, options.signal) };
-        default:
-          throw new HarnessError("UNKNOWN_TOOL", `Unknown tool: ${name}`);
-      }
+      const run = async (): Promise<ToolCallOutcome> => {
+        switch (name) {
+          case "read_file":
+            return { ok: true, value: readFileTool(config, args) };
+          case "glob":
+            return { ok: true, value: globTool(config, args) };
+          case "grep":
+            return { ok: true, value: grepTool(config, args) };
+          case "write_file":
+            return { ok: true, value: writeFileTool(config, args) };
+          case "edit_file":
+            return { ok: true, value: editFileTool(config, args) };
+          case "bash":
+            return { ok: true, value: await bashTool(config, sandbox, args, options.signal) };
+          default:
+            throw new HarnessError("UNKNOWN_TOOL", `Unknown tool: ${name}`);
+        }
+      };
+      const waitMs = name !== "bash" ? undefined
+        : typeof args.timeoutMs === "number" && args.timeoutMs > 0
+          ? Math.min(args.timeoutMs, MAX_BASH_TIMEOUT_MS)
+          : DEFAULT_BASH_TIMEOUT_MS;
+      return await enqueue(run, options.signal, waitMs);
     } catch (e) {
       if (e instanceof HarnessError) return { ok: false, code: e.code, error: e.message };
       return { ok: false, code: "TOOL_ERROR", error: e instanceof Error ? e.message : String(e) };

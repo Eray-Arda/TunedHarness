@@ -100,7 +100,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     }
     if (cfg.verify) {
       if (verifySandboxAvailable()) ok("verify", `sandbox available for '${cfg.verify.command}'`);
-      else warn("verify", "no sandbox-exec/bwrap found; verify.command will fail");
+      else warn("verify", "no /usr/bin/sandbox-exec (macOS) or /usr/bin/bwrap or /bin/bwrap (Linux) found; verify.command will fail");
     } else {
       ok("verify", "not configured");
     }
@@ -149,8 +149,8 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     if (cv.ok) ok("claude", cv.detail || claudeBin);
     else if (needsClaude) fail("claude", `${claudeBin}: ${cv.detail || "not runnable (helpers need the claude CLI)"}`);
     else warn("claude", "not runnable (only needed for the Claude host or Claude runtime profiles)");
-    if (claudeBin === "claude" || claudeBin.endsWith("/claude")) {
-      const auth = run("claude", ["auth", "status"]);
+    if (cv.ok) {
+      const auth = run(claudeBin, ["auth", "status"]);
       if (auth.ok) {
         try {
           const data = JSON.parse(auth.raw);

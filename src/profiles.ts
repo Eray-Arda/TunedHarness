@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
@@ -71,6 +71,18 @@ function confineHookCommand(): string {
 
 function mcpCacheScriptPath(): string {
   return fileURLToPath(new URL("./mcp-cache.js", import.meta.url));
+}
+
+/**
+ * True when the server is run from a file inside the repo (e.g. `node server.js`): it is then
+ * project-local and its cached answers must not be shared with other projects.
+ */
+function isProjectLocalServer(server: { command: string; args?: string[] }, roots: string[]): boolean {
+  // A command without a separator is a PATH lookup, not a repo file.
+  const paths = [...(/[\\/]/.test(server.command) ? [server.command] : []), ...(server.args ?? [])];
+  return paths.some((p) => !isAbsolute(p) && roots.some((root) => {
+    try { return statSync(resolve(root, p)).isFile(); } catch { return false; }
+  }));
 }
 
 /** Safe filename component for user-controlled profile/role/server names; preserves ordinary names. */
@@ -145,6 +157,10 @@ export function buildHelperLaunch(input: {
   findings?: boolean;
   /** Common git dir of the repository; its hooks/config/exclude stay read-only to helpers. */
   gitCommonDir?: string;
+  /** This worktree's admin dir under the common git dir; its pointer and config files stay read-only. */
+  gitAdminDir?: string;
+  /** Token variable names of ALL configured profiles; the ones this launch does not use are dropped. */
+  tokenEnvNames?: string[];
   /** Extra role-specific guidance appended to the preamble. */
   roleInstructions?: string;
   /** Effective reasoning effort always passed to the helper as --effort ("high" or "max"). */
@@ -192,6 +208,15 @@ export function buildHelperLaunch(input: {
     env[k] = v;
   }
   env.HARNESS_WORKTREE = worktree;
+  // Other profiles' tokens and other Anthropic secrets have no business in this helper's shell. Names an
+  // MCP server of this role declares stay: the server needs them.
+  const ownTokenVar = profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv;
+  const roleMcpNames = new Set(Object.values(mcpServers).flatMap((s) => s.env ?? []));
+  const foreign = (input.tokenEnvNames ?? []).filter((n) => n !== ownTokenVar && !roleMcpNames.has(n));
+  for (const name of Object.keys(env)) {
+    if (foreign.includes(name) || /^ANTHROPIC_.*_(API_KEY|TOKEN)$/.test(name)) delete env[name];
+  }
+  if (profile.backend !== "anthropic") delete env.CLAUDE_CODE_OAUTH_TOKEN;
 
   let baseUrl: string | undefined;
   let authToken: string | undefined;
@@ -230,6 +255,7 @@ export function buildHelperLaunch(input: {
   const credentialNames = [...new Set([
     ...CREDENTIAL_VARS,
     ...(profile.tokenEnv ? [profile.tokenEnv] : []),
+    ...(input.tokenEnvNames ?? []),
     ...mcpEnvVarNames,
   ])];
 
@@ -239,7 +265,16 @@ export function buildHelperLaunch(input: {
       join(input.gitCommonDir, "hooks"),
       join(input.gitCommonDir, "config"),
       join(input.gitCommonDir, "info", "exclude"),
+      // Either file in the main git dir would redirect or reconfigure the harness's own git commands.
+      join(input.gitCommonDir, "commondir"),
+      join(input.gitCommonDir, "config.worktree"),
     );
+  }
+  // The files that tell git where this worktree's repository and config are. The harness runs git here
+  // outside the sandbox, so a helper must not be able to repoint them (HEAD, index, logs stay writable).
+  denyWrite.push(join(worktree, ".git"));
+  if (input.gitAdminDir) {
+    denyWrite.push(...["commondir", "gitdir", "config.worktree"].map((name) => join(input.gitAdminDir!, name)));
   }
   if (readOnly) denyWrite.push(worktree);
 
@@ -278,7 +313,7 @@ export function buildHelperLaunch(input: {
       credentials: {
         envVars: credentialNames.map((name) => ({ name, mode: "deny" as const })),
       },
-      ...(denyWrite.length > 0 ? { filesystem: { denyWrite } } : {}),
+      filesystem: { denyWrite },
     },
   };
   // Runtime config is immutable per launch: a shared profile path would let another launch or
@@ -295,6 +330,9 @@ export function buildHelperLaunch(input: {
     const mcpEntries = Object.entries(mcpServers);
     if (mcpEntries.length > 0) {
       const cacheDir = join(home, "mcp-cache");
+      const common = input.gitCommonDir;
+      // `<repo>/.git` for the main checkout and all its worktrees.
+      const repoRoot = !common ? worktree : basename(common) === ".git" ? dirname(common) : common;
       const usedProxyFiles = new Set<string>();
       const mcpConfig = {
         mcpServers: Object.fromEntries(
@@ -315,6 +353,8 @@ export function buildHelperLaunch(input: {
                 server: name,
                 cacheDir,
                 cache: s.cache,
+                ...(s.env && s.env.length > 0 ? { envNames: s.env } : {}),
+                ...(isProjectLocalServer(s, [repoRoot, worktree]) ? { repoScope: repoRoot } : {}),
               };
               writeLaunchJson(proxyFile, proxyConfig);
               return [
@@ -351,6 +391,7 @@ export function buildHelperLaunch(input: {
     "--output-format", "stream-json",
     "--verbose",
     "--permission-mode", "bypassPermissions",
+    "--include-partial-messages",
     "--strict-mcp-config",
     ...(mcpConfigFile ? ["--mcp-config", mcpConfigFile] : []),
     "--disallowedTools", disallowedTools.join(","),

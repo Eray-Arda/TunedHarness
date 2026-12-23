@@ -96,10 +96,34 @@ export function redactProbeResult(
   };
 }
 
+/**
+ * The last STDERR_TAIL_LIMIT characters of `raw`, redacted BEFORE cutting. When `raw` itself was
+ * cut from a longer stream its head may be the end of a key, which exact matching cannot find.
+ */
+function redactedTail(
+  raw: string,
+  truncated: boolean,
+  entry: { env?: string[] },
+  env: NodeJS.ProcessEnv,
+): string {
+  let text = redactEnvValues(raw, entry, env);
+  if (truncated) {
+    let partial = 0;
+    for (const name of entry.env ?? []) {
+      const value = env[name] ?? "";
+      for (let k = value.length - 1; k > partial; k--) {
+        if (text.startsWith(value.slice(-k))) partial = k;
+      }
+    }
+    text = text.slice(partial);
+  }
+  return text.slice(-STDERR_TAIL_LIMIT);
+}
+
 async function runProbeServer(
   entry: { command: string; args?: string[]; env?: string[] },
   env: NodeJS.ProcessEnv,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; cwd?: string },
 ): Promise<ProbeResult> {
   const startedAt = Date.now();
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -122,14 +146,22 @@ async function runProbeServer(
     command: entry.command,
     args: entry.args ?? [],
     env: buildChildEnv(entry, env),
+    cwd: opts?.cwd,
   });
   const client = new Client({ name: "harness-mcp-probe", version: "0.1.0" });
 
-  let stderrTail = "";
+  // Keep enough beyond the tail that the longest key is still whole when redacted.
+  const keep = STDERR_TAIL_LIMIT + Math.max(0, ...(entry.env ?? []).map((name) => env[name]?.length ?? 0));
+  let stderrRaw = "";
+  let stderrCut = false;
   const appendStderr = (chunk: Buffer | string) => {
-    stderrTail += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    if (stderrTail.length > STDERR_TAIL_LIMIT) stderrTail = stderrTail.slice(-STDERR_TAIL_LIMIT);
+    stderrRaw += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (stderrRaw.length > keep) {
+      stderrRaw = stderrRaw.slice(-keep);
+      stderrCut = true;
+    }
   };
+  const stderrTail = () => redactedTail(stderrRaw, stderrCut, entry, env);
   let stderr: Readable | null = null;
   let stderrAttached = false;
   const attachStderr = () => {
@@ -235,7 +267,7 @@ async function runProbeServer(
         stage = "initialize";
       }
       // A dead child's stderr may still be in flight (its last words are the useful part).
-      if (stage !== "listTools" && (pid !== null || stderrTail.length > 0)) {
+      if (stage !== "listTools" && (pid !== null || stderrRaw.length > 0)) {
         await drainStderr(stderr, STDERR_DRAIN_MS);
       }
       const detail = transportError ?? e;
@@ -245,7 +277,7 @@ async function runProbeServer(
           : stage === "initialize"
             ? `Server failed to initialize: ${errorText(detail)}`
             : `Failed to list tools: ${errorText(detail)}`;
-      return { ok: false, stage, message, stderrTail };
+      return { ok: false, stage, message, stderrTail: stderrTail() };
     } finally {
       probeFinished = true;
       await cleanup();
@@ -271,7 +303,7 @@ async function runProbeServer(
       ok: false,
       stage: "timeout",
       message: `Probe timed out after ${timeoutMs} ms`,
-      stderrTail,
+      stderrTail: stderrTail(),
     };
   }
   return outcome;
@@ -280,7 +312,7 @@ async function runProbeServer(
 export async function probeServer(
   entry: { command: string; args?: string[]; env?: string[] },
   env: NodeJS.ProcessEnv,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; cwd?: string },
 ): Promise<ProbeResult> {
   try {
     return redactProbeResult(await runProbeServer(entry, env, opts), entry, env);

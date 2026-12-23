@@ -68,7 +68,7 @@ export function resolveNativeInstallation(env: NodeJS.ProcessEnv): { node: strin
   const node = resolve(env.HARNESS_DSH_NODE ?? join(root, ".bin", "node"));
   const dshBin = resolve(env.HARNESS_DSH_BIN ?? join(root, "@deepseek-ai", "dsh", "lib", "bin.js"));
   if (!existsSync(node) || !existsSync(dshBin)) {
-    throw runtimeMissing("DeepSeek runtime is not installed. Install the pinned runtime or set HARNESS_DSH_NODE and HARNESS_DSH_BIN (see README).");
+    throw runtimeMissing("DeepSeek runtime is not installed. Install the pinned runtime or set HARNESS_DSH_NODE and HARNESS_DSH_BIN (see docs/NATIVE_RUNTIME.md).");
   }
   let manifest: { version?: string };
   try {

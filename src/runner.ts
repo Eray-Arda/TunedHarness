@@ -6,14 +6,15 @@ import { StringDecoder } from "node:string_decoder";
 import { loadConfig, resolveEffort, resolveRole, resolveRuntime, roleFindings } from "./config.js";
 import { parseFindings } from "./findings.js";
 import {
-  commitLeftovers, dirtyFiles, headSha, isRegisteredWorktree, mergeDependencyBranches, mergeMainHead, prepareWorktree,
+  assertWorktreeIntact, commitLeftovers, dirtyFiles, hasGitlinks, headSha, isRegisteredWorktree, mergeDependencyBranches,
+  mergeMainHead, prepareWorktree, unsafeMergeEntries, worktreeGit, worktreeHeadRef,
 } from "./git.js";
 import { createDelivery } from "./delivery.js";
 import { JobManager, assertJobOwned, helperProcessStart, isValidJobId, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
 import { assertRuntimeBinding } from "./runtime/binding.js";
 import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, queuedMessages, wrapMessage } from "./messages.js";
-import { notifyJob } from "./notify.js";
+import { flushNotifications, notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
 import { buildHelperLaunch, removeHelperLaunchConfig } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
@@ -38,6 +39,20 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
+/**
+ * The verify cache runs a plain `git status` in the worktree, which would enter a submodule and run
+ * its filters: no caching for a job worktree that has one.
+ */
+function verifyConfigFor<T extends { cache?: boolean }>(verify: T, worktree: string): T {
+  return hasGitlinks(worktree) ? { ...verify, cache: false } : verify;
+}
+
+/** SIGKILL whatever is left of the helper's process group; never pid <= 1 or the runner's own group. */
+function reapGroup(pid: number | undefined): void {
+  if (pid === undefined || pid <= 1 || pid === process.pid) return;
+  try { process.kill(-pid, "SIGKILL"); } catch { /* group already gone */ }
+}
+
 /** True when a dirty path is one of the configured worktree.link paths (or inside one). */
 function isLinkedPath(file: string, links: string[]): boolean {
   const norm = (p: string) => p.replace(/^\/+/, "").replace(/\/+$/, "");
@@ -49,10 +64,10 @@ function isLinkedPath(file: string, links: string[]): boolean {
 }
 
 /** Best-effort leftover commit for a failed or timed-out helper: never masks the original error. */
-function commitLeftoversQuietly(worktree: string, readOnly: boolean): void {
+function commitLeftoversQuietly(worktree: string, readOnly: boolean, branch: string, link: string[]): void {
   if (readOnly) return;
   try {
-    commitLeftovers(worktree);
+    commitLeftovers(worktree, { branch, link });
   } catch { /* keep the original error */ }
 }
 
@@ -177,9 +192,12 @@ async function main(): Promise<void> {
     } else {
       prepareWorktree(repoRoot, job.worktree, cfg.worktree);
     }
+    // Fails the job (WORKTREE_TAMPERED) before git or a helper runs in a changed worktree; also the
+    // source of the admin dir whose metadata files the helper's sandbox must keep read-only.
+    const { adminDir } = assertWorktreeIntact(job.worktree);
     // Linked paths (e.g. node_modules) are symlinks into the main tree; never auto-commit them.
     if (!resumed && cfg.worktree.link.length > 0) {
-      const p = git(job.worktree, ["rev-parse", "--git-path", "info/exclude"]).trim();
+      const p = worktreeGit(job.worktree, ["rev-parse", "--git-path", "info/exclude"]).trim();
       const file = isAbsolute(p) ? p : resolve(job.worktree, p);
       mkdirSync(dirname(file), { recursive: true });
       // The exclude file is shared by all worktrees: only append lines that are missing.
@@ -198,14 +216,15 @@ async function main(): Promise<void> {
         mergeDependencyBranches(job.worktree, job.dependsOn);
       }
       // Everything before this commit is inherited from the dependencies; `result` and `diff` start from here.
-      const ownBase = git(job.worktree, ["rev-parse", "HEAD"]).trim();
+      const ownBase = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
       patchJob(jobDir, (j) => (j.state === "running" ? { ownBase } : null));
       // Several dependencies can break each other even though each passes alone: find out before spending a helper run.
       if (job.dependsOn.length >= 2 && cfg.verify && !readOnly) {
         await yieldToSignals();
         if (cancelled()) return;
         const { result: v, record } = await runConfiguredVerification(
-          cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper, signal: verifyAbort.signal },
+          verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
+          { helper: cfg.helper, signal: verifyAbort.signal },
         );
         if (cancelled()) return;
         if (!v.ok) {
@@ -218,7 +237,7 @@ async function main(): Promise<void> {
       }
     }
     // Expected HEAD after dependency prep; read-only roles must not move it or leave dirty files.
-    const expectedHead = readOnly ? git(job.worktree, ["rev-parse", "HEAD"]).trim() : undefined;
+    const expectedHead = readOnly ? worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim() : undefined;
     await yieldToSignals();
     if (cancelled()) return;
     if (resumed) markUnconfirmed(jobDir);
@@ -239,7 +258,10 @@ async function main(): Promise<void> {
     // remove an older launch's dir while a previous helper might still be shutting down.
     const launch = buildHelperLaunch({
       profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: launchEnv(cfg.helper),
-      helper: cfg.helper, readOnly, gitCommonDir: commonGitDir,
+      helper: cfg.helper, readOnly, gitCommonDir: commonGitDir, gitAdminDir: adminDir,
+      tokenEnvNames: Object.values(cfg.profiles)
+        .map((p) => (p.backend === "opencode-go" ? "OPENCODE_API_KEY" : p.tokenEnv))
+        .filter((n): n is string => !!n),
       findings: roleFindings(cfg.roles[job.role]),
       roleInstructions: cfg.roles[job.role].instructions,
       effort: job.effort ?? resolveEffort(cfg.roles[job.role], profile),
@@ -455,6 +477,9 @@ async function main(): Promise<void> {
         tokens = lastModelUsage ?? (usageSeen
           ? { input: usageInput, output: usageOutput, cacheRead: usageCacheRead }
           : undefined);
+        if (tokens !== undefined) {
+          patchJob(jobDir, (j) => (j.state === "running" ? { tokens } : null));
+        }
         if (hasUnknownCost(ev)) {
           costUsd = undefined;
         } else if (typeof ev.total_cost_usd === "number") {
@@ -529,6 +554,8 @@ async function main(): Promise<void> {
       clearInterval(stallTimer);
       clearInterval(pollTimer);
       if (killTimer !== undefined) clearTimeout(killTimer);
+      // A grandchild that ignores SIGTERM outlives the group leader: finish the group off now.
+      if (timedOut || stalled || wrongMode !== undefined || cancelled()) reapGroup(child.pid);
       // The delivery grace timer is not unref'ed and would keep this runner alive after the helper exits.
       try { delivery.close(); } catch { /* helper already gone */ }
     }
@@ -561,7 +588,7 @@ async function main(): Promise<void> {
           + "a setting or environment variable is overriding the launch flags",
       });
     } else if (timedOut) {
-      commitLeftoversQuietly(job.worktree, readOnly);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
       finish({
         ...base,
         state: "failed",
@@ -569,7 +596,7 @@ async function main(): Promise<void> {
         error: failureError(`helper timed out after ${cfg.helper.timeoutMinutes} minutes`, detail, stderrFile),
       });
     } else if (stalled) {
-      commitLeftoversQuietly(job.worktree, readOnly);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
       finish({
         ...base,
         state: "failed",
@@ -577,7 +604,7 @@ async function main(): Promise<void> {
         error: failureError(`helper stalled: no output for ${cfg.helper.stallMinutes} minutes`, detail, stderrFile),
       });
     } else if (forcedSettle) {
-      commitLeftoversQuietly(job.worktree, readOnly);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
       finish({
         ...base,
         state: "failed",
@@ -591,6 +618,8 @@ async function main(): Promise<void> {
     } else if (permissionMode === "tuned-native" && code === 0 && !cancelled() && (!nativeInitialized || resultSubtype === undefined)) {
       finish({ ...base, state: "failed", error: "native helper exited without a validated initialization and terminal result" });
     } else if (code === 0 && !resultIsError && !cancelled()) {
+      // Throws WORKTREE_TAMPERED (failing the job) before any git runs in a changed worktree.
+      assertWorktreeIntact(job.worktree);
       if (readOnly) {
         const reject = (detail: string) => finish({
           ...base,
@@ -602,7 +631,7 @@ async function main(): Promise<void> {
           reject(`expected branch '${job.branch}' in worktree ${job.worktree}`);
           return;
         }
-        const headNow = git(job.worktree, ["rev-parse", "HEAD"]).trim();
+        const headNow = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (headNow !== expectedHead) {
           reject(`HEAD moved from ${(expectedHead ?? "?").slice(0, 12)} to ${headNow.slice(0, 12)}`);
           return;
@@ -614,20 +643,50 @@ async function main(): Promise<void> {
           return;
         }
       } else {
+        // Commits on another branch or a detached HEAD would be lost: merge only looks at the job branch.
+        const headRef = worktreeHeadRef(job.worktree);
+        if (headRef !== `refs/heads/${job.branch}`) {
+          const sha = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
+          const where = headRef === undefined ? "a detached HEAD" : `branch '${headRef.replace("refs/heads/", "")}'`;
+          finish({
+            ...base,
+            state: "failed",
+            exitCode: 0,
+            error: `helper left the worktree on ${where} instead of '${job.branch}', at commit ${sha}; nothing from it `
+              + `was committed or will be merged. The worktree is kept at ${job.worktree}; save the work with `
+              + `\`git branch <name> ${sha}\` before removing it.`,
+          });
+          return;
+        }
+        let nested: string[];
         try {
-          commitLeftovers(job.worktree);
+          const left = commitLeftovers(job.worktree, { branch: job.branch, link: cfg.worktree.link });
+          const head = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
+          nested = [...new Set([...left.nestedRepos, ...unsafeMergeEntries(repoRoot, head).gitlinks])];
         } catch (e) {
           finish({ ...base, state: "failed", exitCode: 0, error: `could not commit leftover changes: ${(e as Error).message}` });
+          return;
+        }
+        if (nested.length > 0) {
+          finish({
+            ...base,
+            state: "failed",
+            exitCode: 0,
+            error: (`nested git repository in the worktree at: ${nested.join(", ")}. The harness never commits `
+              + "or merges a nested repository. The other changes are committed; remove the path or its .git "
+              + "directory (`git rm --cached <path>` if it was committed) and follow up.").slice(0, MAX_ERROR_CHARS),
+          });
           return;
         }
       }
       if (abortIfCancelled()) return;
       let verification: Job["verification"];
       if (cfg.verify && !readOnly) {
-        const head = git(job.worktree, ["rev-parse", "HEAD"]).trim();
+        const head = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
           const { result: v, record } = await runConfiguredVerification(
-            cfg.verify, cfg.profiles, job.worktree, { helper: cfg.helper, signal: verifyAbort.signal },
+            verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
+            { helper: cfg.helper, signal: verifyAbort.signal },
           );
           if (abortIfCancelled()) return;
           const outputTail = record.outputTail ?? "";
@@ -659,10 +718,10 @@ async function main(): Promise<void> {
       finishSuccess({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
     } else if (code === 0 && !resultIsError) {
       // The helper exited cleanly while a stop was in flight: never report done after cancellation.
-      commitLeftoversQuietly(job.worktree, readOnly);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
       if (!jobNotRunning()) finish({ ...base, state: "failed", exitCode: 0, error: "helper cancelled" });
     } else {
-      commitLeftoversQuietly(job.worktree, readOnly);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
       const baseError = code !== null
         ? (code === 0 && resultIsError ? "helper reported an error" : `helper exited with code ${code}`)
         : `helper killed by ${signal}`;
@@ -693,7 +752,11 @@ function startQueue(jobDir: string): void {
   } catch { /* the next tool call will tick */ }
 }
 
-main().then(
-  () => { if (queueDirForStart !== undefined) startQueue(queueDirForStart); process.exit(0); },
-  () => { if (queueDirForStart !== undefined) startQueue(queueDirForStart); process.exit(1); },
-);
+async function shutdown(code: number): Promise<never> {
+  if (queueDirForStart !== undefined) startQueue(queueDirForStart);
+  // The job's final state is already written; only this process stays to enforce notify.timeoutSeconds.
+  await flushNotifications(queueDirForStart);
+  process.exit(code);
+}
+
+main().then(() => shutdown(0), () => shutdown(1));

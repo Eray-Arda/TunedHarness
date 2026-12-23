@@ -546,7 +546,7 @@ export function createServer(
       if (!found) throw new HarnessError("NOT_FOUND", `MCP server '${a.name}' not found.`);
       const cfg = loadConfig(repoRoot);
       const baseEnv = launchEnv(cfg.helper, process.env);
-      const result = await probeServer(found.entry, baseEnv);
+      const result = await probeServer(found.entry, baseEnv, { cwd: repoRoot });
       return result;
     }),
   );

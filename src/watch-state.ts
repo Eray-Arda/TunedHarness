@@ -10,6 +10,11 @@ const PASTE_END = "\x1b[201~";
 
 const KNOWN_CSI = ["\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[Z"];
 
+/** Alt+arrow, Home, End, Delete or Page keys sent as a second ESC before the usual sequence. */
+const ALT_NAV_RE = /^\x1b\x1b(?:\[(?:[ABCDHF]|[356]~)|O[ABCDHF])/;
+/** Alt plus a printable character, Enter, Tab or Backspace. `[` is left to the CSI handling. */
+const ALT_KEY_RE = /^\x1b(?:[\b\t\r\n]|[^\x00-\x1f[])/u;
+
 function normalizePaste(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
@@ -101,7 +106,14 @@ function parseAvailable(s: string, final: boolean): { keys: Key[]; rest: string 
       if (!final && rest.startsWith("\x1b[")) {
         return { keys, rest };
       }
-      // A lone ESC (or an alt-key escape): the escape key, followed by anything after it.
+      // Terminals send Alt/Option combinations as ESC plus the key in the same chunk: swallow both,
+      // so that deleting or jumping by word does not act as the escape key.
+      const alt = ALT_NAV_RE.exec(rest) ?? ALT_KEY_RE.exec(rest);
+      if (alt) {
+        i += alt[0].length;
+        continue;
+      }
+      // A lone ESC: the escape key, followed by anything after it.
       keys.push({ name: "escape" });
       i += 1;
       continue;

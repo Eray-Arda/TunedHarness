@@ -67,6 +67,10 @@ export function confineDecision(input: {
   if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) {
     return { allow: false, reason: `Write outside the worktree is not allowed: ${raw} (confined to ${input.worktree})` };
   }
+  // Git metadata decides what the unsandboxed harness runs; case-insensitive filesystems alias `.GIT`.
+  if (rel.split(sep).some((segment) => segment.toLowerCase() === ".git")) {
+    return { allow: false, reason: `Writing git metadata is not allowed: ${raw}` };
+  }
   return { allow: true };
 }
 

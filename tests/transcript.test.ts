@@ -87,6 +87,25 @@ describe("readTranscript", () => {
     expect(r2.entries[0]).toMatchObject({ kind: "text", text: "second" });
   });
 
+  it("observes usage before a truncated transcript tail from the current run offset", () => {
+    const dir = tmp();
+    const previous = assistant([{ type: "text", text: "previous run" }]);
+    const early = JSON.stringify({ type: "system", subtype: "thinking_tokens", estimated_tokens_delta: 12 }) + "\n";
+    const late = assistant([{ type: "text", text: "current run" }]);
+    writeFileSync(join(dir, "stream.jsonl"), previous + early + late);
+    const observed: unknown[] = [];
+    const read = readTranscript(dir, {
+      maxBytes: Buffer.byteLength(late) + 2,
+      observeFrom: Buffer.byteLength(previous),
+      observe: event => observed.push(event),
+    });
+    expect(read.truncated).toBe(true);
+    expect(read.entries).toHaveLength(1);
+    expect(observed).toHaveLength(2);
+    expect(observed[0]).toMatchObject({ estimated_tokens_delta: 12 });
+    expect(observed[1]).toMatchObject({ type: "assistant" });
+  });
+
   it("strips ANSI and control characters from text and output", () => {
     const dir = tmp();
     writeFileSync(

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isJobWorktreePath, worktreeGit } from "./git.js";
 import type { Job } from "./jobs.js";
 
 export interface Changes { files: number; added: number; removed: number; first?: string }
@@ -10,6 +11,12 @@ const GIT_TIMEOUT_MS = 2000;
 const MAX_UNTRACKED_BYTES = 1024 * 1024;
 
 function git(worktree: string, args: string[]): string {
+  // A job's helper may be writing its git metadata right now: go through the checked entry point.
+  if (isJobWorktreePath(worktree)) {
+    return worktreeGit(worktree, args, {
+      timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
+  }
   return execFileSync("git", args, {
     cwd: worktree,
     encoding: "utf8",
@@ -29,7 +36,7 @@ function parseCount(s: string): number {
 }
 
 function trackedChanges(worktree: string, base: string): NumstatRow[] {
-  const out = git(worktree, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", base, "--"]);
+  const out = git(worktree, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", base, "--"]);
   const rows: NumstatRow[] = [];
   for (const line of out.split("\n")) {
     if (!line) continue;

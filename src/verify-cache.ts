@@ -4,6 +4,7 @@ import {
   lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isJobWorktreePath, worktreeGit } from "./git.js";
 import { harnessHome } from "./paths.js";
 import { repoKey } from "./state.js";
 import type { VerificationRecord } from "./verify.js";
@@ -81,6 +82,8 @@ export function verifyLinkFingerprint(repoRoot: string, linkPaths: string[]): st
 }
 
 function git(cwd: string, args: string[]): string {
+  // A helper wrote to a job worktree: only the checked entry point may run git there.
+  if (isJobWorktreePath(cwd)) return worktreeGit(cwd, args);
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",

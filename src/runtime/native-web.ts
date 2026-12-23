@@ -45,7 +45,8 @@ export async function fetchPublicWeb(value: string, signal?: AbortSignal): Promi
     const result = await new Promise<{ redirect?: string; text?: string }>((resolve, reject) => {
       const request = url.protocol === "https:" ? httpsRequest : httpRequest;
       const req = request({
-        hostname: address, servername: url.hostname, protocol: url.protocol,
+        // TLS forbids an IP as SNI; "" omits it and the certificate is checked against the address.
+        hostname: address, servername: isIP(url.hostname) ? "" : url.hostname, protocol: url.protocol,
         port: url.protocol === "https:" ? 443 : 80,
         path: url.pathname + url.search, method: "GET", signal: combined,
         headers: { host: url.host, "user-agent": "TunedHarness/0.1.0", accept: "text/plain,text/html,application/json,*/*;q=0.1" },

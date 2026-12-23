@@ -1,8 +1,13 @@
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g;
 
+const EMOJI_PRESENTATION_RE = /\p{Emoji_Presentation}/u;
+const EMOJI_RE = /\p{Emoji}/u;
+const VS16 = "\ufe0f";
+
 /** Terminal column width of one code point: 0 for combining marks, 2 for common wide/emoji ranges. */
 function codePointWidth(cp: number): number {
-  if (cp >= 0x0300 && cp <= 0x036f) return 0;
+  if (cp === 0xfe0f || (cp >= 0x0300 && cp <= 0x036f)) return 0;
+  if (cp >= 0x231a && EMOJI_PRESENTATION_RE.test(String.fromCodePoint(cp))) return 2;
   if (
     (cp >= 0x1100 && cp <= 0x115f) ||
     (cp >= 0x2e80 && cp <= 0xa4cf) ||
@@ -20,13 +25,26 @@ function codePointWidth(cp: number): number {
   return 1;
 }
 
+/** Code points of `s`, each keeping any following variation selector 16, so cuts never separate them. */
+export function splitChars(s: string): string[] {
+  const out: string[] = [];
+  for (const ch of s) {
+    if (ch === VS16 && out.length > 0) out[out.length - 1] += ch;
+    else out.push(ch);
+  }
+  return out;
+}
+
+/** Width of one `splitChars` element: VS16 makes a text symbol draw as a wide emoji. */
+function charWidth(ch: string): number {
+  if (ch.length > 1 && ch.endsWith(VS16) && EMOJI_RE.test(ch)) return 2;
+  return codePointWidth(ch.codePointAt(0) ?? 0);
+}
+
 /** Terminal column width of a string. */
 export function displayWidth(s: string): number {
   let w = 0;
-  for (const ch of s) {
-    const cp = ch.codePointAt(0);
-    if (cp !== undefined) w += codePointWidth(cp);
-  }
+  for (const ch of splitChars(s)) w += charWidth(ch);
   return w;
 }
 
@@ -37,8 +55,8 @@ export function truncate(s: string, max: number): string {
   if (max === 1) return "…";
   let out = "";
   let w = 0;
-  for (const ch of s) {
-    const cw = codePointWidth(ch.codePointAt(0) ?? 0);
+  for (const ch of splitChars(s)) {
+    const cw = charWidth(ch);
     if (w + cw > max - 1) break;
     out += ch;
     w += cw;
@@ -88,8 +106,8 @@ export function wrap(s: string, width: number): string[] {
       lineW = displayWidth(lineChars.join(""));
       lastSpace = lineChars.lastIndexOf(" ");
     };
-    for (const ch of hardLine) {
-      const cw = codePointWidth(ch.codePointAt(0) ?? 0);
+    for (const ch of splitChars(hardLine)) {
+      const cw = charWidth(ch);
       if (lineChars.length > 0 && lineW + cw > max) {
         if (ch === " ") {
           out.push(lineChars.join(""));

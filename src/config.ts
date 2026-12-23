@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
@@ -130,7 +130,11 @@ export const SCRUBBED_ENV_NAMES = [
 ];
 
 /** Credential variables denied to sandboxed helper Bash; also reserved against helper.mcpServers[].env. */
-export const CREDENTIAL_ENV_NAMES = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"];
+export const CREDENTIAL_ENV_NAMES = [
+  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY",
+  // Kept in the env only for the anthropic backend (profiles.ts); never readable from a shell.
+  "CLAUDE_CODE_OAUTH_TOKEN",
+];
 
 /** True when an MCP server env name collides with a harness/backend variable and would be scrubbed or overridden. */
 export function isReservedMcpEnvName(name: string): boolean {
@@ -265,6 +269,22 @@ const profileSchema = z
     };
   });
 
+/**
+ * A `worktree.link` entry, normalised to `a/b` form: a trailing slash or leading `./` would keep the
+ * exclude pattern from matching the symlink, which then gets committed and replaces the real directory.
+ */
+const linkPath = z.string().transform((value, ctx) => {
+  const path = posix.normalize(value).replace(/\/+$/, "");
+  if (value === "" || path === "." || posix.isAbsolute(value) || value.split("/").includes("..")) {
+    ctx.addIssue({
+      code: "custom",
+      message: `'${value}' must be a relative path inside the repository (not empty, absolute or containing '..')`,
+    });
+    return z.NEVER;
+  }
+  return path;
+});
+
 const configSchema = z.object({
   maxParallel: z.number().int().positive().default(3),
   roles: z
@@ -327,7 +347,7 @@ const configSchema = z.object({
     .object({
       setup: z.string().optional(),
       teardown: z.string().optional(),
-      link: z.array(z.string()).default([]),
+      link: z.array(linkPath).default([]),
       retainDays: z.number().positive().optional(),
     })
     .default({ link: [] }),
@@ -458,7 +478,7 @@ profiles:                   # how a helper is run
 #   timeoutSeconds: 10      # kill the command's process group after this long (default 10)
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
-#   teardown: npm run clean # optional; run via sh -c inside the worktree before it is removed (2 min timeout; failures logged to teardown.log, never block removal)
+#   teardown: rm -rf ./dist # optional; runs UNSANDBOXED in a tree the helper edited, before removal (2 min timeout; failures logged to teardown.log, never block removal)
 #   link: [node_modules]    # paths symlinked from the main tree
 #   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;

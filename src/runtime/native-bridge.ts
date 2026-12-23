@@ -8,6 +8,10 @@ import type { NativeLaunchConfig } from "./native-launch.js";
 
 type RecordValue = Record<string, unknown>;
 type Pending = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+const PROVIDER_KEY_NAMES = ["OPENCODE_API_KEY", "DEEPSEEK_API_KEY"];
+/** Other credential names may hold ordinary settings ("us", "1"); short values are left alone. */
+const MIN_SECRET_LENGTH = 8;
+
 const record = (value: unknown): RecordValue | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : undefined;
 
@@ -113,9 +117,19 @@ async function main(): Promise<void> {
   const flag = process.argv.indexOf("--native-launch");
   if (flag < 0 || !process.argv[flag + 1]) throw new Error("native bridge requires --native-launch");
   const config = JSON.parse(readFileSync(process.argv[flag + 1], "utf8")) as NativeLaunchConfig;
-  const secrets = config.credentialNames.map(key => process.env[key]).filter((v): v is string => Boolean(v));
+  const secrets = [...new Set([...config.credentialNames, ...PROVIDER_KEY_NAMES])].flatMap(name => {
+    const value = process.env[name];
+    return value && (PROVIDER_KEY_NAMES.includes(name) || value.length >= MIN_SECRET_LENGTH) ? [value] : [];
+  }).sort((a, b) => b.length - a.length);
   const redact = (value: string) => secrets.reduce((text, key) => text.split(key).join("[REDACTED]"), value);
-  const emit = (frame: RecordValue) => process.stdout.write(redact(JSON.stringify(frame)) + "\n");
+  // Redact before serialising: escaped secrets would not match the JSON, and matches there can break it.
+  const redactValues = (value: unknown): unknown => {
+    if (typeof value === "string") return redact(value);
+    if (Array.isArray(value)) return value.map(redactValues);
+    const object = record(value);
+    return object ? Object.fromEntries(Object.entries(object).map(([k, v]) => [k, redactValues(v)])) : value;
+  };
+  const emit = (frame: RecordValue) => process.stdout.write(JSON.stringify(redactValues(frame)) + "\n");
   const translator = new NativeEvents(config.sessionId);
   const accepted = new Map<string, string>();
   const admitted = new Set<string>();

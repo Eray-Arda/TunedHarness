@@ -1,7 +1,7 @@
 import type { JobState } from "./jobs.js";
 import { messageLabel, type JobMessage } from "./messages.js";
 import type { Entry } from "./transcript.js";
-import { displayWidth, truncate, wrap } from "./text.js";
+import { displayWidth, splitChars, truncate, wrap } from "./text.js";
 
 export type Style = "plain" | "dim" | "bold" | "accent" | "ok" | "warn" | "err" | "you";
 export interface Span { text: string; style?: Style }
@@ -54,7 +54,7 @@ export function renderLine(line: Line, width: number, color: boolean): string {
     let w = 0;
     for (const sp of line) {
       let text = "";
-      for (const ch of sp.text) {
+      for (const ch of splitChars(sp.text)) {
         const cw = displayWidth(ch);
         if (w + cw > budget) break;
         text += ch;
@@ -105,7 +105,7 @@ function wrapSpans(spans: Span[], width: number): Line[] {
   const chars: StyledChar[] = [];
   for (const sp of spans) {
     if (!sp.text) continue;
-    for (const ch of sp.text) {
+    for (const ch of splitChars(sp.text)) {
       const c: StyledChar = { ch, width: displayWidth(ch) };
       if (sp.style !== undefined) c.style = sp.style;
       chars.push(c);
@@ -660,8 +660,8 @@ export function activityPhrase(entries: Entry[], worktree: string): string {
   return name;
 }
 
-export function filesRead(entries: Entry[]): number {
-  const files = new Set<string>();
+/** Add the paths that `entries` read to `files`. */
+export function addReadFiles(files: Set<string>, entries: Entry[]): void {
   for (const e of entries) {
     if (e.kind !== "tool") continue;
     const name = safeText(e.name).trim().toLowerCase();
@@ -669,5 +669,10 @@ export function filesRead(entries: Entry[]): number {
     const arg = safeText(e.arg).trim();
     if (arg) files.add(arg);
   }
+}
+
+export function filesRead(entries: Entry[]): number {
+  const files = new Set<string>();
+  addReadFiles(files, entries);
   return files.size;
 }

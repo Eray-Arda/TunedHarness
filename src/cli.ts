@@ -4,14 +4,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { Command } from "commander";
-import { parse, stringify } from "smol-toml";
 import { DEFAULT_CONFIG_YAML, loadConfig, mcpEnvNames } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import {
   type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, protectedByDependentsOf, readJob, runTeardown,
 } from "./jobs.js";
-import { applyClaudePermissions, applyCodexPermissions } from "./hostperms.js";
+import {
+  applyClaudePermissions, applyCodexPermissions, checkHostConfigs, readCodexConfig, readMcpJson, writeCodexConfig,
+} from "./hostperms.js";
 import { ALWAYS_ALLOWED, getMode, HARNESS_TOOLS, repoKey, setMode, type Mode } from "./state.js";
 import { withLock } from "./lock.js";
 import { cleanText, stripAnsi } from "./text.js";
@@ -74,29 +75,22 @@ function ensureGitignore(root: string): void {
   appendFileSync(file, sep + missing.join("\n") + "\n");
 }
 
-function mergeMcpJson(root: string): void {
-  const file = join(root, ".mcp.json");
-  let cfg: Record<string, any> = {};
-  if (existsSync(file)) {
-    try {
-      cfg = JSON.parse(readFileSync(file, "utf8"));
-    } catch (e) {
-      throw new HarnessError("BAD_MCP_JSON", `${file} is not valid JSON: ${(e as Error).message}`);
-    }
-  }
+/** Adds the harness server, keeping anything the user set on an existing entry. */
+function mergeMcpJson(root: string): string {
+  const cfg = readMcpJson(root);
   cfg.mcpServers ??= {};
-  cfg.mcpServers.harness = { command: "harness-mcp" };
-  writeIfChanged(file, JSON.stringify(cfg, null, 2) + "\n");
+  const server = (cfg.mcpServers.harness ??= {});
+  if (server.command === undefined && server.url === undefined) server.command = "harness-mcp";
+  writeIfChanged(join(root, ".mcp.json"), JSON.stringify(cfg, null, 2) + "\n");
+  return oneLine(server.command ?? server.url);
 }
 
 function writeCodexServer(root: string): void {
-  const file = join(root, ".codex", "config.toml");
-  let cfg: Record<string, any> = {};
-  if (existsSync(file)) cfg = parse(readFileSync(file, "utf8"));
+  const cfg = readCodexConfig(root);
   cfg.mcp_servers ??= {};
   cfg.mcp_servers.harness ??= {};
   const server = cfg.mcp_servers.harness;
-  server.command = "harness-mcp";
+  if (server.command === undefined && server.url === undefined) server.command = "harness-mcp";
   // Codex gives MCP servers a restricted env; forward these by NAME (never values).
   let tokenEnvs: string[] = [];
   // The default 60 s tool timeout is shorter than `wait` (default 300 s, max 600 s). A `merge` also runs the
@@ -116,14 +110,15 @@ function writeCodexServer(root: string): void {
   const nameOf = (e: any): string | undefined => (typeof e === "string" ? e : typeof e?.name === "string" ? e.name : undefined);
   const seen = new Set(existing.map(nameOf).filter((n): n is string => !!n));
   const merged = [...existing];
-  for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", "HARNESS_DSH_NODE", "HARNESS_DSH_BIN", ...tokenEnvs]) {
+  for (const n of ["OPENCODE_API_KEY", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "HARNESS_DSH_NODE", "HARNESS_DSH_BIN", ...tokenEnvs]) {
     if (!seen.has(n)) { seen.add(n); merged.push(n); }
   }
   server.env_vars = merged;
-  server.tool_timeout_sec = timeoutSec;
-  server.required = true;
-  server.supports_parallel_tool_calls = true;
-  writeIfChanged(file, stringify(cfg) + "\n");
+  // A longer timeout set by the user is kept; a shorter one would cut off `wait` or a verified `merge`.
+  server.tool_timeout_sec = Math.max(timeoutSec, Number(server.tool_timeout_sec) || 0);
+  server.required ??= true;
+  server.supports_parallel_tool_calls ??= true;
+  writeCodexConfig(root, cfg);
 }
 
 function writeAgentsSection(root: string, body: string): void {
@@ -166,6 +161,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   const root = repoRootOf(cwd);
   const tpl = template();
   const body = tpl.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+  checkHostConfigs(root);
 
   const cfg = join(root, ".harness", "config.yaml");
   if (!existsSync(cfg)) {
@@ -174,7 +170,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
     out("Wrote .harness/config.yaml");
   }
   ensureGitignore(root);
-  mergeMcpJson(root);
+  const claudeCommand = mergeMcpJson(root);
   writeCodexServer(root);
   writeIfChanged(join(root, ".claude", "skills", "orchestrate", "SKILL.md"), tpl);
   writeAgentsSection(root, body);
@@ -187,7 +183,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   });
 
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
-  out("Claude Code: registered in .mcp.json (command 'harness-mcp'; run `npm run install:copy` in the TunedHarness checkout so it is on PATH).");
+  out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; run \`npm run install:copy\` in the TunedHarness checkout so it is on PATH" : ""}).`);
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
   out("Next: commit .gitignore, .harness/config.yaml, .mcp.json, AGENTS.md and .claude/skills/orchestrate/SKILL.md before merging helper jobs. .claude/settings.local.json and .codex/config.toml are personal and gitignored.");
   await probeModels(out);

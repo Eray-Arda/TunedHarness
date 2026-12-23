@@ -230,6 +230,118 @@ describe("runWatchApp", () => {
     expect(app.done).toBe(true);
   });
 
+  it("refreshes live token estimates from appended events and reconciles to reported totals", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "live", { tokens: { input: 100, output: 50, cacheRead: 10 } });
+    const other = makeJob(repo, "done", { state: "done", endedAt: new Date().toISOString(), tokens: { input: 200, output: 100, cacheRead: 0 } });
+    writeJob(repo, other);
+    const dir = writeJob(repo, job);
+    const file = join(dir, "stream.jsonl");
+    const append = (event: object) => appendFileSync(file, JSON.stringify(event) + "\n");
+    const stream = (event: object) => append({ type: "stream_event", event });
+    const app = startApp(repo, new JobManager(repo), { intervalMs: 20 });
+    expect(app.lastFrameText()).toContain("450 tok total");
+    append({ type: "system", subtype: "thinking_tokens", estimated_tokens_delta: 20 });
+    await waitFor(() => app.lastFrameText().includes("~170 tok"));
+    expect(app.lastFrameText()).toContain("~470 tok total");
+    append({ type: "system", subtype: "thinking_tokens", estimated_tokens_delta: 10 });
+    await waitFor(() => app.lastFrameText().includes("~180 tok"));
+    // The final assistant event for that message has no usage (as with the Go backend).
+    append({ type: "assistant", message: { id: "m1", usage: { input_tokens: 0, output_tokens: 0 }, content: [] } });
+    stream({ type: "message_start", message: { id: "m2", usage: { input_tokens: 100, output_tokens: 0 } } });
+    stream({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "abcd".repeat(10) } });
+    append({ type: "system", subtype: "thinking_tokens", estimated_tokens_delta: 10 });
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "abcd".repeat(10) } });
+    await waitFor(() => app.lastFrameText().includes("~300 tok"));
+    append({ type: "assistant", message: { id: "m2", usage: { input_tokens: 100, output_tokens: 10 }, content: [] } });
+    stream({ type: "message_delta", usage: { output_tokens: 30 } });
+    stream({ type: "message_stop" });
+    await waitFor(() => app.lastFrameText().includes("~310 tok"));
+    expect(app.lastFrameText()).toContain("~610 tok total");
+    append({ type: "result", usage: { input_tokens: 220, output_tokens: 60 }, modelUsage: { m: { inputTokens: 400, outputTokens: 100 } } });
+    await waitFor(() => app.lastFrameText().includes("800 tok total"));
+    expect(app.lastFrameText()).not.toContain("~800 tok total");
+    expect(app.lastFrameText().split("\n").find(l => l.includes("● live"))).toContain("500 tok");
+    append({ type: "system", subtype: "thinking_tokens", estimated_tokens_delta: 20 });
+    await waitFor(() => app.lastFrameText().includes("~520 tok"));
+    writeJob(repo, { ...job, state: "done", endedAt: new Date().toISOString(), tokens: { input: 600, output: 120, cacheRead: 0 } });
+    await waitFor(() => app.lastFrameText().includes("1k tok total"));
+    expect(app.lastFrameText()).not.toContain("~");
+    // A resumed run keeps the recorded usage while counting only new stream events.
+    const streamStartOffset = readFileSync(file).length;
+    writeJob(repo, { ...job, runCount: 2, streamStartOffset, tokens: { input: 600, output: 120, cacheRead: 0 } });
+    append({ type: "harness", subtype: "run", run: 2 });
+    append({ type: "system", subtype: "thinking_tokens", estimated_tokens_delta: 100 });
+    await waitFor(() => app.lastFrameText().includes("~820 tok"));
+    expect(app.lastFrameText()).toContain("~1.1k tok total");
+    await app.quit();
+  });
+
+  it("opens a helper by clicking its row or goal, including after scrolling the list", async () => {
+    const repo = makeRepo();
+    for (let i = 0; i < 6; i++) {
+      const tail = `${i}`.padStart(4, "0");
+      const job = { ...makeJob(repo, tail), goal: `goal ${tail}` };
+      writeJob(repo, job, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: `answer ${tail}` }] } }) + "\n");
+    }
+    const app = startApp(repo, new JobManager(repo));
+    const click = (text: string) => {
+      const lines = frameLinesOf(app.chunks[app.chunks.length - 1] ?? "").map(visible);
+      const y = lines.findIndex((line) => line.includes(text)) + 1;
+      expect(y).toBeGreaterThan(0);
+      app.input.emitData(`\x1b[<0;5;${y}M`);
+      app.input.emitData(`\x1b[<0;5;${y}m`);
+    };
+    click("harness");
+    expect(app.lastFrameText()).toContain("enter open");
+    click("goal 0001");
+    expect(app.lastFrameText()).toContain("answer 0001");
+    expect(app.lastFrameText()).toContain("▌● 0001");
+    app.input.emitData("\x1b");
+    app.resize(100, 5);
+    for (let i = 0; i < 4; i++) app.input.emitData("\x1b[<65;5;2M");
+    click("● 0005");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("answer 0005");
+    expect(app.lastFrameText()).toContain("▌● 0005");
+    await app.quit();
+  });
+
+  it("returns to the list by clicking Back, preserving the draft and resetting the send mode", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "back");
+    const dir = writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    const click = (x: number, y: number) => {
+      app.input.emitData(`\x1b[<0;${x};${y}M`);
+      app.input.emitData(`\x1b[<0;${x};${y}m`);
+    };
+    click(5, 2);
+    expect(app.lastFrameText()).toContain("[← Back]");
+    app.input.emitData("saved draft");
+    app.input.emitData("\t");
+    expect(app.lastFrameText()).toContain("interrupt now");
+    click(5, 1); // The rest of the header is not the Back button.
+    expect(app.lastFrameText()).toContain("saved draft");
+    app.input.emitData("\x18"); // A pending stop should not swallow a Back click.
+    expect(app.lastFrameText()).toContain("press ctrl+x again");
+    click(100, 1);
+    expect(app.lastFrameText()).toContain("enter open");
+    expect(app.lastFrameText()).not.toContain("[← Back]");
+    expect(app.lastFrameText()).not.toContain("saved draft");
+    expect(readJobState(repo, job.id)).toBe("running");
+    click(5, 2);
+    expect(app.lastFrameText()).toContain("saved draft");
+    expect(app.lastFrameText()).toContain("enter send (queue)");
+    expect(listMessages(dir)).toHaveLength(0);
+    app.resize(18, 4);
+    expect(app.lastFrameText().split("\n")[0]).toMatch(/←$/);
+    click(18, 1);
+    expect(app.lastFrameText().split("\n")[0]).not.toContain("←");
+    expect(app.lastFrameText()).not.toContain("saved draft");
+    await app.quit();
+  });
+
   it("selects helpers with arrows and opens them with enter, keeping drafts per helper", async () => {
     const repo = makeRepo();
     const a = makeJob(repo, "aaaa");

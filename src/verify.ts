@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -136,6 +136,23 @@ function linuxMasks(home: string, env: NodeJS.ProcessEnv, cwd: string): string[]
   return args;
 }
 
+/** Fixed system locations only: a sandbox binary is never taken from PATH. */
+const BWRAP_PATHS = ["/usr/bin/bwrap", "/bin/bwrap"];
+const findBwrap = (): string | undefined => BWRAP_PATHS.find((p) => existsSync(p));
+
+/** bubblewrap arguments. Order matters: a later mount covers an earlier one. */
+export function linuxSandboxArgs(command: string, cwd: string, tempDir: string, masks: string[]): string[] {
+  return [
+    "--die-with-parent", "--unshare-net",
+    // The read-only root first, or it would cover the fresh /proc and /dev (no writable /dev/null).
+    "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+    "--bind", cwd, cwd, "--bind", tempDir, tempDir,
+    // After the writable binds, so that none of them can re-expose a hidden path.
+    ...masks,
+    "--chdir", cwd, "--", "/bin/sh", "-c", command,
+  ];
+}
+
 function commandForSandbox(command: string, cwd: string, tempDir: string, env: NodeJS.ProcessEnv): {
   bin: string;
   args: string[];
@@ -157,22 +174,16 @@ function commandForSandbox(command: string, cwd: string, tempDir: string, env: N
       args: ["-p", darwinProfile(cwd, tempDir, home, env), "/bin/sh", "-c", command],
     };
   }
-  const bwrap = ["/usr/bin/bwrap", "/bin/bwrap"].find((p) => existsSync(p));
+  const bwrap = findBwrap();
   if (process.platform === "linux" && bwrap) {
     return {
       bin: bwrap,
-      args: [
-        "--die-with-parent", "--unshare-net", "--proc", "/proc", "--dev", "/dev",
-        "--ro-bind", "/", "/", "--bind", cwd, cwd, "--bind", tempDir, tempDir,
-        // After the writable binds, so that none of them can re-expose a hidden path.
-        ...linuxMasks(env.HOME || homedir(), env, cwd),
-        "--chdir", cwd, "--", "/bin/sh", "-c", command,
-      ],
+      args: linuxSandboxArgs(command, cwd, tempDir, linuxMasks(env.HOME || homedir(), env, cwd)),
     };
   }
   throw new HarnessError(
     "VERIFY_SANDBOX_UNAVAILABLE",
-    `verify needs sandbox-exec (macOS) or bubblewrap/bwrap (Linux); unavailable on ${process.platform}`,
+    `verify needs sandbox-exec (macOS) or bubblewrap at ${BWRAP_PATHS.join(" or ")} (Linux); unavailable on ${process.platform}`,
   );
 }
 
@@ -349,11 +360,7 @@ export async function runVerification(input: {
 /** True when this platform has a sandbox executable runVerification can use. */
 export function verifySandboxAvailable(): boolean {
   if (process.platform === "darwin") return existsSync("/usr/bin/sandbox-exec");
-  if (process.platform === "linux") {
-    if (["/usr/bin/bwrap", "/bin/bwrap"].some((p) => existsSync(p))) return true;
-    try { return spawnSync("bwrap", ["--version"], { stdio: "ignore" }).status === 0; } catch { return false; }
-  }
-  return false;
+  return process.platform === "linux" && findBwrap() !== undefined;
 }
 
 /** A verification outcome as stored on a job. */

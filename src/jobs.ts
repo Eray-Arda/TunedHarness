@@ -12,6 +12,7 @@ import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
   commitLeftovers, headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
+  assertWorktreeIntact, isJobWorktreePath, unsafeMergeEntries, worktreeGit,
 } from "./git.js";
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
@@ -330,6 +331,9 @@ export type PruneSummary = {
   removedVerifyWorktrees: string[];
 };
 
+/** Marker in a job dir holding the pid of a runner that only waits for its notify command. */
+export const NOTIFY_WAIT_FILE = "notify-wait";
+
 /** `worktree.teardown` is time-limited to two minutes. */
 export const TEARDOWN_TIMEOUT_MS = 2 * 60_000;
 /** Worst-case wall time of one teardown slot: timeout + 2 s SIGTERM->SIGKILL grace + 1 s forced settle. */
@@ -371,6 +375,17 @@ export async function runTeardown(
     try { cfg = loadConfig(repoRoot); } catch { return; }
     const command = cfg.worktree.teardown;
     if (!command) return;
+    // A teardown command that uses git must not run where the helper redirected git.
+    if (isJobWorktreePath(wtPath) && lstatSync(join(wtPath, ".git"), { throwIfNoEntry: false })) {
+      try {
+        assertWorktreeIntact(wtPath);
+      } catch (e) {
+        mkdirSync(jobDir, { recursive: true });
+        appendFileSync(join(jobDir, "teardown.log"),
+          `[${new Date().toISOString()}] worktree.teardown skipped: ${(e as Error).message}\n`);
+        return;
+      }
+    }
     const r = await runWorktreeCommandAsync(wtPath, command, timeoutMs);
     if (r.ok) return;
     const what = r.timedOut
@@ -513,11 +528,24 @@ export interface JobManagerOptions {
   pollMs?: number;
 }
 
+/**
+ * The command line of `pid`. Linux reads /proc (BusyBox `ps` has no `-p`), with `ps` as the fallback.
+ * Throws what `execFileSync` throws when neither can say.
+ */
+export function processCommand(pid: number, platform: NodeJS.Platform = process.platform, procRoot = "/proc"): string {
+  if (platform === "linux") {
+    try {
+      const cmd = readFileSync(join(procRoot, String(pid), "cmdline"), "utf8").split("\0").join(" ").trim();
+      if (cmd) return cmd;
+    } catch { /* no /proc entry or no access: ask ps */ }
+  }
+  return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+}
+
 /** True when `pid` is one of our runner processes (guards against pid reuse). */
 function isRunnerPid(pid: number): boolean {
   try {
-    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    return cmd.includes("runner.js");
+    return processCommand(pid).includes("runner.js");
   } catch (e) {
     // `ps` exits with a status when there is no such process. No status means `ps` itself could not
     // run (e.g. blocked by a sandbox): trust the pid we recorded rather than leave the helper running.
@@ -525,16 +553,28 @@ function isRunnerPid(pid: number): boolean {
   }
 }
 
-/** True when `pid` looks like one of our helpers (launched with stream-json and a --settings file); guards against pid reuse. */
-export function helperProcessStart(pid: number): string | undefined {
+/**
+ * An opaque start-time token for `pid`, compared only with tokens this function made: `ps lstart`, or
+ * the /proc start tick (prefixed `proc:`) where `ps` cannot give it, as on BusyBox.
+ */
+export function helperProcessStart(pid: number, platform: NodeJS.Platform = process.platform, procRoot = "/proc"): string | undefined {
   try {
-    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (out) return out;
+  } catch { /* fall through to /proc */ }
+  if (platform !== "linux") return undefined;
+  try {
+    const stat = readFileSync(join(procRoot, String(pid), "stat"), "utf8");
+    // Field 22 (starttime); counted after the parenthesised command name, which may contain spaces.
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    return ticks ? `proc:${ticks}` : undefined;
   } catch { return undefined; }
 }
 
+/** True when `pid` looks like one of our helpers (launched with stream-json and a --settings file); guards against pid reuse. */
 function isHelperPid(pid: number, job: Job): boolean {
   try {
-    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const cmd = processCommand(pid);
     if (job.helperProcessStart && helperProcessStart(pid) !== job.helperProcessStart) return false;
     if (job.runtime === "deepseek-harness") {
       return cmd.includes("native-bridge.js") && cmd.includes("--native-launch") && cmd.includes(`/jobs/${job.id}/runtime/`);
@@ -1084,10 +1124,10 @@ export class JobManager {
     }
     let branchNow = "";
     try {
-      branchNow = execFileSync("git", ["branch", "--show-current"], {
-        cwd: job.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch { /* handled below */ }
+      branchNow = worktreeGit(job.worktree, ["branch", "--show-current"]).trim();
+    } catch (e) {
+      if (e instanceof HarnessError) return { reason: "BAD_WORKTREE", hint: e.message, kept: false };
+    }
     if (branchNow !== job.branch) {
       return {
         reason: "BAD_WORKTREE",
@@ -1100,7 +1140,14 @@ export class JobManager {
 
   /** Wait up to 10 s for a finished job's old runner/helper processes to exit; true if still alive. */
   private async waitForOldProcesses(job: Job): Promise<boolean> {
-    const alive = (): boolean => [job.pid, job.helperPid].some((p) => p !== undefined && pidAlive(p));
+    // A runner that is only still waiting for its notify command does not touch the job any more.
+    const notifying = (p: number): boolean => {
+      try {
+        return readFileSync(join(this.dir(job.id), NOTIFY_WAIT_FILE), "utf8") === String(p);
+      } catch { return false; }
+    };
+    const alive = (): boolean =>
+      [job.pid, job.helperPid].some((p) => p !== undefined && pidAlive(p) && !notifying(p));
     if (!alive()) return false;
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
@@ -1166,9 +1213,14 @@ export class JobManager {
         },
       };
     }
-    if (job.state === "cancelled" && !this.isReadOnlyRole(job)) {
+    // Stopped and failed (including vanished) writable jobs get their leftovers committed; the old
+    // processes are gone by now, so nothing is still writing.
+    let nestedRepos: string[] = [];
+    if ((job.state === "cancelled" || job.state === "failed") && !this.isReadOnlyRole(job)) {
       try {
-        commitLeftovers(job.worktree);
+        let link: string[] = [];
+        try { link = loadConfig(this.repoRoot).worktree.link; } catch { /* no usable config */ }
+        nestedRepos = commitLeftovers(job.worktree, { branch: job.branch, link }).nestedRepos;
       } catch (e) {
         return {
           kind: "refused",
@@ -1181,7 +1233,11 @@ export class JobManager {
       }
     }
     let dirty: string[] = [];
-    try { dirty = dirtyFiles(job.worktree, { untracked: true }); } catch { /* ignore */ }
+    try {
+      // Left-out nested repositories stay for the follow-up to remove.
+      dirty = dirtyFiles(job.worktree, { untracked: true })
+        .filter((f) => !nestedRepos.includes(f.replace(/\/$/, "")));
+    } catch { /* ignore */ }
     if (dirty.length > 0) {
       return {
         kind: "refused",
@@ -1595,6 +1651,18 @@ export class JobManager {
               "Do not merge as is; fix with followUp or a new job first.",
           }),
         };
+      }
+      let link: string[] = [];
+      try { link = loadConfig(this.repoRoot).worktree.link; } catch { /* the gate below fails closed */ }
+      const unsafe = unsafeMergeEntries(this.repoRoot, job.branch, link);
+      if (unsafe.gitlinks.length > 0 || unsafe.linked.length > 0) {
+        throw new HarnessError(
+          "UNSAFE_BRANCH",
+          `Branch '${job.branch}' adds ${unsafe.gitlinks.length > 0 ? `nested git repositories (${unsafe.gitlinks.join(", ")})` : ""}`
+            + `${unsafe.gitlinks.length > 0 && unsafe.linked.length > 0 ? " and " : ""}`
+            + `${unsafe.linked.length > 0 ? `worktree.link paths (${unsafe.linked.slice(0, 10).join(", ")})` : ""}; `
+            + "nothing was merged. Remove them from the branch with followUp, or merge by hand if they are intended.",
+        );
       }
       if (!hasNewCommits(this.repoRoot, job.branch)) {
         try {

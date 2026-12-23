@@ -5,6 +5,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
+  beginShutdown,
   createWorkspaceToolServer,
   killActiveShellProcesses,
   loadNativeToolsConfig,
@@ -92,6 +93,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     process.stdin.off("end", onStdinEnd);
     process.stdin.off("close", onStdinEnd);
     transport.onclose = undefined;
+    beginShutdown();
     killActiveShellProcesses("SIGKILL");
     return true;
   };
