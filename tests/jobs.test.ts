@@ -200,6 +200,9 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
     const helperPid = Number(readFileSync(side(job, "helper.pid"), "utf8"));
     expect(await until(() => m.status(jobId)[0].helperPid === helperPid)).toBe(true);
+    // The helper dies by itself (EPIPE) if it still has output to write when its runner is gone.
+    const stream = join(resolve(job.worktree, "..", "..", "jobs", jobId), "stream.jsonl");
+    expect(await until(() => readFileSync(stream, "utf8").includes("sleeping"))).toBe(true);
     process.kill(job.pid!, "SIGKILL"); // the runner only: SIGKILL gives it no chance to stop the helper
     expect(await until(() => !alive(job.pid!))).toBe(true);
     expect(alive(helperPid)).toBe(true);
@@ -274,6 +277,8 @@ describe("JobManager", { timeout: 30_000 }, () => {
     const helperPid = Number(readFileSync(side(job, "helper.pid"), "utf8"));
     const dir = join(repo, ".harness", "jobs", jobId);
     expect(await until(() => readJob(dir).helperPid === helperPid)).toBe(true);
+    // The helper dies by itself (EPIPE) if it still has output to write when its runner is gone.
+    expect(await until(() => readFileSync(join(dir, "stream.jsonl"), "utf8").includes("sleeping"))).toBe(true);
     process.kill(job.pid!, "SIGKILL");
     expect(await until(() => !alive(job.pid!))).toBe(true);
     const path = process.env.PATH;
