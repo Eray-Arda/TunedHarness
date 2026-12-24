@@ -97,7 +97,7 @@ describe("renderView layout and helper rows", () => {
       entries: textOfLines([{ kind: "text", text: "I'll read the screen first.", end: 1 }]),
     });
     expect(lines).toHaveLength(12);
-    expect(lines[0]).toBe("harness  1 running · 1 done");
+    expect(lines[0]).toMatch(/^harness  1 running · 1 done +\[← Back\]$/);
 
     // Model comes from the selected job.
     const withModel = view({
@@ -106,7 +106,7 @@ describe("renderView layout and helper rows", () => {
       ],
     });
     expect(withModel[0].startsWith("harness  1 running")).toBe(true);
-    expect(withModel[0].endsWith("deepseek-v4.1-flash")).toBe(true);
+    expect(withModel[0]).toMatch(/deepseek-v4.1-flash +\[← Back\]$/);
 
     const selectedRow = lines[1];
     expect(selectedRow.startsWith("▌● dff4 explorer")).toBe(true);
@@ -205,7 +205,7 @@ describe("renderView layout and helper rows", () => {
     expect(doneLine).not.toContain("done ·");
   });
 
-  it("shows multi-file changes over tokens and formats the label", () => {
+  it("shows multi-file changes alongside tokens for running helpers", () => {
     const c: Changes = { files: 3, added: 40, removed: 2 };
     const row = makeRow({ changes: c, activity: "Editing a.ts" }, {
       id: "job-4444",
@@ -213,7 +213,7 @@ describe("renderView layout and helper rows", () => {
     });
     const line = view({ rows: [row] })[1];
     expect(line).toContain("3 files +40 −2");
-    expect(line).not.toContain("tok");
+    expect(line).toContain("12 tok");
   });
 
   it("drops facts first, then the role, when space runs out", () => {
@@ -631,8 +631,8 @@ describe("renderView sanitising and colour", () => {
 describe("renderView helper list", () => {
   it("shows only the header, the rows and the list hints when no helper is open", () => {
     const rows = [
-      makeRow({}, { id: "20260101-120000-aaaa", state: "running" }),
-      makeRow({}, { id: "20260101-120000-bbbb", state: "running" }),
+      makeRow({}, { id: "20260101-120000-aaaa", state: "running", tokens: { input: 1200, output: 300, cacheRead: 0 } }),
+      makeRow({}, { id: "20260101-120000-bbbb", state: "running", tokens: { input: 450, output: 50, cacheRead: 0 } }),
     ];
     const lines = view({ rows, selected: rows[1].job.id, open: false, entries: [{ kind: "text", text: "secret transcript", end: 0 }] });
     expect(lines).toHaveLength(12);
@@ -640,7 +640,10 @@ describe("renderView helper list", () => {
     expect(text).not.toContain("secret transcript");
     expect(text).not.toContain("› message");
     expect(text).toContain("▌● bbbb");
-    expect(lines[lines.length - 1]).toBe("↑↓ select  enter open  ^x^x stop  esc quit");
+    expect(lines[0]).toContain("2k tok total");
+    expect(lines.find((line) => line.includes("● aaaa"))).toContain("1.5k tok");
+    expect(lines.find((line) => line.includes("● bbbb"))).toContain("500 tok");
+    expect(lines[lines.length - 1]).toBe("click open  ↑↓ select  enter open  ^x^x stop  esc quit");
   });
 });
 

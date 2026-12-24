@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
-import { loadConfig, mcpEnvNames, type HarnessConfig, type NotifyEvent } from "./config.js";
-import type { Job } from "./jobs.js";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { CREDENTIAL_ENV_NAMES, loadConfig, mcpEnvNames, type HarnessConfig, type NotifyEvent } from "./config.js";
+import { NOTIFY_WAIT_FILE, type Job } from "./jobs.js";
 
 export type { NotifyEvent };
 
@@ -29,7 +31,7 @@ function scrubEnv(
   profiles: HarnessConfig["profiles"],
   extraSecretNames: string[] = [],
 ): Record<string, string> {
-  const tokenNames = new Set<string>(extraSecretNames);
+  const tokenNames = new Set<string>([...extraSecretNames, ...CREDENTIAL_ENV_NAMES]);
   for (const profile of Object.values(profiles)) {
     if (profile.tokenEnv) tokenNames.add(profile.tokenEnv);
   }
@@ -63,6 +65,22 @@ export function buildNotifyEnv(
   };
 }
 
+/** Notify commands still running, resolved when each exits or its time limit kills it. */
+const pending = new Set<Promise<void>>();
+
+/**
+ * Wait for every running notify command, at most until its `notify.timeoutSeconds` kills its group.
+ * For the short-lived runner, which would otherwise exit and leave the limit unenforced; `jobDir`
+ * gets a marker meanwhile so this process is not mistaken for one still working on the job.
+ */
+export async function flushNotifications(jobDir?: string): Promise<void> {
+  if (pending.size === 0) return;
+  const marker = jobDir === undefined ? undefined : join(jobDir, NOTIFY_WAIT_FILE);
+  try { if (marker) writeFileSync(marker, String(process.pid)); } catch { /* job dir gone */ }
+  await Promise.all(pending);
+  try { if (marker) rmSync(marker, { force: true }); } catch { /* best effort */ }
+}
+
 /**
  * Run the configured `notify.command` for a job that just reached a terminal state.
  * Detached, non-blocking, best-effort: never throws, never blocks or fails the job.
@@ -84,21 +102,28 @@ export function notifyJob(repoRoot: string, job: Job, event?: NotifyEvent): void
       stdio: "ignore",
     });
     let timer: NodeJS.Timeout | undefined;
+    let settle = (): void => {};
+    const done = new Promise<void>((resolve) => { settle = resolve; });
     const clear = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
       }
+      pending.delete(done);
+      settle();
     };
     timer = setTimeout(() => {
       timer = undefined;
-      if (child.pid === undefined) return;
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      if (child.pid !== undefined && child.pid > 1) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try { child.kill("SIGKILL"); } catch { /* already gone */ }
+        }
       }
+      clear();
     }, notify.timeoutSeconds * 1000);
+    pending.add(done);
     child.once("exit", clear);
     child.once("error", clear);
     child.unref();

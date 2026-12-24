@@ -1,20 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
-  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, rmSync,
+  mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, realpathSync, chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager, readJob, type Job } from "../src/jobs.js";
 import { listMessages } from "../src/messages.js";
 import { runVerification } from "../src/verify.js";
+import { removeTree } from "./remove-tree.js";
 
 let dirs: string[] = [];
 beforeEach(() => {
   dirs = [];
 });
 afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) removeTree(dirs.pop()!);
 });
 function dir(prefix = "th-verify-"): string {
   const d = mkdtempSync(join(tmpdir(), prefix));
@@ -23,6 +24,19 @@ function dir(prefix = "th-verify-"): string {
 }
 const envWith = (extra: Record<string, string> = {}) => ({ ...process.env, ...extra });
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Synthetic secret and cache files under a harness home, mirroring its key store and caches. */
+function writeHarnessHomeData(root: string): string[] {
+  mkdirSync(join(root, "mcp-cache", "ab"), { recursive: true });
+  mkdirSync(join(root, "verify-cache", "repo"), { recursive: true });
+  const files: [string, string][] = [
+    ["secrets.env", "SYNTHETIC-HARNESS-HOME-SECRET\n"],
+    ["mcp-cache/ab/cd.json", "SYNTHETIC-MCP-CACHE-SECRET\n"],
+    ["verify-cache/repo/key.json", "SYNTHETIC-VERIFY-CACHE-SECRET\n"],
+  ];
+  for (const [rel, content] of files) writeFileSync(join(root, rel), content);
+  return files.map(([, content]) => content.trim());
+}
 
 // Spawns a detached descendant that inherits stdout/stderr, so it escapes process-group kills
 // and keeps the verification pipes open after the direct child exits.
@@ -241,6 +255,71 @@ describe("runVerification", () => {
     expect(r.output).not.toContain("sk-secret");
   });
 
+  it("scrubs DEEPSEEK_API_KEY and all existing credential and backend variables", async () => {
+    const names = [
+      "DEEPSEEK_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_CUSTOM_HEADERS",
+      "ANTHROPIC_BASE_URL",
+      "OPENCODE_API_KEY",
+      "CLAUDE_CONFIG_DIR",
+      "MY_GATEWAY_KEY",
+    ];
+    const secretEnv = Object.fromEntries(names.map((n) => [n, `synthetic-secret-${n}`]));
+    const checks = names.map((n) => `test -z "$${n}"`).join(" && ");
+    const r = await runVerification({
+      command: `${checks} && echo clean`,
+      cwd: dir(), timeoutMs: 10_000,
+      env: envWith(secretEnv),
+      secretEnvNames: ["MY_GATEWAY_KEY"],
+    });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("clean");
+    for (const name of names) {
+      expect(r.output).not.toContain(`synthetic-secret-${name}`);
+    }
+  });
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "hides a custom HARNESS_HOME and its secret and cache data",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const harnessHome = dir("th-harness-home-");
+      const secrets = writeHarnessHomeData(harnessHome);
+      const r = await runVerification({
+        command: `cat "$HARNESS_HOME/secrets.env" ` +
+          `${JSON.stringify(join(harnessHome, "mcp-cache", "ab", "cd.json"))} ` +
+          `${JSON.stringify(join(harnessHome, "verify-cache", "repo", "key.json"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000,
+        env: envWith({ HOME: fakeHome, HARNESS_HOME: harnessHome }),
+      });
+      expect(r.output).toContain("done");
+      for (const secret of secrets) expect(r.output).not.toContain(secret);
+    },
+  );
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin")(
+    "hides the canonical target of a symlinked custom HARNESS_HOME",
+    async () => {
+      const fakeHome = dir("th-home-");
+      const realHome = dir("th-real-harness-home-");
+      const linkedHome = join(dir("th-link-parent-"), "harness-home");
+      symlinkSync(realHome, linkedHome);
+      const secrets = writeHarnessHomeData(realHome);
+      const r = await runVerification({
+        command: `cat ${JSON.stringify(join(linkedHome, "secrets.env"))} ` +
+          `${JSON.stringify(join(realHome, "secrets.env"))} ` +
+          `${JSON.stringify(join(realHome, "mcp-cache", "ab", "cd.json"))} ` +
+          `${JSON.stringify(join(realHome, "verify-cache", "repo", "key.json"))}; echo done`,
+        cwd: dir(), timeoutMs: 10_000,
+        env: envWith({ HOME: fakeHome, HARNESS_HOME: linkedHome }),
+      });
+      expect(r.output).toContain("done");
+      for (const secret of secrets) expect(r.output).not.toContain(secret);
+    },
+  );
+
   it("times out and kills the command", async () => {
     const start = Date.now();
     const r = await runVerification({ command: "sleep 20", cwd: dir(), timeoutMs: 300, env: envWith() });
@@ -401,7 +480,7 @@ verify:
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    while (cleanupDirs.length) rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    while (cleanupDirs.length) removeTree(cleanupDirs.pop()!);
   });
 
   it("requeues instead of done when a message arrives during verify", async () => {
@@ -447,6 +526,34 @@ verify:
     m.cancel(jobId);
     expect(await until(() => !alive(pid), 6000)).toBe(true);
     expect(readJob(dir).state).toBe("cancelled");
+  });
+
+  it("cancel records cancelled before signalling even when runner identity checks are slow", async () => {
+    const repo = makeRepo();
+    writeConfig(repo, "touch verify-started; echo $$ > verify.pid; sleep 30");
+    const slowBin = dir("th-slow-ps-");
+    const fakePs = join(slowBin, "ps");
+    writeFileSync(fakePs, "#!/bin/sh\nsleep 0.3\nexec /bin/ps \"$@\"\n");
+    chmodSync(fakePs, 0o755);
+    const savedPath = process.env.PATH;
+    const m = new JobManager(repo, { runnerPath: RUNNER, pollMs: 50 });
+    managers.push(m);
+    try {
+      const { jobId } = await m.dispatch({ role: "coder", task: "long verify" });
+      const dirInner = join(repo, ".harness", "jobs", jobId);
+      const worktree = join(repo, ".harness", "worktrees", jobId);
+      expect(await until(() => existsSync(join(worktree, "verify.pid")), 10_000)).toBe(true);
+      const pid = Number(readFileSync(join(worktree, "verify.pid"), "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      process.env.PATH = `${slowBin}:${savedPath ?? ""}`;
+      m.cancel(jobId);
+      expect(readJob(dirInner).state).toBe("cancelled");
+      expect(await until(() => !alive(pid), 6000)).toBe(true);
+      expect(readJob(dirInner).state).toBe("cancelled");
+    } finally {
+      process.env.PATH = savedPath;
+      if (process.env.PATH === undefined) delete process.env.PATH;
+    }
   });
 
   it("stopping during dependency pre-verification kills the detached verify process before helper startup", async () => {

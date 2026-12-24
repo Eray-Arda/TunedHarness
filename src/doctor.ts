@@ -1,13 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, mcpEnvNames, roleFindings } from "./config.js";
+import { loadConfig, mcpEnvNames, resolveRuntime, roleFindings } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
 import { keyStatus } from "./helper-mcp/keys.js";
 import { getMode } from "./state.js";
 import { harnessHome } from "./paths.js";
 import { verifySandboxAvailable } from "./verify.js";
+import { NATIVE_VERSION, resolveNativeInstallation } from "./runtime/native-launch.js";
 
 export type DoctorOut = (line: string) => void;
 export interface DoctorOptions {
@@ -54,7 +55,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     const mcpStatus = new Map(keyStatus(mcpNames, env).map((s) => [s.name, s] as const));
     for (const profile of Object.values(cfg.profiles)) {
       const name = profile.backend === "opencode-go" ? "OPENCODE_API_KEY"
-        : profile.backend === "custom" ? profile.tokenEnv : undefined;
+        : profile.backend === "custom" || profile.backend === "deepseek" ? profile.tokenEnv : undefined;
       if (!name) continue;
       required.add(name);
       if (!env[name]) missing.add(name);
@@ -74,6 +75,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     for (const [role, entry] of Object.entries(cfg.roles)) {
       const flags = [
         entry.profile,
+        resolveRuntime(cfg.profiles[entry.profile]),
         entry.readOnly ? "readOnly" : "writable",
         roleFindings(entry) ? "findings" : "",
         entry.instructions ? "instructions" : "",
@@ -98,7 +100,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     }
     if (cfg.verify) {
       if (verifySandboxAvailable()) ok("verify", `sandbox available for '${cfg.verify.command}'`);
-      else warn("verify", "no sandbox-exec/bwrap found; verify.command will fail");
+      else warn("verify", "no /usr/bin/sandbox-exec (macOS) or /usr/bin/bwrap or /bin/bwrap (Linux) found; verify.command will fail");
     } else {
       ok("verify", "not configured");
     }
@@ -137,12 +139,18 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       const raw = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
       return { ok: r.status === 0, detail: raw.split("\n")[0] ?? "", raw };
     };
+    if (cfg && Object.values(cfg.profiles).some(profile => resolveRuntime(profile) === "deepseek-harness")) {
+      try { resolveNativeInstallation(env); ok("deepseek-harness", NATIVE_VERSION); }
+      catch (error) { fail("deepseek-harness", error instanceof Error ? error.message : String(error)); }
+    }
+    const needsClaude = !cfg || Object.values(cfg.profiles).some(profile => resolveRuntime(profile) === "claude-code");
     const claudeBin = env.HARNESS_CLAUDE_BIN ?? "claude";
     const cv = run(claudeBin, ["--version"]);
     if (cv.ok) ok("claude", cv.detail || claudeBin);
-    else fail("claude", `${claudeBin}: ${cv.detail || "not runnable (helpers need the claude CLI)"}`);
-    if (claudeBin === "claude" || claudeBin.endsWith("/claude")) {
-      const auth = run("claude", ["auth", "status"]);
+    else if (needsClaude) fail("claude", `${claudeBin}: ${cv.detail || "not runnable (helpers need the claude CLI)"}`);
+    else warn("claude", "not runnable (only needed for the Claude host or Claude runtime profiles)");
+    if (cv.ok) {
+      const auth = run(claudeBin, ["auth", "status"]);
       if (auth.ok) {
         try {
           const data = JSON.parse(auth.raw);

@@ -1,20 +1,140 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { HarnessError } from "./errors.js";
 import type { HarnessConfig } from "./config.js";
+
+const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    // Listings of a large repository exceed the 1 MB default.
+    maxBuffer: MAX_GIT_OUTPUT,
   });
 }
 
 function gitFailMessage(e: unknown): string {
   const err = e as { stderr?: string | Buffer; message?: string };
   return (err.stderr?.toString().trim() || err.message || String(e)).trim();
+}
+
+/** True when `path` has the shape of a job (or verify) worktree: <repo>/.harness/worktrees/<name>. */
+export function isJobWorktreePath(path: string): boolean {
+  const dir = dirname(resolve(path));
+  return basename(dir) === "worktrees" && basename(dirname(dir)) === ".harness";
+}
+
+function tampered(wtPath: string, why: string): HarnessError {
+  return new HarnessError(
+    "WORKTREE_TAMPERED",
+    `WORKTREE_TAMPERED: the git metadata of worktree ${wtPath} is not what the harness created (${why}). ` +
+      "The harness will not run git in it. Inspect it if you need its files, then remove it with `harness clean`.",
+  );
+}
+
+/** Trimmed content of a small git metadata file; only a regular file (never a symlink) is accepted. */
+function readMetaFile(file: string): string | undefined {
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > 8192) return undefined;
+    return readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** The main repository's common git dir, resolved from the files alone (git is not run). */
+function mainCommonDir(repoRoot: string, wtPath: string): string {
+  const dotGit = join(repoRoot, ".git");
+  try {
+    if (statIsDirectory(dotGit)) {
+      // A main .git directory never has a `commondir` file; one would redirect every git command.
+      if (existsSync(join(dotGit, "commondir"))) throw tampered(wtPath, `unexpected ${join(dotGit, "commondir")}`);
+      return realpathSync(dotGit);
+    }
+    const link = /^gitdir: (.+)$/.exec(readMetaFile(dotGit) ?? "")?.[1];
+    if (!link) throw tampered(wtPath, `cannot read ${dotGit}`);
+    const gitDir = resolve(repoRoot, link);
+    const common = readMetaFile(join(gitDir, "commondir"));
+    return realpathSync(common === undefined ? gitDir : resolve(gitDir, common));
+  } catch (e) {
+    if (e instanceof HarnessError) throw e;
+    throw tampered(wtPath, `cannot resolve the main git directory of ${repoRoot}`);
+  }
+}
+
+function statIsDirectory(path: string): boolean {
+  return statSync(path).isDirectory();
+}
+
+/**
+ * Check, without running git, that the worktree's `.git` still points at its own admin directory under
+ * the main repository and that the admin directory points back. Helpers can write some of these files,
+ * and git would follow them to a config that runs arbitrary commands.
+ */
+export function assertWorktreeIntact(worktree: string): { adminDir: string; commonDir: string } {
+  const wt = resolve(worktree);
+  if (!isJobWorktreePath(wt)) throw tampered(wt, "not a harness worktree path");
+  if (!existsSync(wt)) throw new Error(`worktree is missing: ${wt}`);
+  if (!lstatSync(wt).isDirectory()) throw tampered(wt, "the worktree is not a directory");
+  const commonDir = mainCommonDir(dirname(dirname(dirname(wt))), wt);
+  const dotGit = join(wt, ".git");
+  const link = /^gitdir: (.+)$/.exec(readMetaFile(dotGit) ?? "")?.[1];
+  if (!link) throw tampered(wt, ".git is not a regular gitdir file");
+  const real = (p: string): string | undefined => {
+    try { return realpathSync(p); } catch { return undefined; }
+  };
+  const adminDir = real(resolve(wt, link));
+  if (adminDir === undefined || dirname(adminDir) !== real(join(commonDir, "worktrees"))) {
+    throw tampered(wt, ".git points outside the repository's worktrees directory");
+  }
+  const common = readMetaFile(join(adminDir, "commondir"));
+  if (common === undefined || real(resolve(adminDir, common)) !== commonDir) {
+    throw tampered(wt, "its commondir file does not name the main repository");
+  }
+  const back = readMetaFile(join(adminDir, "gitdir"));
+  if (back === undefined || real(resolve(adminDir, back)) !== real(dotGit)) {
+    throw tampered(wt, "its gitdir file does not point back at this worktree");
+  }
+  return { adminDir, commonDir };
+}
+
+/** `-c` settings for every git command run in a job worktree: no hooks, no fsmonitor, no nested repos. */
+const WORKTREE_GIT_CONFIG = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "submodule.recurse=false",
+  "-c", "diff.ignoreSubmodules=dirty",
+];
+
+function cleanGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"]) delete out[name];
+  return out;
+}
+
+/**
+ * The only way the harness runs git INSIDE a job worktree. Throws `WORKTREE_TAMPERED` before running
+ * anything when the worktree's git metadata was changed.
+ */
+export function worktreeGit(
+  worktree: string,
+  args: string[],
+  opts: { timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {},
+): string {
+  const wt = resolve(worktree);
+  const { adminDir } = assertWorktreeIntact(wt);
+  return execFileSync("git", [`--git-dir=${adminDir}`, `--work-tree=${wt}`, ...WORKTREE_GIT_CONFIG, ...args], {
+    cwd: wt,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: opts.maxBuffer ?? MAX_GIT_OUTPUT,
+    ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+    env: cleanGitEnv(opts.env ?? process.env),
+  });
 }
 
 export function repoRootOf(cwd: string): string {
@@ -32,17 +152,114 @@ export function repoRootOf(cwd: string): string {
   return root;
 }
 
-/** Commit anything the helper left uncommitted so it is never lost. */
-export function commitLeftovers(worktree: string): void {
-  if (!git(worktree, ["status", "--porcelain"]).trim()) return;
+/** Full ref HEAD points at in a job worktree, or undefined when detached. */
+export function worktreeHeadRef(worktree: string): string | undefined {
+  try {
+    return worktreeGit(worktree, ["symbolic-ref", "-q", "HEAD"]).trim() || undefined;
+  } catch (e) {
+    if (e instanceof HarnessError) throw e;
+    return undefined;
+  }
+}
+
+/** Paths of gitlink (mode 160000) entries in `ls-files -s -z` or `ls-tree -r -z` output. */
+function gitlinkPaths(out: string): string[] {
+  return [...new Set(out.split("\0").filter((l) => l.startsWith("160000 ")).map((l) => l.slice(l.indexOf("\t") + 1)))];
+}
+
+/** True when the worktree's index holds any submodule or other gitlink. */
+export function hasGitlinks(worktree: string): boolean {
+  return gitlinkPaths(worktreeGit(worktree, ["ls-files", "-s", "-z"])).length > 0;
+}
+
+function isUnder(file: string, roots: string[]): boolean {
+  return roots.some((r) => file === r || file.startsWith(`${r}/`));
+}
+
+/**
+ * Commit anything the helper left uncommitted so it is never lost. Nested repositories that are not
+ * already submodules at HEAD are left out (and returned), configured `link` paths are never committed,
+ * and git never descends into a nested repository. With `branch`, nothing is committed unless HEAD is
+ * on that branch.
+ */
+export function commitLeftovers(
+  worktree: string,
+  opts: { branch?: string; link?: string[] } = {},
+): { nestedRepos: string[] } {
+  const { adminDir } = assertWorktreeIntact(worktree);
+  if (opts.branch !== undefined && worktreeHeadRef(worktree) !== `refs/heads/${opts.branch}`) {
+    return { nestedRepos: [] };
+  }
+  const git = (args: string[]) => worktreeGit(worktree, args);
+  const links = opts.link ?? [];
+  const submodules = gitlinkPaths(git(["ls-tree", "-r", "-z", "HEAD"]));
+  const staged = gitlinkPaths(git(["ls-files", "-s", "-z"])).filter((p) => !submodules.includes(p));
+  for (const p of staged) git(["update-index", "--force-remove", "--", p]);
+  // git lists an untracked nested repository as a directory entry and does not look inside it.
+  const untracked = git(["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")
+    .filter((p) => p.endsWith("/")).map((p) => p.slice(0, -1));
+  const nestedRepos = [...new Set([...staged, ...untracked])].filter((p) => !isUnder(p, links));
+  const excluded = [...new Set([...submodules, ...nestedRepos, ...staged, ...untracked])];
+  git(["add", "-A", "--", ".", ...excluded.map((p) => `:(exclude,literal)${p}`)]);
+  // Submodule pointers: read each one's HEAD (which runs nothing) instead of letting `add` enter it.
+  for (const p of submodules) {
+    const dir = join(worktree, p);
+    if (!existsSync(dir)) {
+      git(["update-index", "--force-remove", "--", p]);
+      continue;
+    }
+    if (!existsSync(join(dir, ".git"))) continue;
+    let sha: string;
+    try {
+      sha = execFileSync("git", ["-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD"], {
+        cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: cleanGitEnv(process.env),
+      }).trim();
+    } catch { continue; }
+    if (git(["ls-files", "-s", "--", p]).startsWith("160000 ")) {
+      git(["update-index", "--cacheinfo", `160000,${sha},${p}`]);
+    }
+  }
+  if (links.length > 0) {
+    const added = git(["diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", "HEAD"])
+      .split("\0").filter((p) => p !== "" && isUnder(p, links));
+    for (const p of added) git(["update-index", "--force-remove", "--", p]);
+  }
+  const changed = git(["diff", "--cached", "--name-only", "--ignore-submodules=none", "HEAD"]).trim() !== "";
+  if (!changed && !existsSync(join(adminDir, "MERGE_HEAD"))) return { nestedRepos };
   const has = (k: string) => {
-    try { return git(worktree, ["config", k]).trim().length > 0; } catch { return false; }
+    try { return git(["config", k]).trim().length > 0; } catch { return false; }
   };
   const ident = has("user.name") && has("user.email")
     ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
-  git(worktree, ["add", "-A"]);
-  git(worktree, [...ident, "-c", "commit.gpgsign=false", "commit", "-m", "harness: uncommitted changes from helper"]);
+  git([...ident, "-c", "commit.gpgsign=false", "commit", "-m", "harness: uncommitted changes from helper"]);
+  return { nestedRepos };
 }
+
+/**
+ * Entries `ref` would bring into the main branch that a helper must not create: gitlinks to nested
+ * repositories, and configured `link` paths (merging one would replace the main tree's real directory).
+ * A path counts only when neither HEAD nor the merge base already has it.
+ */
+export function unsafeMergeEntries(
+  repoRoot: string,
+  ref: string,
+  link: string[] = [],
+): { gitlinks: string[]; linked: string[] } {
+  const tree = (at: string) => git(repoRoot, ["ls-tree", "-r", "-z", at]);
+  const base = mergeBase(repoRoot, "HEAD", ref);
+  const known = [tree("HEAD"), ...(base ? [tree(base)] : [])];
+  const links = new Set(known.flatMap(gitlinkPaths));
+  const names = (out: string) => out.split("\0").filter(Boolean).map((l) => l.slice(l.indexOf("\t") + 1));
+  const files = new Set(known.flatMap(names));
+  const theirs = tree(ref);
+  return {
+    gitlinks: gitlinkPaths(theirs).filter((p) => !links.has(p)),
+    linked: names(theirs).filter((p) => isUnder(p, link) && !files.has(p)),
+  };
+}
+
+/** Checking out helper-made content must not run a hook from that content (relative core.hooksPath). */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 
 export function createWorktree(
   repoRoot: string,
@@ -53,7 +270,7 @@ export function createWorktree(
   const branch = `harness/${jobId}`;
   mkdirSync(dirname(path), { recursive: true });
   try {
-    git(repoRoot, ["worktree", "add", "-b", branch, path, baseRef]);
+    git(repoRoot, [...NO_HOOKS, "worktree", "add", "-b", branch, path, baseRef]);
   } catch (e) {
     throw new HarnessError("WORKTREE_FAILED", `Could not create worktree for ${jobId}: ${gitFailMessage(e)}`);
   }
@@ -92,7 +309,7 @@ export function isRegisteredWorktree(repoRoot: string, wtPath: string, branch: s
   }
   if (!registered || !existsSync(join(wtPath, ".git"))) return false;
   try {
-    return real(git(wtPath, ["rev-parse", "--show-toplevel"]).trim()) === target;
+    return real(worktreeGit(wtPath, ["rev-parse", "--show-toplevel"]).trim()) === target;
   } catch {
     return false;
   }
@@ -276,7 +493,43 @@ export function prepareWorktree(
 }
 
 export function removeWorktree(repoRoot: string, wtPath: string): void {
+  if (isJobWorktreePath(wtPath) && removeTamperedWorktree(repoRoot, wtPath)) return;
   git(repoRoot, ["worktree", "remove", "--force", wtPath]);
+}
+
+/**
+ * Remove a registered job worktree whose git metadata was changed (git itself refuses to). Deletes the
+ * directory and its admin entry by hand, never following symlinks. False when the worktree is intact,
+ * missing, locked or not registered.
+ */
+function removeTamperedWorktree(repoRoot: string, wtPath: string): boolean {
+  if (!existsSync(wtPath)) return false;
+  try {
+    assertWorktreeIntact(wtPath);
+    return false;
+  } catch (e) {
+    if (!(e instanceof HarnessError)) return false;
+  }
+  const own = join(repoRoot, ".harness", "worktrees", basename(wtPath));
+  if (resolve(wtPath) !== resolve(own)) return false;
+  let adminRoot: string;
+  try {
+    adminRoot = join(resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim()), "worktrees");
+  } catch {
+    return false;
+  }
+  const dotGit = join(resolve(wtPath), ".git");
+  let admins: string[];
+  try {
+    admins = readdirSync(adminRoot).filter((name) => name === basename(wtPath)
+      || resolve(adminRoot, name, readMetaFile(join(adminRoot, name, "gitdir")) ?? ".") === dotGit);
+  } catch {
+    return false;
+  }
+  if (admins.length === 0 || admins.some((name) => existsSync(join(adminRoot, name, "locked")))) return false;
+  rmSync(wtPath, { recursive: true, force: true });
+  for (const name of admins) rmSync(join(adminRoot, name), { recursive: true, force: true });
+  return true;
 }
 
 /** Forget worktrees whose directories are gone. */
@@ -288,22 +541,24 @@ export function pruneWorktrees(repoRoot: string): void {
 export function addDetachedWorktree(repoRoot: string, wtPath: string, commit: string): void {
   mkdirSync(dirname(wtPath), { recursive: true });
   try {
-    git(repoRoot, ["worktree", "add", "--detach", wtPath, commit]);
+    git(repoRoot, [...NO_HOOKS, "worktree", "add", "--detach", wtPath, commit]);
   } catch (e) {
     throw new HarnessError("WORKTREE_FAILED", `Could not create worktree ${wtPath}: ${gitFailMessage(e)}`);
   }
 }
 
 export function diffStat(wtPath: string, baseRef: string): string {
-  return git(wtPath, ["diff", "--stat", `${baseRef}...HEAD`]);
+  return worktreeGit(wtPath, ["diff", "--stat", "--ignore-submodules=dirty", `${baseRef}...HEAD`]);
 }
 
 /** Uncommitted paths, ignoring the harness's own job and worktree directories. */
 export function dirtyFiles(repoRoot: string, opts: { untracked: boolean }): string[] {
-  const out = git(repoRoot, [
+  const args = [
     "status", "--porcelain", `--untracked-files=${opts.untracked ? "normal" : "no"}`,
+    ...(isJobWorktreePath(repoRoot) ? ["--ignore-submodules=dirty"] : []),
     "--", ".", ":(exclude).harness/jobs", ":(exclude).harness/worktrees",
-  ]);
+  ];
+  const out = isJobWorktreePath(repoRoot) ? worktreeGit(repoRoot, args) : git(repoRoot, args);
   return out.split("\n").filter(Boolean).map((l) => l.slice(3));
 }
 
@@ -324,7 +579,7 @@ export function mergeBranch(
     if (strategy === "merge") {
       git(repoRoot, ["merge", "--no-ff", "-m", `harness: merge ${branch}`, branch]);
     } else {
-      git(repoRoot, ["merge", "--squash", branch]);
+      git(repoRoot, ["merge", "--squash", "--ff", branch]);
       git(repoRoot, ["commit", "--allow-empty", "-m", `harness: squash ${branch}`]);
     }
   } catch (e) {
@@ -336,7 +591,8 @@ export function mergeBranch(
     try {
       if (strategy === "merge") git(repoRoot, ["merge", "--abort"]);
     } catch { /* no merge in progress */ }
-    git(repoRoot, ["reset", "--hard", origHead]);
+    // --merge, not --hard: local edits git cannot see (assume-unchanged files) must survive.
+    git(repoRoot, ["reset", "--merge", origHead]);
     if (conflicts.length === 0) {
       throw new HarnessError("MERGE_FAILED", `Merge of ${branch} failed: ${gitFailMessage(e)}`);
     }
@@ -423,19 +679,19 @@ function mergeRefIntoWorktree(
   message: (conflicts: string[], detail: string) => string,
 ): void {
   const has = (k: string) => {
-    try { return git(wtPath, ["config", k]).trim().length > 0; } catch { return false; }
+    try { return worktreeGit(wtPath, ["config", k]).trim().length > 0; } catch { return false; }
   };
   const ident = has("user.name") && has("user.email")
     ? [] : ["-c", "user.name=harness", "-c", "user.email=harness@localhost"];
   try {
-    git(wtPath, [...ident, "-c", "commit.gpgsign=false", "merge", "--no-edit", ref]);
+    worktreeGit(wtPath, [...ident, "-c", "commit.gpgsign=false", "merge", "--no-edit", ref]);
   } catch (e) {
     let conflicts: string[] = [];
     try {
-      conflicts = git(wtPath, ["diff", "--name-only", "--diff-filter=U"])
+      conflicts = worktreeGit(wtPath, ["diff", "--name-only", "--diff-filter=U"])
         .split("\n").map((l) => l.trim()).filter(Boolean);
     } catch { /* ignore */ }
-    try { git(wtPath, ["merge", "--abort"]); } catch { /* no merge in progress */ }
+    try { worktreeGit(wtPath, ["merge", "--abort"]); } catch { /* no merge in progress */ }
     throw new Error(message(conflicts, gitFailMessage(e)));
   }
 }
@@ -448,7 +704,7 @@ export function mergeDependencyBranches(wtPath: string, deps: string[]): void {
   for (const dep of deps) {
     const branch = `harness/${dep}`;
     try {
-      git(wtPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+      worktreeGit(wtPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
     } catch {
       throw new Error(`dependency ${dep}: branch ${branch} no longer exists (was it cleaned?)`);
     }
@@ -481,8 +737,6 @@ export function branchExists(repoRoot: string, branch: string): boolean {
     return false;
   }
 }
-
-const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
 
 /** Name-status lines and the full patch of `baseRef...branch`, run in the repo root so it outlives the worktree. */
 export function branchDiff(
@@ -577,7 +831,7 @@ export function revertCommit(
         .split("\n").map((s) => s.trim()).filter(Boolean);
     } catch { /* ignore */ }
     try { git(repoRoot, ["revert", "--abort"]); } catch { /* no revert in progress */ }
-    git(repoRoot, ["reset", "--hard", origHead]);
+    git(repoRoot, ["reset", "--merge", origHead]);
     if (conflicts.length === 0) {
       throw new HarnessError("REVERT_FAILED", `Revert of ${commit} failed: ${gitFailMessage(e)}`);
     }

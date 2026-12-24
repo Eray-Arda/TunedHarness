@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -8,6 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../src/mcp.js";
 import { loadConfig } from "../src/config.js";
 import { readKeys, setKey } from "../src/helper-mcp/keys.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-mcp-server.mjs");
@@ -96,7 +97,7 @@ afterEach(() => {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
   }
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0)) removeTree(d);
 });
 
 describe("helper MCP orchestrator tools", { timeout: 30_000 }, () => {

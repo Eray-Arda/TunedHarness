@@ -7,9 +7,10 @@ import {
 import { listMessages, type JobMessage } from "./messages.js";
 import { readTranscript, type Entry } from "./transcript.js";
 import { cleanText, stripAnsi } from "./text.js";
+import { WatchUsage } from "./watch-usage.js";
 import { createChangesReader } from "./watch-changes.js";
-import { activityPhrase, filesRead } from "./watch-format.js";
-import { renderViewWithHits, viewMaxScroll, type HelperRow, type ViewInput } from "./watch-view.js";
+import { activityPhrase, addReadFiles } from "./watch-format.js";
+import { renderViewWithHits, viewMaxScroll, type HelperRow, type ViewInput, type ViewRender } from "./watch-view.js";
 import {
   createKeyParser, initialState, reduce, syncSelection, type Effect, type Key, type WatchState,
 } from "./watch-state.js";
@@ -28,6 +29,8 @@ const SHOW_CURSOR = "\x1b[?25h";
 const CURSOR_HOME = "\x1b[H";
 const CLEAR_LINE = "\x1b[K";
 const CLEAR_BELOW = "\x1b[J";
+/** Transcript entries kept per helper; older ones are dropped. */
+export const MAX_CACHED_ENTRIES = 5_000;
 
 function shortId(id: string): string {
   return id.slice(-4);
@@ -61,6 +64,10 @@ interface CachedTranscript {
   entries: Entry[];
   end: number;
   truncated: boolean;
+  usage: WatchUsage;
+  runOffset: number;
+  /** Every file read so far, including by entries that have since been dropped. */
+  files: Set<string>;
 }
 
 export async function runWatchApp(
@@ -89,6 +96,8 @@ export async function runWatchApp(
   let stallMs = DEFAULT_STALL_MINUTES * 60_000;
   const expandedThinking = new Set<number>();
   let lastHits: (number | undefined)[] = [];
+  let lastHelperHits: (string | undefined)[] = [];
+  let lastBackHit: ViewRender["backHit"];
   const transcripts = new Map<string, CachedTranscript>();
   const retryStart = new Set<string>();
 
@@ -148,16 +157,33 @@ export async function runWatchApp(
   /** Read a job's transcript once, then only bytes appended after the last complete line. */
   const loadEntries = (job: Job): Entry[] => {
     const dir = join(jobsDir(root), job.id);
-    const cached = transcripts.get(job.id);
-    if (!cached) {
-      const read = readTranscript(dir);
-      transcripts.set(job.id, { entries: read.entries, end: read.end, truncated: read.truncated });
-      return read.entries;
+    const runOffset = job.streamStartOffset ?? 0;
+    const existing = transcripts.get(job.id);
+    const cached: CachedTranscript = existing ?? {
+      entries: [], end: 0, truncated: false, usage: new WatchUsage(), runOffset, files: new Set(),
+    };
+    if (cached.runOffset !== runOffset) {
+      cached.usage = new WatchUsage();
+      cached.runOffset = runOffset;
     }
-    const read = readTranscript(dir, { from: cached.end });
-    if (read.entries.length > 0) cached.entries = [...cached.entries, ...read.entries];
+    const read = readTranscript(dir, {
+      from: existing?.end,
+      observeFrom: runOffset,
+      observe: job.state === "running" ? (event, end) => {
+        if (end > runOffset) cached.usage.observe(event);
+      } : undefined,
+    });
+    if (read.entries.length > 0) {
+      addReadFiles(cached.files, read.entries);
+      cached.entries = cached.entries.concat(read.entries);
+      if (cached.entries.length > MAX_CACHED_ENTRIES) {
+        cached.entries = cached.entries.slice(-MAX_CACHED_ENTRIES);
+        cached.truncated = true;
+      }
+    }
     if (read.end > cached.end) cached.end = read.end;
     if (read.truncated) cached.truncated = true;
+    if (!existing) transcripts.set(job.id, cached);
     return cached.entries;
   };
 
@@ -219,6 +245,10 @@ export async function runWatchApp(
     // Rows keep the job list order; the selected job stays shown even after it ages out.
     const rowJobs = jobs.filter((j) => visibleSet.has(j.id) || j.id === state.selected);
     lastRowIds = rowJobs.map((j) => j.id);
+    const listed = new Set(lastRowIds);
+    for (const id of transcripts.keys()) {
+      if (!listed.has(id)) transcripts.delete(id);
+    }
 
     const loaded = new Map<string, Entry[]>();
     for (const job of rowJobs) {
@@ -240,9 +270,13 @@ export async function runWatchApp(
       const row: HelperRow = {
         job,
         activity: job.state === "running" ? activityPhrase(entries, job.worktree) : "",
-        filesRead: job.state === "running" ? filesRead(entries) : 0,
+        filesRead: job.state === "running" ? transcripts.get(job.id)?.files.size ?? 0 : 0,
         changes: changesReader(job, lastNow),
       };
+      if (job.state === "running") {
+        const reported = job.tokens ? job.tokens.input + job.tokens.output : undefined;
+        row.liveTokens = transcripts.get(job.id)?.usage.value(reported);
+      }
       if (job.state === "queued") {
         const blocked = unmetDependencies(job, jobs);
         if (blocked.length > 0) row.blocked = blocked;
@@ -273,6 +307,8 @@ export async function runWatchApp(
     const size = sizeNow();
     const rendered = renderViewWithHits(buildViewInput(size));
     lastHits = rendered.thinkingHits;
+    lastHelperHits = rendered.helperHits;
+    lastBackHit = rendered.backHit;
     paint(rendered.lines, size.rows);
   };
 
@@ -391,6 +427,23 @@ export async function runWatchApp(
   const handleMouse = (key: Extract<Key, { name: "mouse" }>): void => {
     if (!key.press) return;
     if (key.button === 0) {
+      if (!state.open) {
+        const jobId = lastHelperHits[key.y - 1];
+        if (jobId === undefined) return;
+        state = { ...state, selected: jobId, notice: undefined, confirmStop: undefined };
+        refresh();
+        if (state.selected === jobId) {
+          state = reduce(state, { name: "enter" }, { ids: lastRowIds, pageSize: 1 }).state;
+          refresh();
+        }
+        renderCurrent();
+        return;
+      }
+      if (lastBackHit && key.y === lastBackHit.row && key.x >= lastBackHit.startColumn && key.x <= lastBackHit.endColumn) {
+        state = reduce({ ...state, notice: undefined, confirmStop: undefined }, { name: "escape" }, { ids: lastRowIds, pageSize: 1 }).state;
+        redraw();
+        return;
+      }
       const hit = lastHits[key.y - 1];
       if (hit === undefined) return;
       if (expandedThinking.has(hit)) expandedThinking.delete(hit);
@@ -399,7 +452,7 @@ export async function runWatchApp(
       renderCurrent();
       return;
     }
-    if ((key.button === 64 || key.button === 65) && state.open) {
+    if (key.button === 64 || key.button === 65) {
       refresh();
       state = { ...state, notice: undefined };
       const pageSize = Math.max(1, sizeNow().rows - 6);

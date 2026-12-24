@@ -195,7 +195,7 @@ export async function mcpTestCmd(
   if (!server) throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found.`);
   const cfg = loadConfig(root);
   const baseEnv = launchEnv(cfg.helper, env);
-  const result = await probeServer(server.entry, baseEnv);
+  const result = await probeServer(server.entry, baseEnv, { cwd: root });
   if (result.ok) {
     const names = result.tools.map((t) => t.name);
     out(

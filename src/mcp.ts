@@ -32,6 +32,7 @@ function taskPreview(task: string): string {
 const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
   "messages.js", "transcript.js", "text.js",
+  "runtime/binding.js", "runtime/native-launch.js",
   "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
   "helper-mcp/probe.js", "helper-mcp/probe-transport.js", "helper-mcp/redact.js", "helper-mcp/view.js",
 ];
@@ -56,6 +57,7 @@ export function compactJob(
   return {
     id: job.id,
     role: job.role,
+    ...(job.runtime === "deepseek-harness" ? { runtime: job.runtime } : {}),
     state: job.state,
     branch: job.branch,
     createdAt: job.createdAt,
@@ -544,7 +546,7 @@ export function createServer(
       if (!found) throw new HarnessError("NOT_FOUND", `MCP server '${a.name}' not found.`);
       const cfg = loadConfig(repoRoot);
       const baseEnv = launchEnv(cfg.helper, process.env);
-      const result = await probeServer(found.entry, baseEnv);
+      const result = await probeServer(found.entry, baseEnv, { cwd: repoRoot });
       return result;
     }),
   );

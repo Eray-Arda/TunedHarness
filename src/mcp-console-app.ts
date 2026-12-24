@@ -239,7 +239,7 @@ export async function runMcpConsole(opts: {
         fail(e);
       }
     };
-    void probeServer(entry, env).then(apply, (e: unknown) => {
+    void probeServer(entry, env, { cwd: repoRoot }).then(apply, (e: unknown) => {
       apply(
         redactProbeResult(
           { ok: false, stage: "spawn", message: errorText(e), stderrTail: "" },

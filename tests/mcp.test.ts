@@ -1,12 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer, shouldRefuse } from "../src/mcp.js";
 import { setMode } from "../src/state.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-claude.mjs");
@@ -67,7 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) removeTree(tmpDirs.pop()!);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
   }

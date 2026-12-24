@@ -167,7 +167,8 @@ function activityFor(activity: WatchInput["activity"], id: string): string[] {
 }
 
 function taskOf(job: Job): string {
-  return job.taskHistory?.[0] ?? job.task;
+  const task = job.taskHistory?.[0] ?? job.task;
+  return typeof task === "string" ? task : "";
 }
 
 interface RenderedJob {
@@ -193,7 +194,7 @@ function renderJob(job: Job, input: WatchInput): RenderedJob {
     if (warn) glyph = "⚠";
   }
 
-  const role = cleanText(job.role);
+  const role = cleanText(job.role ?? "");
   const task = truncate(cleanText(taskOf(job)), TASK_WIDTH);
   let elapsed = "";
   let extra = "";

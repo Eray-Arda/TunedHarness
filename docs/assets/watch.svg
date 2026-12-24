@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 914 313" width="914" height="313" role="img" aria-label="harness watch: three helpers running, one queued, one done" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14">
+<rect width="100%" height="100%" rx="8" fill="#0d1117"/>
+<text x="20.0" y="35" fill="#e6edf3" font-weight="700" textLength="58.8" xml:space="preserve">harness</text>
+<text x="78.8" y="35" fill="#e6edf3" textLength="260.4" xml:space="preserve">  3 running · 1 queued · 1 done</text>
+<text x="339.2" y="35" fill="#8b949e" textLength="159.6" xml:space="preserve">  · ~159k tok total</text>
+<text x="734.0" y="35" fill="#8b949e" textLength="159.6" xml:space="preserve">deepseek-v4.1-flash</text>
+<text x="20.0" y="56" fill="#76e3ea" textLength="8.4" xml:space="preserve">▌</text>
+<text x="28.4" y="56" fill="#76e3ea" textLength="8.4" xml:space="preserve">●</text>
+<text x="45.2" y="56" fill="#e6edf3" font-weight="700" textLength="33.6" xml:space="preserve">a41c</text>
+<text x="87.2" y="56" fill="#e6edf3" font-weight="700" textLength="67.2" xml:space="preserve">coder   </text>
+<text x="171.2" y="56" fill="#e6edf3" font-weight="700" textLength="42.0" xml:space="preserve">03:12</text>
+<text x="230.0" y="56" fill="#e6edf3" font-weight="700" textLength="201.6" xml:space="preserve">Editing src/api/limit.ts</text>
+<text x="650.0" y="56" fill="#8b949e" textLength="243.6" xml:space="preserve">~48.2k tok · 3 files +142 −17</text>
+<text x="53.6" y="77" fill="#76e3ea" textLength="25.2" xml:space="preserve">why</text>
+<text x="87.2" y="77" fill="#e6edf3" font-weight="700" textLength="294.0" xml:space="preserve">Add rate limiting to the public API</text>
+<text x="28.4" y="98" fill="#76e3ea" textLength="8.4" xml:space="preserve">●</text>
+<text x="36.8" y="98" fill="#e6edf3" textLength="613.2" xml:space="preserve"> 7f02 coder     03:07  Running npm run lint                              </text>
+<text x="650.0" y="98" fill="#8b949e" textLength="243.6" xml:space="preserve">~61.9k tok · 5 files +208 −96</text>
+<text x="53.6" y="119" fill="#76e3ea" textLength="25.2" xml:space="preserve">why</text>
+<text x="87.2" y="119" fill="#8b949e" textLength="252.0" xml:space="preserve">Move session storage to SQLite</text>
+<text x="28.4" y="140" fill="#76e3ea" textLength="8.4" xml:space="preserve">●</text>
+<text x="36.8" y="140" fill="#e6edf3" textLength="638.4" xml:space="preserve"> c9d3 explorer  01:04  Reading src/auth/legacy.ts                           </text>
+<text x="675.2" y="140" fill="#8b949e" textLength="218.4" xml:space="preserve">~12.4k tok · 11 files read</text>
+<text x="53.6" y="161" fill="#76e3ea" textLength="25.2" xml:space="preserve">why</text>
+<text x="87.2" y="161" fill="#8b949e" textLength="336.0" xml:space="preserve">Find every caller of the old auth helper</text>
+<text x="28.4" y="182" fill="#e3b341" textLength="8.4" xml:space="preserve">○</text>
+<text x="36.8" y="182" fill="#e6edf3" textLength="134.4" xml:space="preserve"> e518 reviewer  </text>
+<text x="171.2" y="182" fill="#e3b341" textLength="184.8" xml:space="preserve">queued (blocked: 7f02)</text>
+<text x="53.6" y="203" fill="#76e3ea" textLength="25.2" xml:space="preserve">why</text>
+<text x="87.2" y="203" fill="#8b949e" textLength="277.2" xml:space="preserve">Review the session storage change</text>
+<text x="28.4" y="224" fill="#7ee787" textLength="8.4" xml:space="preserve">✓</text>
+<text x="36.8" y="224" fill="#e6edf3" textLength="781.2" xml:space="preserve"> 2b6a coder     03:00  Document the webhook payloads                                         </text>
+<text x="818.0" y="224" fill="#8b949e" textLength="75.6" xml:space="preserve">36.2k tok</text>
+<text x="53.6" y="245" fill="#76e3ea" textLength="25.2" xml:space="preserve">why</text>
+<text x="87.2" y="245" fill="#8b949e" textLength="243.6" xml:space="preserve">Document the webhook payloads</text>
+<text x="20.0" y="287" fill="#8b949e" textLength="453.6" xml:space="preserve">click open  ↑↓ select  enter open  ^x^x stop  esc quit</text>
+</svg>

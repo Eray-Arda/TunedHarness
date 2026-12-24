@@ -83,6 +83,7 @@ describe("buildHelperLaunch cache-enabled MCP config", () => {
       server: "brave",
       cacheDir: join(home, "mcp-cache"),
       cache: CACHE,
+      envNames: ["BRAVE_API_KEY"],
     });
   });
 

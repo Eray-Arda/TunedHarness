@@ -1,10 +1,16 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
 
-export type Backend = "opencode-go" | "anthropic" | "custom";
+export const BACKENDS = ["opencode-go", "anthropic", "custom", "deepseek"] as const;
+export type Backend = (typeof BACKENDS)[number];
+export const RUNTIMES = ["claude-code", "deepseek-harness"] as const;
+export type Runtime = (typeof RUNTIMES)[number];
+export const DEFAULT_RUNTIME: Runtime = "claude-code";
+export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 49_152;
 export type NotifyEvent = "done" | "failed" | "stalled";
 export const EFFORT_LEVELS = ["high", "max"] as const;
 export type Effort = (typeof EFFORT_LEVELS)[number];
@@ -19,13 +25,24 @@ export interface NotifyConfig {
   timeoutSeconds: number;
 }
 
+export interface NativeConfig {
+  /** Native deepseek-harness runtime: max context tokens (default 1,000,000). */
+  contextWindow: number;
+  /** Native deepseek-harness runtime: max output tokens (default 49,152); must not exceed contextWindow. */
+  maxOutputTokens: number;
+}
+
 export interface Profile {
   backend: Backend;
+  /** Helper launcher runtime; absent means "claude-code". Independent of backend. */
+  runtime?: Runtime;
   model: string;
   baseUrl?: string;
   tokenEnv?: string;
   /** Helper reasoning effort (--effort): "high" (default) or "max"; a role's or dispatch's effort overrides this. */
   effort?: Effort;
+  /** Native deepseek-harness runtime only; rejected on the claude-code runtime. */
+  native?: NativeConfig;
 }
 
 export interface McpCacheConfig {
@@ -108,10 +125,16 @@ export const SCRUBBED_ENV_NAMES = [
   "CLAUDE_CODE_EFFORT_LEVEL",
   // Silently drops a headless helper out of bypassPermissions; sandbox.credentials hides the keys instead.
   "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+  // Native DeepSeek runtime token; inherited values must not leak into helpers or verify/notify.
+  "DEEPSEEK_API_KEY",
 ];
 
 /** Credential variables denied to sandboxed helper Bash; also reserved against helper.mcpServers[].env. */
-export const CREDENTIAL_ENV_NAMES = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY"];
+export const CREDENTIAL_ENV_NAMES = [
+  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY",
+  // Kept in the env only for the anthropic backend (profiles.ts); never readable from a shell.
+  "CLAUDE_CODE_OAUTH_TOKEN",
+];
 
 /** True when an MCP server env name collides with a harness/backend variable and would be scrubbed or overridden. */
 export function isReservedMcpEnvName(name: string): boolean {
@@ -166,17 +189,101 @@ const mcpCacheSchema = z
     };
   });
 
+const nativeConfigSchema = z
+  .object({
+    contextWindow: z.number().int().positive().optional(),
+    maxOutputTokens: z.number().int().positive().optional(),
+  })
+  .optional();
+
 const profileSchema = z
   .object({
-    backend: z.enum(["opencode-go", "anthropic", "custom"]),
+    backend: z.enum(BACKENDS),
+    runtime: z.enum(RUNTIMES).default(DEFAULT_RUNTIME),
     model: z.string().min(1),
     baseUrl: z.string().optional(),
     tokenEnv: z.string().optional(),
     effort: z.enum(EFFORT_LEVELS).optional(),
+    native: nativeConfigSchema,
   })
-  .refine((p) => p.backend !== "custom" || (p.baseUrl && p.tokenEnv), {
-    message: "backend 'custom' requires both baseUrl and tokenEnv",
+  .superRefine((p, ctx) => {
+    if (p.backend === "custom" && (!p.baseUrl || !p.tokenEnv)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["backend"],
+        message: "backend 'custom' requires both baseUrl and tokenEnv",
+      });
+    }
+    if (p.backend === "deepseek" && !(p.tokenEnv && p.tokenEnv.trim() !== "")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["tokenEnv"],
+        message: "backend 'deepseek' requires tokenEnv",
+      });
+    }
+    if (p.backend === "deepseek" && p.runtime !== "deepseek-harness") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["backend"],
+        message: "backend 'deepseek' requires runtime 'deepseek-harness' (the 'claude-code' runtime does not support it)",
+      });
+    }
+    if (p.runtime !== "deepseek-harness") {
+      if (p.native !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["native"],
+          message: "native config is only supported with runtime 'deepseek-harness' (not 'claude-code')",
+        });
+      }
+    } else {
+      if (p.backend === "anthropic" || p.backend === "custom") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["backend"],
+          message: `runtime 'deepseek-harness' does not support backend '${p.backend}' yet`,
+        });
+      }
+      const contextWindow = p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const maxOutputTokens = p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+      if (maxOutputTokens > contextWindow) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["native", "maxOutputTokens"],
+          message: `maxOutputTokens must be <= contextWindow (${maxOutputTokens} > ${contextWindow})`,
+        });
+      }
+    }
+  })
+  .transform((p): Profile => {
+    if (p.runtime !== "deepseek-harness") {
+      const { native: _native, ...legacy } = p;
+      return legacy;
+    }
+    return {
+      ...p,
+      native: {
+        contextWindow: p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        maxOutputTokens: p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      },
+    };
   });
+
+/**
+ * A `worktree.link` entry, normalised to `a/b` form: a trailing slash or leading `./` would keep the
+ * exclude pattern from matching the symlink, which then gets committed and replaces the real directory.
+ */
+const linkPath = z.string().transform((value, ctx) => {
+  const path = posix.normalize(value).replace(/\/+$/, "");
+  if (value === "" || path === "." || posix.isAbsolute(value) || value.split("/").includes("..")) {
+    ctx.addIssue({
+      code: "custom",
+      message: `'${value}' must be a relative path inside the repository (not empty, absolute or containing '..')`,
+    });
+    return z.NEVER;
+  }
+  return path;
+});
 
 const configSchema = z.object({
   maxParallel: z.number().int().positive().default(3),
@@ -240,7 +347,7 @@ const configSchema = z.object({
     .object({
       setup: z.string().optional(),
       teardown: z.string().optional(),
-      link: z.array(z.string()).default([]),
+      link: z.array(linkPath).default([]),
       retainDays: z.number().positive().optional(),
     })
     .default({ link: [] }),
@@ -292,6 +399,11 @@ export function parseConfig(raw: unknown, file: string): HarnessConfig {
     }
   }
   return cfg;
+}
+
+/** Effective helper runtime: the profile's runtime, else "claude-code". */
+export function resolveRuntime(profile: { runtime?: Runtime } | undefined): Runtime {
+  return profile?.runtime ?? DEFAULT_RUNTIME;
 }
 
 /** Effective helper effort: the dispatch/requested effort, else the role's, else the profile's, else "high". */
@@ -366,7 +478,7 @@ profiles:                   # how a helper is run
 #   timeoutSeconds: 10      # kill the command's process group after this long (default 10)
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
-#   teardown: npm run clean # optional; run via sh -c inside the worktree before it is removed (2 min timeout; failures logged to teardown.log, never block removal)
+#   teardown: rm -rf ./dist # optional; runs UNSANDBOXED in a tree the helper edited, before removal (2 min timeout; failures logged to teardown.log, never block removal)
 #   link: [node_modules]    # paths symlinked from the main tree
 #   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;

@@ -6,7 +6,8 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
-import { JobManager, jobTotals, normalizeGoal, patchJob, type Job } from "../src/jobs.js";
+import { JobManager, jobTotals, normalizeGoal, patchJob, readJob, type Job } from "../src/jobs.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -111,7 +112,7 @@ afterEach(async () => {
   for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } }
   await until(() => pids.every((p) => !alive(p)), 3000);
   managers = [];
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) removeTree(tmpDirs.pop()!);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
   }
@@ -199,6 +200,9 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
     const helperPid = Number(readFileSync(side(job, "helper.pid"), "utf8"));
     expect(await until(() => m.status(jobId)[0].helperPid === helperPid)).toBe(true);
+    // The helper dies by itself (EPIPE) if it still has output to write when its runner is gone.
+    const stream = join(resolve(job.worktree, "..", "..", "jobs", jobId), "stream.jsonl");
+    expect(await until(() => readFileSync(stream, "utf8").includes("sleeping"))).toBe(true);
     process.kill(job.pid!, "SIGKILL"); // the runner only: SIGKILL gives it no chance to stop the helper
     expect(await until(() => !alive(job.pid!))).toBe(true);
     expect(alive(helperPid)).toBe(true);
@@ -243,6 +247,73 @@ describe("JobManager", { timeout: 30_000 }, () => {
     expect(alive(other.pid!)).toBe(true);
     try { process.kill(other.pid!, "SIGKILL"); } catch { /* gone */ }
     try { process.kill(-real, "SIGKILL"); } catch { /* gone */ }
+  });
+
+  it("cancel kills an owned detached helper even when the runner is dead", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
+    const helperPid = Number(readFileSync(side(job, "helper.pid"), "utf8"));
+    const dir = join(repo, ".harness", "jobs", jobId);
+    expect(await until(() => readJob(dir).helperPid === helperPid)).toBe(true);
+    process.kill(job.pid!, "SIGKILL");
+    expect(await until(() => !alive(job.pid!))).toBe(true);
+    // Do not tick/status here: that would clean up the vanished runner before cancel does.
+    const c = m.cancel(jobId);
+    expect(c.state).toBe("cancelled");
+    expect(await until(() => !alive(helperPid), 5000)).toBe(true);
+  });
+
+  it("cancel does not kill an unverified helper when ps cannot be run", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
+    const helperPid = Number(readFileSync(side(job, "helper.pid"), "utf8"));
+    const dir = join(repo, ".harness", "jobs", jobId);
+    expect(await until(() => readJob(dir).helperPid === helperPid)).toBe(true);
+    // The helper dies by itself (EPIPE) if it still has output to write when its runner is gone.
+    expect(await until(() => readFileSync(join(dir, "stream.jsonl"), "utf8").includes("sleeping"))).toBe(true);
+    process.kill(job.pid!, "SIGKILL");
+    expect(await until(() => !alive(job.pid!))).toBe(true);
+    const path = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      m.cancel(jobId);
+    } finally {
+      process.env.PATH = path;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    expect(alive(helperPid)).toBe(true);
+    try { process.kill(-helperPid, "SIGKILL"); } catch {
+      try { process.kill(helperPid, "SIGKILL"); } catch { /* gone */ }
+    }
+  });
+
+  it("cancel leaves a recycled helperPid alone", async () => {
+    process.env.FAKE_MODE = "sleep";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "coder", task: "z" });
+    const job = m.status(jobId)[0];
+    expect(await until(() => existsSync(side(job, "helper.pid")))).toBe(true);
+    const realHelper = Number(readFileSync(side(job, "helper.pid"), "utf8"));
+    const other = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    other.unref();
+    patchJob(join(repo, ".harness", "jobs", jobId), () => ({ helperPid: other.pid }));
+    const c = m.cancel(jobId);
+    expect(c.state).toBe("cancelled");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(alive(other.pid!)).toBe(true);
+    try { process.kill(-other.pid!, "SIGKILL"); } catch {
+      try { process.kill(other.pid!, "SIGKILL"); } catch { /* gone */ }
+    }
+    try { process.kill(-realHelper, "SIGKILL"); } catch { /* gone */ }
   });
 
   it("runner ticks on finish: queued job starts without any manager call", async () => {
@@ -1825,6 +1896,20 @@ worktree:
         expect(existsSync(join(repo, ".harness", "worktrees", `verify-${id}`))).toBe(false);
         // The job can still be followed up.
         await expect(m.followUp(id, "fix it")).resolves.toMatchObject({ jobId: id });
+      });
+
+      it("followUp clears a stale mergeVerification", async () => {
+        const repo = makeRepo();
+        addConfig(repo, brokenOnMerge());
+        const m = mgr(repo);
+        const id = await runJob(m);
+        const r = await m.merge(id, "merge");
+        expect(r).toMatchObject({ ok: false, reason: "VERIFY_FAILED" });
+        expect(m.status(id)[0].mergeVerification).toMatchObject({ ok: false, exitCode: 3 });
+        await m.followUp(id, "fix it");
+        const w = await m.wait([id], 20);
+        expect(w.jobs[0].state).toBe("done");
+        expect(w.jobs[0].mergeVerification).toBeUndefined();
       });
 
       it("merges for real after one passing verification run and skips the post-merge run", async () => {

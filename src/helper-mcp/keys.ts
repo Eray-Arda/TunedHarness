@@ -124,7 +124,7 @@ export function keyStatus(
   });
 }
 
-/** `base` with stored values overlaid for names listed by any configured server (store wins over env). */
+/** `base` with non-empty stored values overlaid for names listed by any configured server (store wins over env). */
 export function launchEnv(
   helper: HarnessConfig["helper"] | undefined,
   base: NodeJS.ProcessEnv = process.env,
@@ -134,7 +134,7 @@ export function launchEnv(
   if (listed.size === 0) return out;
   const storeEnv = base.HARNESS_HOME ? base : process.env;
   for (const [name, value] of Object.entries(readKeys(storeEnv))) {
-    if (listed.has(name) && !isReservedMcpEnvName(name)) out[name] = value;
+    if (value !== "" && listed.has(name) && !isReservedMcpEnvName(name)) out[name] = value;
   }
   return out;
 }

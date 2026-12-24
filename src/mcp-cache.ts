@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 // Caching MCP proxy: sits in front of a real stdio MCP server, answers repeated tool calls from
 // the shared on-disk cache, and starts the real server lazily only when it must.
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -15,10 +14,13 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { toolTtlHours, type McpCacheConfig } from "./config.js";
+import { ProbeStdioTransport } from "./helper-mcp/probe-transport.js";
 import { releaseLock, removeStaleLock, tryAcquireLock } from "./lock.js";
 import {
   DESCRIPTION_TTL_HOURS,
   descriptionKey,
+  ensureCacheDir,
+  envFingerprint,
   lockPath,
   normaliseArgs,
   readFresh,
@@ -27,6 +29,7 @@ import {
   writeEntry,
   type DescriptionEntry,
   type ResultEntry,
+  type UpstreamIdentity,
 } from "./mcp-cache-store.js";
 
 /** JSON config file passed with `--config`; written by `buildHelperLaunch`. */
@@ -34,6 +37,10 @@ export interface McpCacheProxyConfig {
   server: string;
   cacheDir: string;
   cache: McpCacheConfig;
+  /** Names (never values) of the server's declared env variables; their values scope the cache key. */
+  envNames?: string[];
+  /** Main repo root, for project-local servers only; scopes the cache key to the project. */
+  repoScope?: string;
   waitMs?: number;
   pollMs?: number;
 }
@@ -124,6 +131,8 @@ function loadConfig(file: string): McpCacheProxyConfig {
       tools: raw.cache.tools ?? {},
       ignoreCaseArgs: raw.cache.ignoreCaseArgs ?? [],
     },
+    envNames: raw.envNames,
+    repoScope: raw.repoScope,
     waitMs: raw.waitMs,
     pollMs: raw.pollMs,
   };
@@ -136,10 +145,11 @@ class CacheProxy {
   private readonly waitMs: number;
   private readonly pollMs: number;
   private readonly upstreamSpec: UpstreamSpec;
+  private readonly identity: UpstreamIdentity;
+  private readonly transports = new Set<ProbeStdioTransport>();
   private readonly descKey: string;
   private upstream: Client | undefined;
   private upstreamStart: Promise<Client> | undefined;
-  private startingTransport: StdioClientTransport | undefined;
   private upstreamDescription: DescriptionEntry | undefined;
   private closing = false;
 
@@ -150,7 +160,12 @@ class CacheProxy {
     this.waitMs = Math.max(0, config.waitMs ?? DEFAULT_WAIT_MS);
     this.pollMs = Math.max(1, config.pollMs ?? DEFAULT_POLL_MS);
     this.upstreamSpec = upstream;
-    this.descKey = descriptionKey(upstream);
+    this.identity = {
+      ...upstream,
+      envFingerprint: envFingerprint(config.envNames, process.env),
+      repoScope: config.repoScope,
+    };
+    this.descKey = descriptionKey(this.identity);
   }
 
   /** Return the stored description, starting the real server once if none is fresh on disk. */
@@ -178,18 +193,21 @@ class CacheProxy {
   }
 
   private async startUpstream(): Promise<Client> {
-    const transport = new StdioClientTransport({
+    if (this.closing) throw new Error("proxy is shutting down");
+    // Runs the server in its own process group so closing also stops npx/shell grandchildren.
+    const transport = new ProbeStdioTransport({
       command: this.upstreamSpec.command,
       args: this.upstreamSpec.args,
       env: childEnv(process.env),
-      stderr: "inherit",
     });
+    transport.stderr.pipe(process.stderr, { end: false });
+    this.transports.add(transport);
     const client = new Client({ name: "harness-mcp-cache", version: "0.1.0" });
-    // Record the child's transport as soon as it exists so shutdown can close a slow start.
-    this.startingTransport = transport;
     try {
       await client.connect(transport);
       client.onclose = () => {
+        // The server may have died leaving descendants behind.
+        void transport.close();
         if (this.upstream === client) {
           this.upstream = undefined;
           this.upstreamStart = undefined;
@@ -237,8 +255,6 @@ class CacheProxy {
         await transport.close();
       } catch { /* ignore */ }
       throw e;
-    } finally {
-      if (this.startingTransport === transport) this.startingTransport = undefined;
     }
   }
 
@@ -246,7 +262,7 @@ class CacheProxy {
     const args = rawArgs ?? {};
     const ttlHours = toolTtlHours(this.cache, tool);
     const normalisedArgs = normaliseArgs(args, this.cache.ignoreCaseArgs);
-    const key = resultKey(this.upstreamSpec, tool, normalisedArgs);
+    const key = resultKey(this.identity, tool, normalisedArgs);
 
     if (ttlHours === 0) {
       logLine("bypass", tool, key);
@@ -263,7 +279,7 @@ class CacheProxy {
     const lockFile = lockPath(this.cacheDir, key);
     let lockDirReady = true;
     try {
-      mkdirSync(dirname(lockFile), { recursive: true });
+      ensureCacheDir(this.cacheDir, dirname(lockFile));
     } catch (e) {
       warn("cache lock directory unavailable; calling upstream without a lock", e);
       lockDirReady = false;
@@ -389,29 +405,15 @@ class CacheProxy {
     return this.closing;
   }
 
-  async shutdown(): Promise<void> {
+  /** Stop every upstream process group (including one still starting), then exit. */
+  async shutdown(exitCode = 0): Promise<void> {
     if (this.closing) return;
     this.closing = true;
     try {
-      const pending = this.startingTransport;
-      if (pending) {
-        try {
-          await Promise.race([pending.close(), sleep(2000)]);
-        } catch { /* ignore */ }
-      }
-      if (this.upstreamStart) {
-        await Promise.race([this.upstreamStart.catch(() => undefined), sleep(2000)]);
-      }
-      const client = this.upstream;
-      this.upstream = undefined;
-      this.upstreamStart = undefined;
-      if (client) {
-        try {
-          await Promise.race([client.close(), sleep(2000)]);
-        } catch { /* ignore */ }
-      }
+      // transport.close() is bounded: stdin EOF and SIGTERM, then SIGKILL.
+      await Promise.all([...this.transports].map((t) => t.close().catch(() => undefined)));
     } finally {
-      process.exit(0);
+      process.exit(exitCode);
     }
   }
 }
@@ -429,13 +431,19 @@ async function main(): Promise<void> {
   process.stdin.on("close", stop);
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
+  process.on("SIGHUP", stop);
+
+  const fail = async (e: unknown): Promise<void> => {
+    warn(errorText(e));
+    await proxy.shutdown(1);
+  };
 
   let description: DescriptionEntry;
   try {
     description = await proxy.ensureDescription();
   } catch (e) {
     if (proxy.isClosing()) return;
-    throw e;
+    return fail(e);
   }
 
   const server = new Server(description.serverInfo, {
@@ -460,7 +468,7 @@ async function main(): Promise<void> {
       void proxy.shutdown();
       return;
     }
-    throw e;
+    await fail(e);
   }
 }
 

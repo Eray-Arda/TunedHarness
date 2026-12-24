@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fake `claude` for tests. Modes via FAKE_MODE:
-// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty | noop (commits nothing) | findings (commits nothing; result text carries a fenced json findings block; override with FAKE_RESULT_TEXT and/or FAKE_STRUCTURED_OUTPUT).
+// ok | unique (a file named after the job, so parallel jobs never collide) | fail | sleep | conflict | uncommitted | error-result | unknown-cost | fail-detail | fail-huge | sleep-dirty | ignore-term | stall | chatty | noop (commits nothing) | findings (commits nothing; result text carries a fenced json findings block; override with FAKE_RESULT_TEXT and/or FAKE_STRUCTURED_OUTPUT) | detach (switches the worktree to detached HEAD) | escaped-pipe (spawns a detached child that keeps stdout/stderr open, then exits 0).
 // stall: emit init then hang silently. chatty: keep emitting events for ~3 s, then behave like ok.
 // chat: emit init and a tool_use, wait up to FAKE_WAIT_MS for a message, replay it, commit, emit result, exit on stdin end.
 // late-chat: emit result for turn 1, then on a message emit a new init, replay it and a second result, exit on stdin end.
@@ -228,6 +228,29 @@ if (mode === "findings") {
     type: "result", subtype: "success", result: text,
     ...(structured !== undefined ? { structured_output: structured } : {}),
     total_cost_usd: 0.01, usage, num_turns: 1, duration_ms: 10,
+  });
+  process.exit(0);
+}
+if (mode === "detach") {
+  git("checkout", "--detach", "-q");
+  emit({ type: "result", subtype: "success", result: "detached", usage });
+  process.exit(0);
+}
+if (mode === "escaped-pipe") {
+  const escaped = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 30000)"], {
+    detached: true,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  escaped.unref();
+  writeFileSync(join(side, "escaped.pid"), String(escaped.pid));
+  const n = readdirSync(cwd).filter((f) => f.startsWith("out-")).length + 1;
+  const file = `out-${n}.txt`;
+  writeFileSync(file, `output of ${id}\n`);
+  git("add", file);
+  git("commit", "-q", "-m", `fake work ${id}`);
+  emit({
+    type: "result", subtype: "success", result: `Finished ${file}`,
+    total_cost_usd: 0.0123, usage, num_turns: 1, duration_ms: 50,
   });
   process.exit(0);
 }

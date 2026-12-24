@@ -6,6 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { JobManager, readJob } from "../src/jobs.js";
+import { removeTree } from "./remove-tree.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const RUNNER = join(ROOT, "dist", "runner.js");
@@ -124,7 +125,7 @@ afterEach(async () => {
   await until(() => pids.every((p) => !alive(p)), 3000);
   managers = [];
   extraPids = [];
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) removeTree(tmpDirs.pop()!);
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
   }
@@ -194,6 +195,37 @@ describe("runner robustness", { timeout: 45_000 }, () => {
     expect(await until(() => !alive(helperPid), 3000)).toBe(true);
     if (validPid(runnerPid)) expect(await until(() => !alive(runnerPid), 3000)).toBe(true);
   });
+
+  it("settles after the helper exits when an escaped child keeps its pipes open", async () => {
+    process.env.FAKE_MODE = "escaped-pipe";
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const start = Date.now();
+    const { jobId } = await m.dispatch({ role: "coder", task: "escaped pipe" });
+    let escapedPid: number | undefined;
+    try {
+      const job = (await m.wait([jobId], 10)).jobs[0];
+      const escapedPidFile = join(process.env.FAKE_SIDE_DIR!, jobId, "escaped.pid");
+      if (existsSync(escapedPidFile)) {
+        const pid = Number(readFileSync(escapedPidFile, "utf8"));
+        if (validPid(pid)) {
+          escapedPid = pid;
+          extraPids.push(pid);
+        }
+      }
+      expect(job.state).toBe("failed");
+      expect(job.error).toMatch(/descendant/i);
+      expect(job.error).toMatch(/stdout\/stderr/);
+      expect(Date.now() - start).toBeLessThan(6000);
+      expect(escapedPid).toBeDefined();
+    } finally {
+      if (escapedPid !== undefined) {
+        try { process.kill(-escapedPid, "SIGKILL"); } catch {
+          try { process.kill(escapedPid, "SIGKILL"); } catch { /* gone */ }
+        }
+      }
+    }
+  }, 20_000);
 
   it("decodes split UTF-8 chunks without corrupting a partial final line", async () => {
     process.env.FAKE_MODE = "utf8-split";

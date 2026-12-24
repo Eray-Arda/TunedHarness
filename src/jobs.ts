@@ -12,6 +12,7 @@ import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
   commitLeftovers, headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
+  assertWorktreeIntact, isJobWorktreePath, unsafeMergeEntries, worktreeGit,
 } from "./git.js";
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
@@ -22,12 +23,13 @@ import {
 import { notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
+import { assertRuntimeBinding, bindRuntime, type RuntimeBinding } from "./runtime/binding.js";
 import { peekPage } from "./transcript.js";
 import { runConfiguredVerification, type VerificationRecord } from "./verify.js";
 
 export type JobState = "queued" | "running" | "done" | "failed" | "cancelled" | "merged";
 
-export interface Job {
+export interface Job extends RuntimeBinding {
   id: string;
   role: string;
   profileName: string;
@@ -51,7 +53,8 @@ export interface Job {
   pid?: number;
   /** Process id of the current helper (a detached process group leader). */
   helperPid?: number;
-  /** Claude Code session id reported by the helper on its first run. */
+  helperProcessStart?: string;
+  /** Runtime-owned session id reported by the helper on its first run. */
   sessionId?: string;
   /** True while a follow-up run (resume) is queued or running. */
   followUp?: boolean;
@@ -116,7 +119,8 @@ export type MergeResult =
     verified?: boolean; verification?: VerificationRecord; hint?: string;
   }
   | {
-    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED" | "UNDELIVERED_MESSAGE";
+    ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED"
+      | "UNDELIVERED_MESSAGE" | "UNEXPECTED_CHANGES";
     conflicts?: string[]; files?: string[]; verification?: VerificationRecord; hint?: string;
   };
 
@@ -194,12 +198,15 @@ export function resumePatch(job: Job, o: { instruction?: string; effort?: Effort
     endedAt: undefined,
     pid: undefined,
     helperPid: undefined,
+    helperProcessStart: undefined,
     exitCode: undefined,
     error: undefined,
     summary: undefined,
     findings: undefined,
     findingsError: undefined,
     verification: undefined,
+    mergeVerification: undefined,
+    ...(job.runtime === "deepseek-harness" ? { costUsd: undefined, tokens: undefined, numTurns: undefined, durationMs: undefined } : {}),
     permissionDenials: undefined,
     lastActivity: "queued for follow-up",
   };
@@ -324,6 +331,9 @@ export type PruneSummary = {
   removedVerifyWorktrees: string[];
 };
 
+/** Marker in a job dir holding the pid of a runner that only waits for its notify command. */
+export const NOTIFY_WAIT_FILE = "notify-wait";
+
 /** `worktree.teardown` is time-limited to two minutes. */
 export const TEARDOWN_TIMEOUT_MS = 2 * 60_000;
 /** Worst-case wall time of one teardown slot: timeout + 2 s SIGTERM->SIGKILL grace + 1 s forced settle. */
@@ -365,6 +375,17 @@ export async function runTeardown(
     try { cfg = loadConfig(repoRoot); } catch { return; }
     const command = cfg.worktree.teardown;
     if (!command) return;
+    // A teardown command that uses git must not run where the helper redirected git.
+    if (isJobWorktreePath(wtPath) && lstatSync(join(wtPath, ".git"), { throwIfNoEntry: false })) {
+      try {
+        assertWorktreeIntact(wtPath);
+      } catch (e) {
+        mkdirSync(jobDir, { recursive: true });
+        appendFileSync(join(jobDir, "teardown.log"),
+          `[${new Date().toISOString()}] worktree.teardown skipped: ${(e as Error).message}\n`);
+        return;
+      }
+    }
     const r = await runWorktreeCommandAsync(wtPath, command, timeoutMs);
     if (r.ok) return;
     const what = r.timedOut
@@ -507,11 +528,24 @@ export interface JobManagerOptions {
   pollMs?: number;
 }
 
+/**
+ * The command line of `pid`. Linux reads /proc (BusyBox `ps` has no `-p`), with `ps` as the fallback.
+ * Throws what `execFileSync` throws when neither can say.
+ */
+export function processCommand(pid: number, platform: NodeJS.Platform = process.platform, procRoot = "/proc"): string {
+  if (platform === "linux") {
+    try {
+      const cmd = readFileSync(join(procRoot, String(pid), "cmdline"), "utf8").split("\0").join(" ").trim();
+      if (cmd) return cmd;
+    } catch { /* no /proc entry or no access: ask ps */ }
+  }
+  return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+}
+
 /** True when `pid` is one of our runner processes (guards against pid reuse). */
 function isRunnerPid(pid: number): boolean {
   try {
-    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    return cmd.includes("runner.js");
+    return processCommand(pid).includes("runner.js");
   } catch (e) {
     // `ps` exits with a status when there is no such process. No status means `ps` itself could not
     // run (e.g. blocked by a sandbox): trust the pid we recorded rather than leave the helper running.
@@ -519,20 +553,43 @@ function isRunnerPid(pid: number): boolean {
   }
 }
 
-/** True when `pid` looks like one of our helpers (launched with stream-json and a --settings file); guards against pid reuse. */
-function isHelperPid(pid: number): boolean {
+/**
+ * An opaque start-time token for `pid`, compared only with tokens this function made: `ps lstart`, or
+ * the /proc start tick (prefixed `proc:`) where `ps` cannot give it, as on BusyBox.
+ */
+export function helperProcessStart(pid: number, platform: NodeJS.Platform = process.platform, procRoot = "/proc"): string | undefined {
   try {
-    const cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (out) return out;
+  } catch { /* fall through to /proc */ }
+  if (platform !== "linux") return undefined;
+  try {
+    const stat = readFileSync(join(procRoot, String(pid), "stat"), "utf8");
+    // Field 22 (starttime); counted after the parenthesised command name, which may contain spaces.
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    return ticks ? `proc:${ticks}` : undefined;
+  } catch { return undefined; }
+}
+
+/** True when `pid` looks like one of our helpers (launched with stream-json and a --settings file); guards against pid reuse. */
+function isHelperPid(pid: number, job: Job): boolean {
+  try {
+    const cmd = processCommand(pid);
+    if (job.helperProcessStart && helperProcessStart(pid) !== job.helperProcessStart) return false;
+    if (job.runtime === "deepseek-harness") {
+      return cmd.includes("native-bridge.js") && cmd.includes("--native-launch") && cmd.includes(`/jobs/${job.id}/runtime/`);
+    }
     return cmd.includes("stream-json") && cmd.includes("--settings");
-  } catch (e) {
-    // As in isRunnerPid: with no exit status `ps` could not run, so trust the recorded pid.
-    return typeof (e as { status?: unknown }).status !== "number" && pidAlive(pid);
+  } catch {
+    // Never signal a helper we could not identify: without ps there is no identity check.
+    return false;
   }
 }
 
 /** Stop the helper group left behind when its runner died; best effort. */
-function killOrphanedHelper(pid: number | undefined): void {
-  if (pid === undefined || !pidAlive(pid) || !isHelperPid(pid)) return;
+function killOrphanedHelper(job: Job): void {
+  const pid = job.helperPid;
+  if (pid === undefined || !pidAlive(pid) || !isHelperPid(pid, job)) return;
   try { process.kill(-pid, "SIGTERM"); } catch {
     try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
   }
@@ -628,6 +685,7 @@ export class JobManager {
     const dir = this.dir(id);
     const job: Job = {
       id, role: i.role, profileName, model: profile.model, effort,
+      ...bindRuntime(profileName, profile, cfg.roles[i.role].readOnly === true),
       task: i.task, ...(goal !== undefined ? { goal } : {}), baseRef, branch: wt.branch, worktree: wt.path,
       state: "queued", runCount: 1, createdAt: new Date().toISOString(),
       ...(dependsOn.length > 0 ? { dependsOn } : {}),
@@ -683,6 +741,7 @@ export class JobManager {
         validate: (job) => {
           const cfg = loadConfig(this.repoRoot);
           const { profileName, profile } = resolveRole(cfg, job.role);
+          assertRuntimeBinding(job, profileName, profile, cfg.roles[job.role].readOnly === true);
           buildHelperLaunch({
             profileName, profile, worktree: job.worktree, prompt: task, role: job.role, env: launchEnv(cfg.helper),
             helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
@@ -763,7 +822,7 @@ export class JobManager {
         continue;
       }
       // The runner is gone, but its detached helper group may still be editing the worktree.
-      killOrphanedHelper(job.helperPid);
+      killOrphanedHelper(job);
       // Re-check under the job lock: the runner may have written its final state meanwhile.
       let vanished = false;
       const next = patchJob(this.dir(job.id), (j) => {
@@ -968,6 +1027,16 @@ export class JobManager {
     }
   }
 
+  /** True when the job's role is configured readOnly; an unusable config means not read-only (callers fail closed). */
+  private isReadOnlyRole(job: Job): boolean {
+    if (job.readOnly !== undefined) return job.readOnly;
+    try {
+      return loadConfig(this.repoRoot).roles[job.role]?.readOnly === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Names of launch environment variables this process lacks for starting `job`. */
   private missingEnvFor(job: Job, cfg?: ReturnType<typeof loadConfig>): string[] {
     try {
@@ -1055,10 +1124,10 @@ export class JobManager {
     }
     let branchNow = "";
     try {
-      branchNow = execFileSync("git", ["branch", "--show-current"], {
-        cwd: job.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch { /* handled below */ }
+      branchNow = worktreeGit(job.worktree, ["branch", "--show-current"]).trim();
+    } catch (e) {
+      if (e instanceof HarnessError) return { reason: "BAD_WORKTREE", hint: e.message, kept: false };
+    }
     if (branchNow !== job.branch) {
       return {
         reason: "BAD_WORKTREE",
@@ -1071,7 +1140,14 @@ export class JobManager {
 
   /** Wait up to 10 s for a finished job's old runner/helper processes to exit; true if still alive. */
   private async waitForOldProcesses(job: Job): Promise<boolean> {
-    const alive = (): boolean => [job.pid, job.helperPid].some((p) => p !== undefined && pidAlive(p));
+    // A runner that is only still waiting for its notify command does not touch the job any more.
+    const notifying = (p: number): boolean => {
+      try {
+        return readFileSync(join(this.dir(job.id), NOTIFY_WAIT_FILE), "utf8") === String(p);
+      } catch { return false; }
+    };
+    const alive = (): boolean =>
+      [job.pid, job.helperPid].some((p) => p !== undefined && pidAlive(p) && !notifying(p));
     if (!alive()) return false;
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
@@ -1112,6 +1188,11 @@ export class JobManager {
       }
       const failure = this.permanentRestartRefusal(j);
       if (failure) return { kind: "refused", failure };
+      if (j.runtime || j.routeFingerprint) {
+        const cfg = loadConfig(this.repoRoot);
+        const { profileName, profile } = resolveRole(cfg, j.role);
+        assertRuntimeBinding(j, profileName, profile, cfg.roles[j.role].readOnly === true);
+      }
       o.validate?.(j);
       const messageId = o.message
         ? addMessage(this.dir(id), o.message.from, o.message.text, { interrupt: o.message.interrupt === true }).id
@@ -1132,9 +1213,14 @@ export class JobManager {
         },
       };
     }
-    if (job.state === "cancelled") {
+    // Stopped and failed (including vanished) writable jobs get their leftovers committed; the old
+    // processes are gone by now, so nothing is still writing.
+    let nestedRepos: string[] = [];
+    if ((job.state === "cancelled" || job.state === "failed") && !this.isReadOnlyRole(job)) {
       try {
-        commitLeftovers(job.worktree);
+        let link: string[] = [];
+        try { link = loadConfig(this.repoRoot).worktree.link; } catch { /* no usable config */ }
+        nestedRepos = commitLeftovers(job.worktree, { branch: job.branch, link }).nestedRepos;
       } catch (e) {
         return {
           kind: "refused",
@@ -1147,7 +1233,11 @@ export class JobManager {
       }
     }
     let dirty: string[] = [];
-    try { dirty = dirtyFiles(job.worktree, { untracked: true }); } catch { /* ignore */ }
+    try {
+      // Left-out nested repositories stay for the follow-up to remove.
+      dirty = dirtyFiles(job.worktree, { untracked: true })
+        .filter((f) => !nestedRepos.includes(f.replace(/\/$/, "")));
+    } catch { /* ignore */ }
     if (dirty.length > 0) {
       return {
         kind: "refused",
@@ -1375,8 +1465,7 @@ export class JobManager {
     const predicted = job.state === "done" ? predictMerge(this.repoRoot, job.branch) : undefined;
     const check = predicted ? { ...predicted, against: headSha(this.repoRoot).slice(0, 12) } : undefined;
     const overlaps = job.state === "done" ? this.overlapsFor(job) : [];
-    let readOnly = false;
-    try { readOnly = loadConfig(this.repoRoot).roles[job.role]?.readOnly === true; } catch { /* no usable config */ }
+    const readOnly = this.isReadOnlyRole(job);
     // findings/findingsError are returned at the top level only, not duplicated inside job.
     const { findings: _findings, findingsError: _findingsError, ...jobWithoutFindings } = job;
     return {
@@ -1498,6 +1587,41 @@ export class JobManager {
       }
       const files = dirtyFiles(this.repoRoot, { untracked: false });
       if (files.length > 0) return { ok: false as const, reason: "DIRTY" as const, files };
+      if (this.isReadOnlyRole(job)) {
+        const ownBase = job.ownBase ?? job.baseRef;
+        const hasBranch = branchExists(this.repoRoot, job.branch);
+        let basedOn = false;
+        let own: string[] = [];
+        if (hasBranch) {
+          try {
+            execFileSync("git", ["merge-base", "--is-ancestor", ownBase, job.branch], {
+              cwd: this.repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+            });
+            basedOn = true;
+          } catch { /* branch rewritten or base unresolvable: treat as unexpected */ }
+          try { own = branchCommits(this.repoRoot, ownBase, job.branch); } catch { own = []; }
+        }
+        if (!hasBranch || !basedOn || own.length > 0) {
+          let changed: string[] = [];
+          if (hasBranch) {
+            try { changed = changedFiles(this.repoRoot, ownBase, job.branch); } catch { /* best effort */ }
+          }
+          const detail = !hasBranch
+            ? "its branch is missing"
+            : own.length > 0
+              ? `it has ${own.length} commit${own.length === 1 ? "" : "s"} of its own`
+              : "its branch was rewritten";
+          return {
+            ok: false as const,
+            reason: "UNEXPECTED_CHANGES" as const,
+            ...(changed.length > 0 ? { files: changed } : {}),
+            hint:
+              `Job '${id}' has a read-only role, but ${detail} since ` +
+              `${job.ownBase ? "ownBase" : "baseRef"} ${ownBase.slice(0, 12)}; nothing was merged. ` +
+              "Inspect the branch and reset it to the base if this was accidental.",
+          };
+        }
+      }
       if (opts.dryRun) {
         const check = predictMerge(this.repoRoot, job.branch);
         if (!check) {
@@ -1527,6 +1651,18 @@ export class JobManager {
               "Do not merge as is; fix with followUp or a new job first.",
           }),
         };
+      }
+      let link: string[] = [];
+      try { link = loadConfig(this.repoRoot).worktree.link; } catch { /* the gate below fails closed */ }
+      const unsafe = unsafeMergeEntries(this.repoRoot, job.branch, link);
+      if (unsafe.gitlinks.length > 0 || unsafe.linked.length > 0) {
+        throw new HarnessError(
+          "UNSAFE_BRANCH",
+          `Branch '${job.branch}' adds ${unsafe.gitlinks.length > 0 ? `nested git repositories (${unsafe.gitlinks.join(", ")})` : ""}`
+            + `${unsafe.gitlinks.length > 0 && unsafe.linked.length > 0 ? " and " : ""}`
+            + `${unsafe.linked.length > 0 ? `worktree.link paths (${unsafe.linked.slice(0, 10).join(", ")})` : ""}; `
+            + "nothing was merged. Remove them from the branch with followUp, or merge by hand if they are intended.",
+        );
       }
       if (!hasNewCommits(this.repoRoot, job.branch)) {
         try {
@@ -1632,7 +1768,7 @@ export class JobManager {
       if (existsSync(wt)) this.dropWorktree(wt); // left over from a crashed run
       addDetachedWorktree(this.repoRoot, wt, commit);
       linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
-      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt));
+      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt, { helper: cfg.helper }));
     } catch (e) {
       record = {
         command: verify.command, ok: false,
@@ -1885,25 +2021,29 @@ export class JobManager {
     return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
       const job = this.get(id);
       if (job.state !== "queued" && job.state !== "running") return job;
-      const runnerOk = job.pid !== undefined && isRunnerPid(job.pid);
-      if (runnerOk) {
-        // The runner leads its own process group; its SIGTERM handler also stops the helper group.
-        // (Skipped when the pid was recycled by an unrelated process.)
-        try { process.kill(-job.pid!, "SIGTERM"); } catch { /* already gone */ }
-      }
-      if (job.helperPid !== undefined && (runnerOk || job.pid === undefined) && pidAlive(job.helperPid)) {
-        // The helper is the leader of its own detached group; stop it even if the runner is slow to react.
-        try { process.kill(-job.helperPid, "SIGTERM"); } catch {
-          try { process.kill(job.helperPid, "SIGTERM"); } catch { /* already gone */ }
-        }
-      }
+      // Record the cancelled state before signalling: a runner reacting to SIGTERM (e.g. aborting
+      // verify) must observe a non-running job so it cannot terminalize the record as failed first.
       let changed = false;
       const next = patchJob(this.dir(id), (j) => {
         if (j.state !== "queued" && j.state !== "running") return null;
         changed = true;
         return { state: "cancelled", endedAt: new Date().toISOString() };
       });
-      if (changed) this.failDeadDependencies(this.listAll());
+      if (!changed) return next;
+      const runnerOk = job.pid !== undefined && isRunnerPid(job.pid);
+      if (runnerOk) {
+        // The runner leads its own process group; its SIGTERM handler also stops the helper group.
+        // (Skipped when the pid was recycled by an unrelated process.)
+        try { process.kill(-job.pid!, "SIGTERM"); } catch { /* already gone */ }
+      }
+      if (job.helperPid !== undefined && isHelperPid(job.helperPid, job)) {
+        // The helper is the leader of its own detached group; stop it even if the runner is dead or
+        // its pid was recycled. The ps check guards against signalling an unrelated recycled pid.
+        try { process.kill(-job.helperPid, "SIGTERM"); } catch {
+          try { process.kill(job.helperPid, "SIGTERM"); } catch { /* already gone */ }
+        }
+      }
+      this.failDeadDependencies(this.listAll());
       return next;
     });
   }

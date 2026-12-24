@@ -1,0 +1,28 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `harness doctor`
+      description: It never prints key values, but it does show local paths. Remove anything private.
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: Operating system, Node version and host (Claude Code or Codex)
+    validations:
+      required: true
