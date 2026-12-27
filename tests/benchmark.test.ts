@@ -21,7 +21,7 @@ describe("benchmark setups", () => {
     expect(cfg.verify).toBeUndefined();
   });
   it("sets Claude Code's limits through the environment", () => {
-    expect(limitEnv(setupById("qwen-cc"), 65536)).toEqual({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32768", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "65536" });
+    expect(limitEnv(setupById("qwen-cc"), 65536)).toEqual({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: "16384", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "65536" });
     expect(limitEnv(setupById("ds-cc"))).toEqual({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32768" });
     expect(limitEnv(setupById("qwen-dsh"))).toEqual({});
   });

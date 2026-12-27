@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
 import { LIMITS, configYaml, limitEnv, setupById } from "./setups.mjs";
 import { ROOT, branchFiles, createScratchRepo, makeBase, removeBase, runHidden } from "./scratch.mjs";
@@ -31,7 +32,8 @@ export function cleanEnv(env) {
 
 /** Tool use, errors and suspicious reads, taken from the helper's event stream. */
 export function readStream(file) {
-  const out = { tools: {}, toolErrors: 0, finalText: "", outside: [], permissionDenials: 0 };
+  const out = { tools: {}, toolErrors: 0, finalText: "", outside: [], permissionDenials: 0, modelCalls: 0, peakContext: 0, compactions: 0 };
+  const calls = new Set();
   if (!existsSync(file)) return out;
   for (const line of readFileSync(file, "utf8").split("\n")) {
     let ev;
@@ -39,6 +41,12 @@ export function readStream(file) {
     if (ev?.type === "result") {
       if (typeof ev.result === "string") out.finalText = ev.result;
       out.permissionDenials += ev.permission_denials?.length ?? 0;
+    }
+    if (ev?.type === "system" && /compact/.test(ev.subtype ?? "")) out.compactions++;
+    if (ev?.type === "assistant" && ev.message) {
+      if (ev.message.id) calls.add(ev.message.id);
+      const u = ev.message.usage ?? {};
+      out.peakContext = Math.max(out.peakContext, (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0));
     }
     const content = Array.isArray(ev?.message?.content) ? ev.message.content : [];
     for (const block of content) {
@@ -51,6 +59,7 @@ export function readStream(file) {
       if (block.type === "tool_result" && block.is_error) out.toolErrors++;
     }
   }
+  out.modelCalls = calls.size;
   return out;
 }
 
@@ -123,7 +132,10 @@ async function main() {
     for (const job of manager.status()) {
       const from = join(repo, ".harness", "jobs", job.id);
       for (const name of ["stream.jsonl", "stderr.log"]) {
-        if (existsSync(join(from, name))) writeFileSync(join(outDir, `${runId(record)}.${job.id}.${name}`), redact(readFileSync(join(from, name), "utf8")));
+        if (!existsSync(join(from, name))) continue;
+        // Word-by-word copies of a message are left out; the whole message follows them anyway.
+        const kept = readFileSync(join(from, name), "utf8").split("\n").filter((l) => !/^\{"type":"(?:stream_event|system","subtype":"thinking_tokens)"/.test(l)).join("\n");
+        writeFileSync(join(outDir, `${runId(record)}.${job.id}.${name}.gz`), gzipSync(redact(kept)));
       }
     }
   } catch (e) {

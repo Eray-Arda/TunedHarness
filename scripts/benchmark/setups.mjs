@@ -15,6 +15,9 @@ export const setupById = (id) => {
   return setup;
 };
 
+/** The small-context arm copies the user's current live settings: 65,536 tokens with 16,384 for output. */
+const outputCap = (contextWindow) => (contextWindow <= 65536 ? 16384 : LIMITS.maxOutputTokens);
+
 /** The profile block for one setup. The qwen4 address comes from the environment, never from the repo. */
 function profile(setup, { qwenUrl, contextWindow }) {
   const native = setup.runtime === "deepseek-harness";
@@ -26,7 +29,7 @@ function profile(setup, { qwenUrl, contextWindow }) {
     ...(qwen ? { backend: "custom", baseUrl: qwenUrl, tokenEnv: "BENCH_QWEN_TOKEN" } : { backend: "opencode-go" }),
     ...(native ? { native: {
       contextWindow: qwen ? contextWindow : 1_000_000,
-      maxOutputTokens: LIMITS.maxOutputTokens,
+      maxOutputTokens: qwen ? outputCap(contextWindow) : LIMITS.maxOutputTokens,
       ...(qwen ? { thinkingFormat: "qwen" } : {}),
     } } : {}),
   };
@@ -54,7 +57,7 @@ export function configYaml(setup, {
 export function limitEnv(setup, contextWindow = LIMITS.qwenContext) {
   if (setup.runtime !== "claude-code") return {};
   return {
-    CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(LIMITS.maxOutputTokens),
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(setup.lane === "qwen" ? outputCap(contextWindow) : LIMITS.maxOutputTokens),
     ...(setup.lane === "qwen" ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextWindow) } : {}),
   };
 }
