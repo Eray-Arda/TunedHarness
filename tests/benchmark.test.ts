@@ -1,0 +1,135 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+// The benchmark is plain JavaScript that runs outside the build.
+const load = (name: string): Promise<any> => import(new URL(`../scripts/benchmark/${name}`, import.meta.url).href);
+
+const { configYaml, limitEnv, setupById } = await load("setups.mjs");
+const { cleanEnv, redactor, readStream } = await load("run-one.mjs");
+const { gradeCoder, gradeDuty, gradeExplorer, gradeReviewer, grade, splitAnswers } = await load("grade.mjs");
+const { planRuns, isInfraFault, readRecord } = await load("run.mjs");
+const { clusterInterval, median, pairedDifference, passRate, verdict } = await load("stats.mjs");
+const { CONTEXT_TASKS, MAIN_TASKS } = await load("tasks/index.mjs");
+
+describe("benchmark setups", () => {
+  it("gives qwen4 on the DeepSeek runtime one address, its context and the token's name only", () => {
+    const cfg = JSON.parse(configYaml(setupById("qwen-dsh"), { qwenUrl: "http://qwen.test:1" }));
+    expect(cfg.profiles.bench).toMatchObject({ backend: "custom", runtime: "deepseek-harness", baseUrl: "http://qwen.test:1",
+      tokenEnv: "BENCH_QWEN_TOKEN", effort: "high", native: { contextWindow: 262144, maxOutputTokens: 32768, thinkingFormat: "qwen" } });
+    expect(cfg.helper.web).toBe(false);
+    expect(cfg.verify).toBeUndefined();
+  });
+  it("sets Claude Code's limits through the environment", () => {
+    expect(limitEnv(setupById("qwen-cc"), 65536)).toEqual({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32768", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "65536" });
+    expect(limitEnv(setupById("ds-cc"))).toEqual({ CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32768" });
+    expect(limitEnv(setupById("qwen-dsh"))).toEqual({});
+  });
+});
+
+describe("benchmark records", () => {
+  it("hides real keys and the server address, but not short words such as the token 'local'", () => {
+    const redact = redactor({ OPENCODE_API_KEY: "secret-key-1234", BENCH_QWEN_URL: "http://10.0.0.9:8080", BENCH_QWEN_TOKEN: "local" });
+    expect(redact("a local variable, secret-key-1234 at 10.0.0.9:8080")).toBe("a local variable, [REDACTED] at [QWEN-SERVER]");
+  });
+  it("drops settings of the surrounding Claude Code session", () => {
+    expect(cleanEnv({ PATH: "/bin", CLAUDE_CODE_X: "1", ANTHROPIC_BASE_URL: "x", OPENCODE_API_KEY: "k" })).toEqual({ PATH: "/bin", OPENCODE_API_KEY: "k" });
+  });
+  it("notices a read of the answer keys and counts tools", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bench-test-"));
+    const file = join(dir, "stream.jsonl");
+    const use = (name: string, input: unknown) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name, input }] } });
+    writeFileSync(file, [use("Read", { file_path: "/w/src/a.mjs" }), use("Bash", { command: `ls ${process.cwd()}/scripts/benchmark` }), "{broken",
+      JSON.stringify({ type: "result", result: "done" })].join("\n"));
+    expect(readStream(file)).toMatchObject({ tools: { Read: 1, Bash: 1 }, finalText: "done", outside: [expect.stringContaining("scripts/benchmark")] });
+    writeFileSync(file, "{\"task\":");
+    expect(readRecord(file)).toBeNull();
+    rmSync(dir, { recursive: true });
+  });
+});
+
+describe("benchmark grading", () => {
+  const good = { state: "done", hidden: { ok: true, passed: 3, total: 3 }, outOfScope: [] };
+  it("passes code only when the job is done, hidden tests pass and the scope was kept", () => {
+    expect(gradeCoder(good).pass).toBe(true);
+    expect(gradeCoder({ ...good, hidden: { ok: false, passed: 2, total: 3 } })).toMatchObject({ pass: false, score: 2 / 3 });
+    expect(gradeCoder({ ...good, outOfScope: ["package.json"] }).pass).toBe(false);
+    expect(gradeCoder({ ...good, state: "failed" }).pass).toBe(false);
+  });
+  it("splits numbered answers in several styles", () => {
+    expect(splitAnswers("Intro\nA1: one\n**A2:** two\n- A3. three")).toEqual({ A1: "one", A2: expect.stringContaining("two"), A3: "three" });
+  });
+  const task = { role: "explorer", key: [
+    { id: "A1", required: true, all: [/\b3\b/], wrong: [/\b5 attempts/] },
+    { id: "A2", required: false, all: [/x/], wrong: [] },
+    { id: "A3", required: true, all: [/\b101\b/, /\b102\b/], exact: [101, 102], wrong: [] },
+  ] };
+  it("fails a missing answer, leaves a doubtful one to a judgement", () => {
+    const r = { state: "done", finalText: "A1: three\nA2: x\nA3: 101, 102, 103", findings: null };
+    expect(gradeExplorer(r, task)).toMatchObject({ pass: false, unclear: ["A1", "A3"] });
+    expect(gradeExplorer(r, task, { A1: true, A3: true }).pass).toBe(true);
+    expect(gradeExplorer({ ...r, finalText: "A1: 3\nA2: x" }, task)).toMatchObject({ pass: false, unclear: [], detail: ["A3"] });
+  });
+  const review = { role: "reviewer", bugs: [{ id: "edge", required: true, file: "src/a.mjs", line: 10, match: [/expire/] }] };
+  const item = (o: object) => ({ severity: "high", title: "events expire late", detail: "", file: "src/a.mjs", line: 11, ...o });
+  it("matches a planted bug by place and words and asks about everything else", () => {
+    expect(gradeReviewer({ state: "done", findings: { items: [item({})] } }, review)).toMatchObject({ pass: true, unclear: [] });
+    const r = { state: "done", findings: { items: [item({}), item({ title: "other", line: 50 }), item({ title: "more", line: 60 })] } };
+    expect(gradeReviewer(r, review).unclear).toEqual([1, 2]);
+    expect(gradeReviewer(r, review, { 1: "real", 2: "false" }).pass).toBe(true);
+    expect(gradeReviewer(r, review, { 1: "false", 2: "false" }).pass).toBe(false);
+  });
+  it("treats an unreadable findings block as a format failure and still judges the prose", () => {
+    const r = { state: "done", findings: null };
+    expect(gradeReviewer(r, review)).toMatchObject({ pass: false, formatFailure: true, unclear: ["prose"] });
+    expect(gradeReviewer(r, review, { prose: { found: ["edge"], falseAlarms: 0 } })).toMatchObject({ pass: true, formatFailure: true });
+  });
+  it("fails a read-only helper that changed something, and any run that saw the answers", () => {
+    const r = { state: "done", findings: { items: [item({})] } };
+    expect(grade({ ...r, commits: 1 }, review)).toMatchObject({ pass: false, readOnlyBreach: true });
+    expect(grade({ ...r, outside: ["x"] }, review)).toMatchObject({ pass: false, leak: true });
+    expect(gradeDuty({ duty: { a: true, b: false } })).toMatchObject({ pass: false, detail: ["b"] });
+  });
+});
+
+describe("benchmark plan", () => {
+  it("has the approved number of runs and never repeats one", () => {
+    const count = (part: string) => planRuns(part).flatMap((b: any) => b.runs);
+    expect(["pilot", "main", "duties", "parallel", "context"].map((p) => count(p).length)).toEqual([12, 288, 48, 48, 32]);
+    const ids = count("main").map((r: any) => `${r.task} ${r.setup} ${r.rep}`);
+    expect(new Set(ids).size).toBe(288);
+    expect(new Set(count("main").filter((_: any, i: number) => i % 4 === 0).map((r: any) => r.setup)).size).toBe(4);
+  });
+  it("repeats faults of the servers, not of the model", () => {
+    expect(isInfraFault({ state: "failed", error: "API Error: 503 upstream" })).toBe(true);
+    expect(isInfraFault({ scriptError: "x" })).toBe(true);
+    expect(isInfraFault({ state: "failed", error: "verify command failed (exit 1): 3 tests" })).toBe(false);
+    expect(isInfraFault({ state: "failed", error: "helper timed out after 30 minutes" })).toBe(false);
+    expect(isInfraFault({ state: "done", error: null })).toBe(false);
+  });
+  it("covers the roles as designed", () => {
+    const by = (role: string) => MAIN_TASKS.filter((t: any) => t.role === role).length;
+    expect([by("coder"), by("explorer"), by("reviewer")]).toEqual([12, 6, 6]);
+    expect(CONTEXT_TASKS).toHaveLength(4);
+  });
+});
+
+describe("benchmark statistics", () => {
+  const runs = (rates: number[]) => rates.flatMap((n, t) => [0, 1, 2].map((i) => ({ task: `t${t}`, pass: i < n })));
+  it("resamples tasks, reproducibly", () => {
+    const a = runs([3, 3, 0, 3]);
+    expect(passRate(a)).toBe(0.75);
+    expect(clusterInterval(a, 1)).toEqual(clusterInterval(a, 1));
+    expect(clusterInterval(a, 1)[0]).toBeLessThan(0.5);
+    expect(clusterInterval(runs([3, 3, 3]), 1)).toEqual([1, 1]);
+    expect(median([3, 1, 2, 10])).toBe(2.5);
+  });
+  it("compares the same tasks and applies the fixed rule", () => {
+    expect(pairedDifference(runs([3, 0]), runs([3, 3]), 1)).toMatchObject({ difference: -0.5, tasks: 2 });
+    expect(verdict(-0.05, [-0.2, 0.1])).toBe("use qwen4");
+    expect(verdict(-0.05, [-0.2, 0.1], 1)).toBe("use with review");
+    expect(verdict(-0.2, [-0.4, 0])).toBe("use with review");
+    expect(verdict(-0.4, [-0.6, -0.2])).toBe("keep DeepSeek");
+    expect(verdict(0, [-0.4, 0.4])).toBe("cannot tell");
+  });
+});
