@@ -3,6 +3,8 @@
 // Run from a checkout after `npm run build`: `node scripts/smoke-native.mjs`.
 // Needs a real OPENCODE_API_KEY and the pinned runtime through HARNESS_DSH_NODE / HARNESS_DSH_BIN
 // or the managed installation under ${HARNESS_HOME:-$HOME/.harness}/native-runtime.
+// To check a custom server instead: --backend custom --base-url URL --model ID [--thinking-format F],
+// with its token in HARNESS_SMOKE_TOKEN (any value for a server that needs none).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -14,6 +16,27 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST = join(ROOT, "dist");
 const RUNNER = join(DIST, "runner.js");
 const keep = process.argv.includes("--keep");
+function option(name) {
+  const at = process.argv.indexOf(`--${name}`);
+  return at < 0 ? undefined : process.argv[at + 1];
+}
+const custom = option("backend") === "custom";
+const tokenName = custom ? "HARNESS_SMOKE_TOKEN" : "OPENCODE_API_KEY";
+const model = option("model") ?? "deepseek-v4.1-flash";
+const thinkingFormat = option("thinking-format");
+const profileYaml = custom
+  ? `    backend: custom
+    baseUrl: ${JSON.stringify(option("base-url") ?? "")}
+    tokenEnv: ${tokenName}
+    model: ${JSON.stringify(model)}
+    native:
+      contextWindow: 262144
+      maxOutputTokens: 32768${thinkingFormat ? `\n      thinkingFormat: ${thinkingFormat}` : ""}`
+  : `    backend: opencode-go
+    model: ${JSON.stringify(model)}
+    native:
+      contextWindow: 1000000
+      maxOutputTokens: 49152`;
 const originalEnv = { ...process.env };
 const secrets = [originalEnv.OPENCODE_API_KEY, originalEnv.DEEPSEEK_API_KEY]
   .filter((value) => typeof value === "string" && value.length > 0)
@@ -118,9 +141,8 @@ try {
   for (const rel of requiredDist) {
     if (!existsSync(join(DIST, rel))) fail(`dist/${rel} is missing; run \`npm run build\` first.`);
   }
-  if (!originalEnv.OPENCODE_API_KEY) {
-    fail("OPENCODE_API_KEY is not set; the live native smoke needs the OpenCode Go key.");
-  }
+  if (!originalEnv[tokenName]) fail(`${tokenName} is not set; the live native smoke needs it.`);
+  if (custom && !option("base-url")) fail("--backend custom needs --base-url.");
 
   const { JobManager } = await import(pathToFileURL(join(DIST, "jobs.js")).href);
   const { listMessages } = await import(pathToFileURL(join(DIST, "messages.js")).href);
@@ -160,11 +182,7 @@ roles:
 profiles:
   go-native:
     runtime: deepseek-harness
-    backend: opencode-go
-    model: deepseek-v4.1-flash
-    native:
-      contextWindow: 1000000
-      maxOutputTokens: 49152
+${profileYaml}
 helper:
   web: false
   timeoutMinutes: 5
