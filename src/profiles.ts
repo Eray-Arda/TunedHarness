@@ -244,6 +244,9 @@ export function buildHelperLaunch(input: {
     env.CLAUDE_CONFIG_DIR = configDir;
     env.ANTHROPIC_AUTH_TOKEN = authToken!;
     env.ANTHROPIC_BASE_URL = baseUrl!; // inherited env beats settings env, so set both
+    // Tool search answers with `tool_reference` blocks that the server must expand. A server that ignores
+    // them leaves the helper without WebFetch and MCP tools, so custom servers get all tools up front.
+    if (profile.backend === "custom") env.ENABLE_TOOL_SEARCH ??= "false";
   }
 
   const disallowedTools = [
