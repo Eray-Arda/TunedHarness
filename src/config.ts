@@ -11,6 +11,12 @@ export type Runtime = (typeof RUNTIMES)[number];
 export const DEFAULT_RUNTIME: Runtime = "claude-code";
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 49_152;
+/** Ways the pinned DeepSeek runtime can ask an OpenAI-compatible server to think. */
+export const THINKING_FORMATS = [
+  "openai", "deepseek", "openrouter", "together", "baseten", "zai", "qwen", "chat-template",
+  "qwen-chat-template", "string-thinking", "ant-ling",
+] as const;
+export type ThinkingFormat = (typeof THINKING_FORMATS)[number];
 export type NotifyEvent = "done" | "failed" | "stalled";
 export const EFFORT_LEVELS = ["high", "max"] as const;
 export type Effort = (typeof EFFORT_LEVELS)[number];
@@ -30,6 +36,8 @@ export interface NativeConfig {
   contextWindow: number;
   /** Native deepseek-harness runtime: max output tokens (default 49,152); must not exceed contextWindow. */
   maxOutputTokens: number;
+  /** Custom servers only: how to switch thinking on. Unset sends no switch and keeps the server's default. */
+  thinkingFormat?: ThinkingFormat;
 }
 
 export interface Profile {
@@ -193,6 +201,7 @@ const nativeConfigSchema = z
   .object({
     contextWindow: z.number().int().positive().optional(),
     maxOutputTokens: z.number().int().positive().optional(),
+    thinkingFormat: z.enum(THINKING_FORMATS).optional(),
   })
   .optional();
 
@@ -237,11 +246,18 @@ const profileSchema = z
         });
       }
     } else {
-      if (p.backend === "anthropic" || p.backend === "custom") {
+      if (p.backend === "anthropic") {
         ctx.addIssue({
           code: "custom",
           path: ["backend"],
           message: `runtime 'deepseek-harness' does not support backend '${p.backend}' yet`,
+        });
+      }
+      if (p.native?.thinkingFormat !== undefined && p.backend !== "custom") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["native", "thinkingFormat"],
+          message: `thinkingFormat is only supported with backend 'custom' (not '${p.backend}')`,
         });
       }
       const contextWindow = p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
@@ -265,6 +281,7 @@ const profileSchema = z
       native: {
         contextWindow: p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
         maxOutputTokens: p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        ...(p.native?.thinkingFormat ? { thinkingFormat: p.native.thinkingFormat } : {}),
       },
     };
   });

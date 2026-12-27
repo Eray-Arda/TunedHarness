@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isReservedMcpEnvName, type Effort, type HarnessConfig, type Profile, serversForRole } from "../config.js";
+import { isReservedMcpEnvName, type Effort, type HarnessConfig, type NativeConfig, type Profile, type ThinkingFormat, serversForRole } from "../config.js";
 import { HarnessError } from "../errors.js";
 import { harnessHome } from "../paths.js";
 import type { HelperLaunch } from "../profiles.js";
@@ -12,6 +12,12 @@ import type { McpCacheProxyConfig } from "../mcp-cache.js";
 export const NATIVE_VERSION = "0.3.0-rc.4";
 const GO_URL = "https://opencode.ai/inference/go/openai/v1";
 const RUNTIME_PROVIDER = "tuned-go";
+const CUSTOM_PROVIDER = "tuned-custom";
+/**
+ * Carries a custom server's token inside the runtime process. Not DEEPSEEK_API_KEY: the bridge redacts
+ * values under provider key names whatever their length, and a keyless server's token may be a plain word.
+ */
+const CUSTOM_TOKEN_ENV = "HARNESS_NATIVE_TOKEN";
 
 export interface NativeLaunchConfig {
   node: string;
@@ -33,7 +39,7 @@ export interface NativeLaunchConfig {
 
 export interface NativeLaunchInput {
   profileName: string;
-  profile: Profile & { native?: { contextWindow?: number; maxOutputTokens?: number } };
+  profile: Profile & { native?: Partial<NativeConfig> };
   role: string;
   worktree: string;
   prompt: string;
@@ -89,8 +95,21 @@ export function resolveNativeInstallation(env: NodeJS.ProcessEnv): { node: strin
 
 export function nativeCredentialName(profile: Profile): string {
   if (profile.backend === "opencode-go") return "OPENCODE_API_KEY";
-  if (String(profile.backend) === "deepseek" && profile.tokenEnv) return profile.tokenEnv;
-  throw new HarnessError("UNSUPPORTED_RUNTIME_PROVIDER", "Native runtime supports opencode-go and deepseek backends.");
+  if ((profile.backend === "deepseek" || profile.backend === "custom") && profile.tokenEnv) return profile.tokenEnv;
+  throw new HarnessError("UNSUPPORTED_RUNTIME_PROVIDER", "Native runtime supports opencode-go, deepseek and custom backends.");
+}
+
+/** Provider id and in-process token variable for each supported backend. */
+function nativeRoute(backend: string): { provider: string; tokenEnv: string } {
+  if (backend === "opencode-go") return { provider: RUNTIME_PROVIDER, tokenEnv: "OPENCODE_API_KEY" };
+  if (backend === "custom") return { provider: CUSTOM_PROVIDER, tokenEnv: CUSTOM_TOKEN_ENV };
+  return { provider: "deepseek-official", tokenEnv: "DEEPSEEK_API_KEY" };
+}
+
+/** A profile's baseUrl is the server root on every runtime; the chat-completions API lives under /v1. */
+export function nativeBaseUrl(baseUrl: string): string {
+  const root = baseUrl.replace(/\/+$/, "");
+  return root.endsWith("/v1") ? root : `${root}/v1`;
 }
 
 const disabledRows = [
@@ -101,9 +120,10 @@ const disabledRows = [
 export function createNativeComposition(config: {
   sessionId: string; model: string; contextWindow: number; maxOutputTokens: number;
   backend: string; toolConfig: string; node: string; serverRows: Record<string, unknown>[];
-  workspace: string; maxTurns?: number;
+  workspace: string; maxTurns?: number; baseUrl?: string; thinkingFormat?: ThinkingFormat;
 }): unknown[] {
   const go = config.backend === "opencode-go";
+  const custom = config.backend === "custom";
   const rows: Record<string, unknown>[] = [{
     id: "tuned-control", name: modulePath("./native-control.js"), config: { maxTurns: config.maxTurns },
   }, {
@@ -126,9 +146,18 @@ export function createNativeComposition(config: {
         reasoningEfforts: { high: "high", max: "max" } }],
     } } },
   });
+  if (custom) rows.push({
+    id: "tuned-custom", name: "@deepseek-ai/dsh-llm-pi-ai",
+    config: { providers: { [CUSTOM_PROVIDER]: {
+      apiKeyEnv: CUSTOM_TOKEN_ENV, api: "openai-completions", baseURL: nativeBaseUrl(config.baseUrl!),
+      ...(config.thinkingFormat ? { compat: { thinkingFormat: config.thinkingFormat } } : {}),
+      models: [{ id: config.model, contextWindow: config.contextWindow, maxTokens: config.maxOutputTokens,
+        reasoningEfforts: { high: "high", max: "max" } }],
+    } } },
+  });
   return [
     ...disabledRows.map(id => ({ id, disabled: true })),
-    ...(go ? [{ id: "llm-deepseek", disabled: true }] : []),
+    ...(go || custom ? [{ id: "llm-deepseek", disabled: true }] : []),
     { id: "sandbox-policy", config: { mode: "read-only", workspaceRoot: config.workspace } },
     { insert: rows },
   ];
@@ -196,8 +225,9 @@ export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
     env.DSH_SYSTEM_PROMPT = input.systemPrompt;
     env.DSH_CONTEXT_WINDOW = String(input.profile.native?.contextWindow ?? 1_000_000);
     env.HARNESS_WORKTREE = input.worktree;
-    env[input.profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : "DEEPSEEK_API_KEY"] = input.env[credential]!;
-    const credentialNames = new Set([credential, "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
+    const route = nativeRoute(input.profile.backend);
+    env[route.tokenEnv] = input.env[credential]!;
+    const credentialNames = new Set([credential, route.tokenEnv, "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
     const serverRows: Record<string, unknown>[] = [];
     for (const [name, server] of Object.entries(servers)) {
       const keys = server.env ?? [];
@@ -239,9 +269,10 @@ export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
     const contextWindow = native?.contextWindow ?? 1_000_000;
     const maxOutputTokens = native?.maxOutputTokens ?? 49_152;
     writePrivate(patch, createNativeComposition({ sessionId, model: input.profile.model, contextWindow, maxOutputTokens,
-      backend: input.profile.backend, toolConfig, node, serverRows, workspace: input.worktree, maxTurns: input.helper.maxTurns }));
+      backend: input.profile.backend, toolConfig, node, serverRows, workspace: input.worktree, maxTurns: input.helper.maxTurns,
+      baseUrl: input.profile.baseUrl, thinkingFormat: native?.thinkingFormat }));
     const launch: NativeLaunchConfig = { node, dshBin, cwd: input.worktree, home: nativeHome, patch, sessionId,
-      resume: input.resumeSessionId !== undefined, provider: input.profile.backend === "opencode-go" ? RUNTIME_PROVIDER : "deepseek-official",
+      resume: input.resumeSessionId !== undefined, provider: route.provider,
       model: input.profile.model, effort: input.effort, maxOutputTokens, maxTurns: input.helper.maxTurns,
       credentialNames: [...credentialNames], readOnly: input.readOnly === true,
       serverNames: [...Object.keys(servers), ...(input.helper.web ? ["tuned_web"] : [])] };

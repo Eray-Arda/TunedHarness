@@ -160,16 +160,42 @@ describe("loadConfig", () => {
     }
   });
 
-  it("rejects unsupported anthropic and custom backends for deepseek-harness runtime", () => {
-    for (const profile of [
-      "{ backend: anthropic, model: m, runtime: deepseek-harness }",
-      "{ backend: custom, model: m, runtime: deepseek-harness, baseUrl: 'https://x.example/api', tokenEnv: MY_TOK }",
-    ]) {
-      write(`roles: {}\nprofiles:\n  p: ${profile}\n`);
+  it("rejects the anthropic backend for deepseek-harness runtime", () => {
+    write("roles: {}\nprofiles:\n  p: { backend: anthropic, model: m, runtime: deepseek-harness }\n");
+    const e = codeOf(() => loadConfig(repo));
+    expect(e.code).toBe("BAD_CONFIG");
+    expect(e.message).toContain("deepseek-harness");
+    expect(e.message).toContain("backend");
+  });
+
+  it("accepts a custom server for deepseek-harness runtime and requires baseUrl and tokenEnv", () => {
+    const custom = (extra: string) =>
+      `roles: {}\nprofiles:\n  p: { backend: custom, model: m, runtime: deepseek-harness${extra} }\n`;
+    write(custom(", baseUrl: 'http://x.example:8080', tokenEnv: MY_TOK"));
+    const p = loadConfig(repo).profiles.p;
+    expect(p.baseUrl).toBe("http://x.example:8080");
+    expect(p.native).toStrictEqual({ contextWindow: 1000000, maxOutputTokens: 49152 });
+    for (const bad of ["", ", baseUrl: 'http://x.example:8080'", ", tokenEnv: MY_TOK"]) {
+      write(custom(bad));
       const e = codeOf(() => loadConfig(repo));
-      expect(e.code).toBe("BAD_CONFIG");
-      expect(e.message).toContain("deepseek-harness");
-      expect(e.message).toContain("backend");
+      expect(e.code, bad).toBe("BAD_CONFIG");
+      expect(e.message).toContain("baseUrl and tokenEnv");
+    }
+  });
+
+  it("accepts a known native.thinkingFormat only for custom servers", () => {
+    const profile = (backend: string, format: string) =>
+      `roles: {}\nprofiles:\n  p: { ${backend}, model: m, runtime: deepseek-harness, native: { thinkingFormat: ${format} } }\n`;
+    const custom = "backend: custom, baseUrl: 'http://x.example', tokenEnv: MY_TOK";
+    write(profile(custom, "qwen"));
+    expect(loadConfig(repo).profiles.p.native?.thinkingFormat).toBe("qwen");
+    write(profile(custom, "bogus"));
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    for (const backend of ["backend: opencode-go", "backend: deepseek, tokenEnv: DEEPSEEK_API_KEY"]) {
+      write(profile(backend, "qwen"));
+      const e = codeOf(() => loadConfig(repo));
+      expect(e.code, backend).toBe("BAD_CONFIG");
+      expect(e.message).toContain("thinkingFormat");
     }
   });
 
