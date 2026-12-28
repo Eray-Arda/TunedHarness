@@ -8,7 +8,7 @@ const load = (name: string): Promise<any> => import(new URL(`../scripts/benchmar
 const { configYaml, limitEnv, setupById } = await load("setups.mjs");
 const { cleanEnv, redactor, readStream } = await load("run-one.mjs");
 const { gradeCoder, gradeDuty, gradeExplorer, gradeReviewer, grade, splitAnswers } = await load("grade.mjs");
-const { planRuns, isInfraFault, readRecord } = await load("run.mjs");
+const { faultCounter, planRuns, isInfraFault, readRecord } = await load("run.mjs");
 const { clusterInterval, median, pairedDifference, passRate, verdict } = await load("stats.mjs");
 const { CONTEXT_TASKS, MAIN_TASKS } = await load("tasks/index.mjs");
 
@@ -106,6 +106,18 @@ describe("benchmark plan", () => {
     expect(isInfraFault({ state: "failed", error: "verify command failed (exit 1): 3 tests" })).toBe(false);
     expect(isInfraFault({ state: "failed", error: "helper timed out after 30 minutes" })).toBe(false);
     expect(isInfraFault({ state: "done", error: null })).toBe(false);
+  });
+  it("recognises an unreachable server on the DeepSeek runtime, but not a job that got going", () => {
+    const bare = { state: "failed", error: "helper reported an error\nresult [error]", tokens: null, finalText: "", tools: {} };
+    expect(isInfraFault(bare)).toBe(true);
+    expect(isInfraFault({ ...bare, tools: { read: 2 } })).toBe(false);
+    expect(isInfraFault({ state: "failed", error: "helper stalled: no output for 15 minutes", serverDown: true })).toBe(true);
+    expect(isInfraFault({ state: "failed", error: "helper stalled: no output for 15 minutes" })).toBe(false);
+  });
+  it("stops one lane's outage even while the other lane succeeds", () => {
+    const faults = faultCounter(3);
+    for (let i = 0; i < 3; i++) { faults.note("qwen", true); faults.note("deepseek", false); }
+    expect([faults.stop("qwen"), faults.stop("deepseek")]).toEqual([true, false]);
   });
   it("covers the roles as designed", () => {
     const by = (role: string) => MAIN_TASKS.filter((t: any) => t.role === role).length;

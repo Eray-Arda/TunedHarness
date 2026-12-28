@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Runs one part of the benchmark: pilot, main, duties, parallel or context. Can be stopped and started again.
-//   BENCH_QWEN_URL=http://host:port node scripts/benchmark/run.mjs --part pilot --out DIR [--dry]
+//   BENCH_QWEN_URL=http://host:port node scripts/benchmark/run.mjs --part pilot --out DIR [--reps N] [--dry]
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runId } from "./run-one.mjs";
@@ -24,10 +24,10 @@ function grid(tasks, setups, reps, extra = {}) {
   return out;
 }
 /** Batches run one after another; `width` is the number of jobs at once in each lane. */
-export function planRuns(part) {
+export function planRuns(part, reps = 3) {
   const ids = (list) => list.map((t) => t.id);
   if (part === "pilot") return [{ width: 1, runs: grid(PILOT, SETUPS, 1, { tag: "pilot" }) }];
-  if (part === "main") return [{ width: 1, runs: grid(ids(MAIN_TASKS), SETUPS, 3) }];
+  if (part === "main") return [{ width: 1, runs: grid(ids(MAIN_TASKS), SETUPS, reps) }];
   if (part === "duties") return [{ width: 1, runs: grid(ids(DUTY_TASKS), SETUPS, 2) }];
   if (part === "parallel") return [1, 2, 4].flatMap((n) => QWEN.map((s) => ({ width: n, runs: grid(PARALLEL_TASKS, [s], 2, { tag: `p${n}` }) })));
   if (part === "context") return [{ width: 1, runs: [65536, 262144].flatMap((c) => grid(ids(CONTEXT_TASKS), QWEN, 2, { tag: `c${c / 1024}k`, context: c })) }];
@@ -38,12 +38,25 @@ export function planRuns(part) {
 export function isInfraFault(record) {
   if (record.scriptError) return true;
   if (record.state !== "failed") return false;
+  if (record.serverDown) return true;
+  // The DeepSeek runtime reports an unreachable server as a bare error, before the model has said or done anything.
+  if (/^helper reported an error\s*(?:result \[error\]\s*)?$/.test(record.error ?? "") && !record.tokens && !record.finalText && !Object.keys(record.tools ?? {}).length) return true;
   return /\b(?:502|503|504|529)\b|overloaded|rate.?limit|\b429\b|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|fetch failed|socket hang up|connection error|unable to connect|MISSING_TOKEN|quota|insufficient/i.test(record.error ?? "");
 }
 
 /** A half-written or unreadable record counts as not run. */
 export function readRecord(file) {
   try { const r = JSON.parse(readFileSync(file, "utf8")); return r.endedAt ? r : null; } catch { return null; }
+}
+
+async function qwenAnswers() {
+  try { return (await fetch(`${process.env.BENCH_QWEN_URL}/v1/models`, { signal: AbortSignal.timeout(10_000) })).status < 500; } catch { return false; }
+}
+
+/** Counts faults per lane, so that one server's successes do not hide the other's outage. */
+export function faultCounter(limit = 6) {
+  const inRow = {};
+  return { note(lane, fault) { inRow[lane] = fault ? (inRow[lane] ?? 0) + 1 : 0; }, stop: (lane) => (inRow[lane] ?? 0) >= limit };
 }
 
 function runChild(run, out, commit) {
@@ -57,7 +70,7 @@ function runChild(run, out, commit) {
 
 async function main() {
   const arg = (name) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? undefined : process.argv[i + 1]; };
-  const batches = planRuns(arg("part"));
+  const batches = planRuns(arg("part"), Number(arg("reps") ?? 3));
   const out = arg("out");
   const total = batches.reduce((n, b) => n + b.runs.length, 0);
   if (process.argv.includes("--dry")) { console.log(total); return; }
@@ -65,7 +78,17 @@ async function main() {
   mkdirSync(out, { recursive: true });
   const commit = git(ROOT, ["rev-parse", "--short", "HEAD"]).trim();
   const log = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); appendFileSync(join(out, "progress.log"), l + "\n"); };
-  let done = 0, faultsInRow = 0;
+  let done = 0;
+  const faults = faultCounter();
+  let waiting = null;
+  const untilQwenAnswers = () => waiting ??= (async () => {
+    if (!(await qwenAnswers())) {
+      log("WAITING: the qwen4 server does not answer");
+      while (!(await qwenAnswers())) await new Promise((r) => setTimeout(r, 60_000));
+      log("the qwen4 server answers again");
+    }
+    waiting = null;
+  })();
   const one = async (run) => {
     const file = join(out, `${runId(run)}.json`);
     let record = readRecord(file);
@@ -76,10 +99,15 @@ async function main() {
         renameSync(file, file.replace(/json$/, `infra${i}.json`));
         await new Promise((r) => setTimeout(r, 30_000));
       }
+      if (run.lane === "qwen") await untilQwenAnswers();
       await runChild(run, out, commit);
       record = readRecord(file);
+      if (run.lane === "qwen" && record?.state === "failed" && !(await qwenAnswers())) {
+        record.serverDown = true;
+        writeFileSync(file, JSON.stringify(record));
+      }
       if (!record) { log(`NO RECORD ${runId(run)}`); break; }
-      faultsInRow = isInfraFault(record) ? faultsInRow + 1 : 0;
+      faults.note(run.lane, isInfraFault(record));
     }
     done++;
     const secs = record?.wallMs ? Math.round(record.wallMs / 1000) : "?";
@@ -90,7 +118,7 @@ async function main() {
       const queue = runs.filter((r) => r.lane === lane);
       return Array.from({ length: width }, async () => {
         for (let run; (run = queue.shift());) {
-          if (faultsInRow >= 6) { log("STOPPED: six infrastructure faults in a row"); process.exitCode = 3; return; }
+          if (faults.stop(lane)) { log(`STOPPED ${lane}: six infrastructure faults in a row`); process.exitCode = 3; return; }
           await one(run);
         }
       });
