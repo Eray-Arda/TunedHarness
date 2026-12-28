@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs one part of the benchmark: pilot, main, duties, parallel or context. Can be stopped and started again.
-//   BENCH_QWEN_URL=http://host:port node scripts/benchmark/run.mjs --part pilot --out DIR [--reps N] [--dry]
+//   BENCH_QWEN_URL=http://host:port node scripts/benchmark/run.mjs --part pilot --out DIR [--reps N] [--widths 1,4] [--tasks N] [--until EPOCH] [--dry]
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -24,13 +24,13 @@ function grid(tasks, setups, reps, extra = {}) {
   return out;
 }
 /** Batches run one after another; `width` is the number of jobs at once in each lane. */
-export function planRuns(part, reps = 3) {
+export function planRuns(part, { reps, widths = [1, 2, 4], tasks = CONTEXT_TASKS.length } = {}) {
   const ids = (list) => list.map((t) => t.id);
   if (part === "pilot") return [{ width: 1, runs: grid(PILOT, SETUPS, 1, { tag: "pilot" }) }];
-  if (part === "main") return [{ width: 1, runs: grid(ids(MAIN_TASKS), SETUPS, reps) }];
-  if (part === "duties") return [{ width: 1, runs: grid(ids(DUTY_TASKS), SETUPS, 2) }];
-  if (part === "parallel") return [1, 2, 4].flatMap((n) => QWEN.map((s) => ({ width: n, runs: grid(PARALLEL_TASKS, [s], 2, { tag: `p${n}` }) })));
-  if (part === "context") return [{ width: 1, runs: [65536, 262144].flatMap((c) => grid(ids(CONTEXT_TASKS), QWEN, 2, { tag: `c${c / 1024}k`, context: c })) }];
+  if (part === "main") return [{ width: 1, runs: grid(ids(MAIN_TASKS), SETUPS, reps ?? 3) }];
+  if (part === "duties") return [{ width: 1, runs: grid(ids(DUTY_TASKS), SETUPS, reps ?? 2) }];
+  if (part === "parallel") return widths.flatMap((n) => QWEN.map((s) => ({ width: n, runs: grid(PARALLEL_TASKS, [s], reps ?? 2, { tag: `p${n}` }) })));
+  if (part === "context") return [{ width: 1, runs: [65536, 262144].flatMap((c) => grid(ids(CONTEXT_TASKS).slice(0, tasks), QWEN, reps ?? 2, { tag: `c${c / 1024}k`, context: c })) }];
   throw new Error(`unknown part '${part}'`);
 }
 
@@ -70,7 +70,10 @@ function runChild(run, out, commit) {
 
 async function main() {
   const arg = (name) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? undefined : process.argv[i + 1]; };
-  const batches = planRuns(arg("part"), Number(arg("reps") ?? 3));
+  const batches = planRuns(arg("part"), {
+    reps: arg("reps") && Number(arg("reps")), widths: arg("widths")?.split(",").map(Number), tasks: arg("tasks") && Number(arg("tasks")) });
+  // No run starts after this time (seconds since 1970); one already started is finished, so that slow runs are not dropped.
+  const until = Number(arg("until") ?? Infinity) * 1000;
   const out = arg("out");
   const total = batches.reduce((n, b) => n + b.runs.length, 0);
   if (process.argv.includes("--dry")) { console.log(total); return; }
@@ -118,6 +121,7 @@ async function main() {
       const queue = runs.filter((r) => r.lane === lane);
       return Array.from({ length: width }, async () => {
         for (let run; (run = queue.shift());) {
+          if (Date.now() >= until) { log(`TIME UP: ${queue.length + 1} ${lane} runs not started`); queue.length = 0; return; }
           if (faults.stop(lane)) { log(`STOPPED ${lane}: six infrastructure faults in a row`); process.exitCode = 3; return; }
           await one(run);
         }
