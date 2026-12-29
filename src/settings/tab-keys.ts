@@ -1,5 +1,5 @@
 import { isReservedMcpEnvName } from "../config.js";
-import { displayWidth, truncate, wrap } from "../text.js";
+import { displayWidth, padRight, truncate, wrap } from "../text.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
 import { cleanSecret, editSecret, maskedLine, type TextField } from "./fields.js";
@@ -36,6 +36,11 @@ export interface KeysState {
   notice?: string;
   /** Error in the form area: an empty value, or a failed save. */
   error?: string;
+  /**
+   * The action whose effect was emitted last. A failed save reopens the form; a failed delete or
+   * import stays on the list and shows its message as the notice.
+   */
+  sent?: "save" | "delete" | "import";
 }
 
 function span(text: string, style?: Style): Span {
@@ -100,7 +105,10 @@ function reservedReason(name: string): string {
 // ---------------------------------------------------------------------------
 
 function reduceList(state: KeysState, key: Key, rows: KeyRow[]): { state: KeysState; effects: Effect[] } {
-  const base: KeysState = state.notice !== undefined ? { ...state, notice: undefined } : state;
+  // Any list key answers the notice and retires the memory of the last emitted action.
+  const base: KeysState = state.notice !== undefined || state.sent !== undefined
+    ? { ...state, notice: undefined, sent: undefined }
+    : state;
   if (key.name === "up" || key.name === "down") {
     if (rows.length === 0) return { state: base, effects: [] };
     const cursor = clamp(state.cursor + (key.name === "up" ? -1 : 1), 0, rows.length - 1);
@@ -165,16 +173,22 @@ function reduceForm(state: KeysState, key: Key): { state: KeysState; effects: Ef
     };
     // The typed text leaves the state as soon as the save is emitted. The target stays, so a
     // failed save can reopen the form for the same key; the value may have to be typed again.
-    return { state: { ...state, screen: "list", input: { text: "" }, error: undefined }, effects: [effect] };
+    return {
+      state: { ...state, screen: "list", input: { text: "" }, error: undefined, sent: "save" },
+      effects: [effect],
+    };
   }
   if (key.name === "escape") {
-    return { state: { ...state, screen: "list", input: { text: "" }, error: undefined }, effects: [] };
+    return {
+      state: { ...state, screen: "list", input: { text: "" }, error: undefined, sent: undefined },
+      effects: [],
+    };
   }
   return { state, effects: [] };
 }
 
 function reduceQuestion(state: KeysState, key: Key): { state: KeysState; effects: Effect[] } {
-  const back: KeysState = { ...state, screen: "list", asking: undefined };
+  const back: KeysState = { ...state, screen: "list", asking: undefined, sent: undefined };
   const target = state.target;
   if (key.name === "char" && (key.ch === "y" || key.ch === "Y")) {
     if (target === undefined) return { state: back, effects: [] };
@@ -193,7 +207,7 @@ function reduceQuestion(state: KeysState, key: Key): { state: KeysState; effects
         destination: target.destination,
         done: `Deleted ${keyLabel(target)}`,
       };
-    return { state: back, effects: [effect] };
+    return { state: { ...back, sent: state.asking === "import" ? "import" : "delete" }, effects: [effect] };
   }
   if ((key.name === "char" && (key.ch === "n" || key.ch === "N")) || key.name === "escape") {
     return { state: back, effects: [] };
@@ -252,19 +266,24 @@ function listLines(state: KeysState, data: SettingsData, width: number, height: 
       ? markerW + gap + kindW + gap + stateW
       : markerW + gap + stateW;
   const nameBudget = Math.max(1, width - fixed);
+  // Every column is padded to its width by display columns, so the state column starts at the
+  // same column in every row, wide characters included. The name column never exceeds the budget.
+  const nameCol = Math.min(nameW, nameBudget);
 
   shown.forEach((row, i) => {
     const focused = start + i === cursor;
+    const name = padRight(truncate(safeText(row.name), nameCol), nameCol);
     const line: Line = [
       span(focused ? "▸ " : "  ", focused ? "accent" : undefined),
-      span(truncate(safeText(row.name), nameBudget), focused ? "bold" : undefined),
+      span(name, focused ? "bold" : undefined),
     ];
     if (layout !== "nameState") {
-      line.push(span("  "), span(row.kind === "model" ? "model" : "MCP", "dim"));
+      const kind = row.kind === "model" ? "model" : "MCP";
+      line.push(span("  "), span(padRight(kind, kindW), "dim"));
     }
     if (layout === "full") {
       const purpose = purposeLabel(row);
-      line.push(span("  "), span(purpose === "" ? "—" : safeText(purpose), "dim"));
+      line.push(span("  "), span(padRight(purpose === "" ? "—" : safeText(purpose), purposeW), "dim"));
     }
     line.push(span("  "), span(stateTexts[i]!, stateStyle(row)));
     lines.push(line);
@@ -364,8 +383,9 @@ export const keysTab: Tab<KeysState> = {
     }
     const rows = orderedKeys(data);
     const row: KeyRow | undefined = rows[clamp(state.cursor, 0, Math.max(0, rows.length - 1))];
-    const parts: string[] = ["k set key"];
-    // `d` and `i` only when they apply to the selected row.
+    // With no rows there is nothing to set; `d` and `i` only when they apply to the selected row.
+    const parts: string[] = [];
+    if (row !== undefined) parts.push("k set key");
     if (row !== undefined && row.state === "saved") parts.push("d delete");
     if (row !== undefined && row.state === "env") parts.push("i import");
     parts.push("tab next tab", "esc quit");
@@ -381,10 +401,15 @@ export const keysTab: Tab<KeysState> = {
   },
 
   /**
-   * A failed effect: the typed value was already dropped when the save was emitted, so the form
-   * reopens empty with the message in the form area; the value may have to be typed again.
+   * A failed effect. Only a failed save reopens the form: the typed value was already dropped when
+   * the save was emitted, so the form reopens empty with the message in the form area and the value
+   * may have to be typed again. A failed delete or import stays on the list, with the message as
+   * the notice.
    */
   failed(state: KeysState, message: string, _data: SettingsData): KeysState {
-    return { ...state, screen: "form", input: { text: "" }, notice: undefined, error: message };
+    if (state.sent === "save") {
+      return { ...state, screen: "form", input: { text: "" }, notice: undefined, error: message };
+    }
+    return { ...state, screen: "list", asking: undefined, notice: message };
   },
 };

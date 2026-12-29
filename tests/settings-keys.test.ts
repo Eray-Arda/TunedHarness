@@ -188,6 +188,49 @@ describe("setting a key", () => {
     expect(cleared.input.text).toBe("");
     expect(JSON.stringify(cleared)).not.toContain("xyzzy");
   });
+
+  it("a failed delete or import stays on the list with the message, only a save reopens the form", () => {
+    const data = makeData();
+    // Failed save: the form reopens empty with the message (covered above); here the other two.
+    // Failed delete: the list stays, and the message shows as the notice.
+    let state = keysTab.init(data);
+    state = keysTab.reduce(state, ch("d"), data).state;
+    const delEmitted = keysTab.reduce(state, ch("y"), data);
+    expect(delEmitted.effects).toHaveLength(1);
+    expect(delEmitted.effects[0]!.type).toBe("deleteKey");
+    const failedDelete = keysTab.failed!(delEmitted.state, "the disk is full", data);
+    expect(failedDelete.screen).toBe("list");
+    expect(failedDelete.notice).toBe("the disk is full");
+    expect(tabText(failedDelete, data, 100, 24)).toContain("the disk is full");
+    // Failed import: the same.
+    let importState = keysTab.reduce(keysTab.init(data), down, data).state; // BRAVE_API_KEY, env
+    importState = keysTab.reduce(importState, ch("i"), data).state;
+    const impEmitted = keysTab.reduce(importState, ch("y"), data);
+    expect(impEmitted.effects).toHaveLength(1);
+    expect(impEmitted.effects[0]!.type).toBe("importKey");
+    const failedImport = keysTab.failed!(impEmitted.state, "the disk is full", data);
+    expect(failedImport.screen).toBe("list");
+    expect(failedImport.notice).toBe("the disk is full");
+    expect(tabText(failedImport, data, 100, 24)).toContain("the disk is full");
+    // A failed save is the only one that reopens the form.
+    let saveState = keysTab.init(data);
+    saveState = keysTab.reduce(saveState, ch("k"), data).state;
+    saveState = keysTab.reduce(saveState, ch("t"), data).state;
+    const saveEmitted = keysTab.reduce(saveState, enter, data);
+    expect(saveEmitted.effects[0]!.type).toBe("saveKey");
+    const failedSave = keysTab.failed!(saveEmitted.state, "the disk is full", data);
+    expect(failedSave.screen).toBe("form");
+    expect(failedSave.input.text).toBe("");
+    expect(failedSave.notice).toBeUndefined();
+    // Escaping the reopened form retires the failed action: a later failure then shows as a
+    // notice on the list, not as a form.
+    const left = keysTab.reduce(failedSave, escape, data);
+    expect(left.state.screen).toBe("list");
+    expect(left.state.sent).toBeUndefined();
+    const failedAgain = keysTab.failed!(left.state, "another failure", data);
+    expect(failedAgain.screen).toBe("list");
+    expect(failedAgain.notice).toBe("another failure");
+  });
 });
 
 describe("deleting and importing", () => {
@@ -312,6 +355,30 @@ describe("selection, refresh and layout", () => {
     expect(keysTab.reduce(state, up, data).state.cursor).toBe(0);
   });
 
+  it("aligns the state column across rows of different lengths, including a wide character", () => {
+    const data = makeData({
+      keys: [
+        { kind: "model", name: "A", destination: "opencode-go", usedBy: ["m1"], state: "saved" },
+        { kind: "mcp", name: "BBBBBBBBBB", usedBy: ["brave-server"], state: "env" },
+        // A wide character in the name: 本地KEY is 5 characters but 7 display columns.
+        { kind: "model", name: "本地KEY", destination: "http://h:8080", usedBy: ["m2"], state: "missing" },
+      ],
+    });
+    const states = ["saved", "from environment", "missing"];
+    const width = 100;
+    const lines = keysTab.view(keysTab.init(data), data, { width, height: 24 })
+      .map((l) => renderLine(l, width, false));
+    expect(lines.length).toBe(3);
+    // The state label starts at the same display column in every row.
+    const starts = lines.map((line, i) => {
+      const idx = line.indexOf(states[i]!);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      return displayWidth(line.slice(0, idx));
+    });
+    expect(new Set(starts).size).toBe(1);
+    expect(starts[0]).toBe(35); // marker 2 + name 10 + gap 2 + kind 5 + gap 2 + purpose 12 + gap 2
+  });
+
   it("lists hints longest first, with d and i only when they apply", () => {
     const data = makeData();
     const state = keysTab.init(data); // the saved row
@@ -330,6 +397,11 @@ describe("selection, refresh and layout", () => {
     expect(keysTab.hints(form, data)[0]).toContain("enter save");
     const question = keysTab.reduce(keysTab.init(data), ch("d"), data).state;
     expect(keysTab.hints(question, data)[0]).toContain("y delete");
+    // With no rows there is nothing to set: the hint must not offer "k set key".
+    const emptyData = makeData({ keys: [] });
+    const emptyHints = keysTab.hints(keysTab.init(emptyData), emptyData);
+    expect(emptyHints.join(" ")).not.toContain("k set key");
+    expect(emptyHints[0]).toBe("tab next tab  esc quit");
   });
 });
 
@@ -467,8 +539,10 @@ describe("the keys tab in the real app", () => {
     });
     active.push({ input, promise });
     await sleep(20);
-    // The model key row is selected first: open the masked input, type a value, save.
-    const secret = "s3cr3t-value";
+    // The model key row is selected first: open the masked input, type a value, save. The secret
+    // has no part that could appear in the UI text (an earlier "s3cr3t-value" ended in "alue",
+    // which the form's "Value:" label also contains), so the checks below are free of false hits.
+    const secret = "s3cr3t-Qx7Zq9";
     input.emitData("k");
     input.emitData(secret);
     input.emitData("\r");
