@@ -210,7 +210,9 @@ describe("a damaged key store with a working config", () => {
     for (const active of ["models", "keys"] as const) {
       const text = frame(initialShell(data, active), data, 100, 20);
       expect(text).toContain("/home/secrets.env: cannot be read");
-      expect(text).toContain("coming in a later step");
+      // The tab itself still shows below the error, not a screen that blocks it.
+      expect(text).not.toContain("harness init");
+      expect(text.split("\n").slice(3).filter((l) => l.trim() !== "").length).toBeGreaterThan(2);
     }
     // The MCP tab shows the error above its server list too.
     const mcpText = frame(initialShell(data, "mcp"), data, 100, 20);
