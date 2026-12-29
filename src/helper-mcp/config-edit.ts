@@ -1,8 +1,14 @@
-import { chmodSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-import { join } from "node:path";
-import { isMap, parseDocument, type Document } from "yaml";
+import { isMap } from "yaml";
 import { parseConfig, type McpCacheConfig } from "../config.js";
+import {
+  configFile,
+  docRaw,
+  lockFileFor,
+  parseYamlDoc,
+  readConfigText,
+  writeAtomic,
+  type ParsedDoc,
+} from "../config-editor.js";
 import { HarnessError } from "../errors.js";
 import { withLockSync } from "../lock.js";
 import { readSharedProfiles } from "../shared-models.js";
@@ -15,8 +21,6 @@ export type ServerEntry = {
   /** `true`/`false` or a full cache config, as accepted in `.harness/config.yaml`. */
   cache?: McpCacheConfig | boolean;
 };
-
-type ParsedDoc = Document.Parsed;
 
 const SERVER_NAME = /^[a-z0-9][a-z0-9_-]*$/;
 const UNSAFE_SERVER_NAMES = new Set(["__proto__", "prototype", "constructor"]);
@@ -54,40 +58,8 @@ function hasServer(doc: ParsedDoc, raw: unknown, name: string): boolean {
   return doc.getIn(["helper", "mcpServers", name], true) !== undefined;
 }
 
-function configFile(repoRoot: string): string {
-  return join(repoRoot, ".harness", "config.yaml");
-}
-
 function lockFile(repoRoot: string): string {
-  return join(repoRoot, ".harness", "config.yaml.lock");
-}
-
-function readConfigText(repoRoot: string): { file: string; text: string } {
-  const file = configFile(repoRoot);
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    throw new HarnessError("NO_CONFIG", `No config at ${file}. Run \`harness init\` to create one.`);
-  }
-  return { file, text };
-}
-
-function parseYamlDoc(text: string, file: string): ParsedDoc {
-  let doc: ParsedDoc;
-  try {
-    doc = parseDocument(text);
-  } catch (e) {
-    throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${(e as Error).message}`);
-  }
-  if (doc.errors.length > 0) {
-    throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${doc.errors[0]!.message}`);
-  }
-  return doc;
-}
-
-function docRaw(doc: ParsedDoc): unknown {
-  return doc.contents === null ? null : doc.toJS();
+  return lockFileFor(configFile(repoRoot));
 }
 
 function rawServers(raw: unknown): Record<string, ServerEntry> {
@@ -124,28 +96,6 @@ function pruneEmptyBlockMap(doc: ParsedDoc, path: string[]): void {
   const node = doc.getIn(path, true);
   if (!isMap(node) || node.flow || node.items.length > 0) return;
   doc.deleteIn(path);
-}
-
-function writeAtomic(file: string, text: string): void {
-  let mode: number | undefined;
-  try {
-    mode = statSync(file).mode & 0o777;
-  } catch {
-    mode = undefined;
-  }
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, text, mode === undefined ? undefined : { mode });
-    if (mode !== undefined) chmodSync(tmp, mode);
-    renameSync(tmp, file);
-  } catch (e) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      /* ignore cleanup failure */
-    }
-    throw e;
-  }
 }
 
 /** Configured helper MCP servers in file order, read from `.harness/config.yaml`. */
