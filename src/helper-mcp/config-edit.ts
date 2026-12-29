@@ -5,6 +5,7 @@ import { isMap, parseDocument, type Document } from "yaml";
 import { parseConfig, type McpCacheConfig } from "../config.js";
 import { HarnessError } from "../errors.js";
 import { withLockSync } from "../lock.js";
+import { readSharedProfiles } from "../shared-models.js";
 
 export type ServerEntry = {
   command: string;
@@ -152,7 +153,8 @@ export function listServers(repoRoot: string): { name: string; entry: ServerEntr
   const { file, text } = readConfigText(repoRoot);
   const doc = parseYamlDoc(text, file);
   const raw = docRaw(doc);
-  parseConfig(raw ?? {}, file);
+  // Roles may name shared models, so validate against the merged profile set.
+  parseConfig(raw ?? {}, file, readSharedProfiles());
   return Object.entries(rawServers(raw)).map(([name, entry]) => ({ name, entry }));
 }
 
@@ -170,7 +172,9 @@ export function upsertServer(
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
-    parseConfig(raw ?? {}, file);
+    // Roles may name shared models, so validate against the merged profile set.
+    const shared = readSharedProfiles();
+    parseConfig(raw ?? {}, file, shared);
     if (hasServer(doc, raw, name)) {
       // Existing entries are addressed by exact YAML mapping key, so any legacy name may be replaced.
       if (!opts.replace) {
@@ -187,7 +191,7 @@ export function upsertServer(
       (doc as unknown as { contents: null }).contents = null;
     }
     doc.setIn(["helper", "mcpServers", name], doc.createNode(cleanEntry(entry)));
-    parseConfig(docRaw(doc) ?? {}, file);
+    parseConfig(docRaw(doc) ?? {}, file, shared);
     writeAtomic(file, doc.toString());
   });
 }
@@ -198,7 +202,9 @@ export function removeServer(repoRoot: string, name: string): void {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
-    parseConfig(raw ?? {}, file);
+    // Roles may name shared models, so validate against the merged profile set.
+    const shared = readSharedProfiles();
+    parseConfig(raw ?? {}, file, shared);
     if (!hasServer(doc, raw, name)) {
       assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
@@ -206,7 +212,7 @@ export function removeServer(repoRoot: string, name: string): void {
     doc.deleteIn(["helper", "mcpServers", name]);
     pruneEmptyBlockMap(doc, ["helper", "mcpServers"]);
     pruneEmptyBlockMap(doc, ["helper"]);
-    parseConfig(docRaw(doc) ?? {}, file);
+    parseConfig(docRaw(doc) ?? {}, file, shared);
     writeAtomic(file, doc.toString());
   });
 }
@@ -217,7 +223,9 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
     const raw = docRaw(doc);
-    parseConfig(raw ?? {}, file);
+    // Roles may name shared models, so validate against the merged profile set.
+    const shared = readSharedProfiles();
+    parseConfig(raw ?? {}, file, shared);
     const servers = rawServers(raw);
     if (!hasServer(doc, raw, name)) {
       assertServerName(name);
@@ -231,7 +239,7 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
       if (current !== undefined && JSON.stringify(current) === JSON.stringify(roles)) return;
       doc.setIn(["helper", "mcpServers", name, "roles"], doc.createNode([...roles]));
     }
-    parseConfig(docRaw(doc) ?? {}, file);
+    parseConfig(docRaw(doc) ?? {}, file, shared);
     writeAtomic(file, doc.toString());
   });
 }
