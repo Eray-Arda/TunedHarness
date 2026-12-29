@@ -76,6 +76,13 @@ function frame(state: ShellState, data: SettingsData, width: number, height: num
     .join("\n");
 }
 
+/** The kind of the MCP tab's console screen, typed for the assertions. */
+function mcpScreenKind(state: ShellState): string {
+  const tabState = state.tabStates.mcp;
+  expect(tabState !== undefined).toBe(true);
+  return (tabState as { console: { screen: { kind: string } } }).console.screen.kind;
+}
+
 describe("tab switching on list screens", () => {
   it("switches tabs with tab, shift-tab and 1 to 5 on list screens", () => {
     const data = makeData();
@@ -103,7 +110,7 @@ describe("tab switching on list screens", () => {
     let state = initialShell(data, "mcp");
     // 'a' opens the add wizard, which is busy.
     state = reduceShell(state, ch("a"), data).state;
-    expect(state.tabStates.mcp !== undefined).toBe(true);
+    expect(mcpScreenKind(state)).toBe("wizard");
 
     const afterTab = reduceShell(state, tab, data);
     expect(afterTab.state.active).toBe("mcp");
@@ -122,17 +129,14 @@ describe("quitting", () => {
     // Drive the MCP tab into its key-entry screen and type a secret.
     let state = initialShell(data, "mcp");
     state = reduceShell(state, ch("k"), data).state; // key pick
+    expect(mcpScreenKind(state)).toBe("key");
     state = reduceShell(state, enter, data).state; // input phase
     for (const c of "s3cr3t") state = reduceShell(state, ch(c), data).state;
-    const screen = state.tabStates.mcp;
-    expect(screen !== undefined).toBe(true);
 
     const r = reduceShell(state, ctrlC, data);
-    expect(r.effects).toEqual([{ type: "quit" } });
-    const cleared = r.state.tabStates.mcp;
-    expect(cleared !== undefined).toBe(true);
+    expect(r.effects).toEqual([{ type: "quit" }]);
     // The typed secret is gone from the cleared state.
-    expect(JSON.stringify(cleared)).not.toContain("s3cr3t");
+    expect(JSON.stringify(r.state)).not.toContain("s3cr3t");
   });
 });
 
@@ -167,6 +171,8 @@ describe("outside a harness repo and with an invalid config", () => {
     let state = initialShell(data, "mcp");
     expect(reduceShell(state, ch("a"), data).state.active).toBe("mcp");
     expect(reduceShell(state, ch("a"), data).effects).toEqual([]);
+    // The blocked tab's own reduce never ran.
+    expect(mcpScreenKind(state)).toBe("list");
 
     state = reduceShell(state, tab, data).state;
     expect(state.active).toBe("keys");
@@ -195,18 +201,21 @@ describe("a damaged key store with a working config", () => {
   it("blocks repo tabs only when the config is missing; the error shows as a red line above the body", () => {
     const data = makeData({ error: "/home/secrets.env: cannot be read" });
     // The config loaded, so the repo tab stays usable: the tab's own keys still reach it.
-    let state = initialShell(data, "mcp");
-    state = reduceShell(state, ch("a"), data); // opens the add wizard on the MCP tab
-    expect(state.state.active).toBe("mcp");
-    expect(state.effects).toEqual([]);
-    expect((state.state.tabStates.mcp as { console: { screen: { kind: string } } }).console.screen.kind).toBe("wizard");
+    const opened = reduceShell(initialShell(data, "mcp"), ch("a"), data);
+    expect(opened.state.active).toBe("mcp");
+    expect(opened.effects).toEqual([]);
+    expect(mcpScreenKind(opened.state)).toBe("wizard");
 
-    // The error shows as one red line above the tab's body on every tab.
-    for (const active of ["models", "keys", "mcp"] as const) {
+    // The error shows as one red line above the tab's body, and the tab stays usable.
+    for (const active of ["models", "keys"] as const) {
       const text = frame(initialShell(data, active), data, 100, 20);
       expect(text).toContain("/home/secrets.env: cannot be read");
-      expect(text).toContain("coming in a later step"); // the tab body is still there
+      expect(text).toContain("coming in a later step");
     }
+    // The MCP tab shows the error above its server list too.
+    const mcpText = frame(initialShell(data, "mcp"), data, 100, 20);
+    expect(mcpText).toContain("/home/secrets.env: cannot be read");
+    expect(mcpText).toContain("brave");
   });
 });
 
@@ -240,10 +249,18 @@ describe("rendering at every size", () => {
 describe("header and tab bar", () => {
   it("shows the repo name on the right of the header, and nothing outside a harness repo", () => {
     const data = makeData();
-    expect(frame(initialShell(data, "models"), data, 80, 20)).toContain("repo");
-    expect(frame(initialShell(data, "models"), data, 80, 20)).not.toContain("TunedHarness");
+    const lines = viewShell(initialShell(data, "models"), data, { width: 80, height: 20 });
+    const header = renderLine(lines[0]!, 80, false);
+    expect(header).toContain("harness settings");
+    expect(header).toContain("repo");
+    expect(header).not.toContain("TunedHarness");
+    // Outside a harness repo the header right side is empty. The init screen still mentions "repo",
+    // so only the header line is checked.
     const outside = makeData({ repoRoot: undefined, repoName: undefined, config: undefined });
-    expect(frame(initialShell(outside, "models"), outside, 80, 20)).not.toContain("repo");
+    const outsideLines = viewShell(initialShell(outside, "models"), outside, { width: 80, height: 20 });
+    const outsideHeader = renderLine(outsideLines[0]!, 80, false);
+    expect(outsideHeader).toContain("harness settings");
+    expect(outsideHeader).not.toContain("repo");
   });
 
   it("keeps the active tab readable on a narrow terminal", () => {
@@ -252,7 +269,7 @@ describe("header and tab bar", () => {
     const text = frame(initialShell(data, "keys"), data, 14, 10);
     expect(text).toContain("[Keys]");
     expect(text).toContain("4/5");
-    // The MCP tab, whose title is long, stays readable too.
+    // The MCP tab, whose title is long, stays readable too (its bracketed title fits at 14).
     expect(frame(initialShell(data, "mcp"), data, 14, 10)).toContain("[MCP servers]");
     // When the full bar fits, every tab is shown.
     expect(frame(initialShell(data, "models"), data, 200, 10)).toContain("Models");
@@ -260,8 +277,11 @@ describe("header and tab bar", () => {
   });
 
   it("stops fitLine completely once a character did not fit", () => {
-    // The emoji (width 2) does not fit after "a" at budget 1, so nothing after it may be appended.
-    const line = fitLine([{ text: "a😀b" }, { text: "cd" }], 3);
+    // A wide CJK character (width 2) does not fit after "a" at budget 1, so nothing after it may
+    // be appended: the result stops at "a…".
+    const wide = "中";
+    expect(displayWidth(wide)).toBe(2);
+    const line = fitLine([{ text: `a${wide}b` }, { text: "cd" }], 3);
     expect(line.map((sp) => sp.text).join("")).toBe("a…");
     // A line that fits is returned unchanged.
     expect(fitLine([{ text: "ab" }], 10).map((sp) => sp.text).join("")).toBe("ab");
@@ -271,10 +291,9 @@ describe("header and tab bar", () => {
 describe("a failed effect reaches the active tab", () => {
   it("the MCP tab returns to its list screen through failActiveTab", () => {
     const data = makeData();
-    let state = initialShell(data, "mcp");
-    state = reduceShell(state, ch("a"), data).state; // add wizard: busy, on the offer-free path
-    expect((state.tabStates.mcp as { console: { screen: { kind: string } } }).console.screen.kind).toBe("wizard");
+    const state = reduceShell(initialShell(data, "mcp"), ch("a"), data).state;
+    expect(mcpScreenKind(state)).toBe("wizard");
     const failed = failActiveTab(state, "boom", data);
-    expect((failed.tabStates.mcp as { console: { screen: { kind: string } } }).console.screen.kind).toBe("list");
+    expect(mcpScreenKind(failed)).toBe("list");
   });
 });

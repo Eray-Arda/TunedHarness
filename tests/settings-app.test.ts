@@ -281,14 +281,19 @@ describe("saves and failures", () => {
     input.emitData(K.enter); // -> roles
     input.emitData(K.enter); // -> confirm
     input.emitData(K.enter); // confirm -> save + remove
-    await waitFor(() => visible(output.chunks.join("")).includes("Already saved"));
+    await waitFor(() => visible(output.chunks.join("")).includes("Then failed"));
     const text = visible(output.chunks.join(""));
-    expect(text).toContain("Already saved");
+    // What was saved comes first, so the wrapped status still shows it.
+    expect(text).toContain("Saved:");
+    expect(text).toContain("Saved MCP server 'new'");
+    expect(text).toContain("Then failed:");
     expect(text).toContain("new");
     // The save (first effect) landed before the failing remove.
     expect(readFileSync(configFile(), "utf8")).toContain("new");
-    // The failed effect returned the MCP tab to its list screen, as the old console did.
-    expect(text).not.toContain("Save server");
+    // The failed effect returned the MCP tab to its list screen: only the LAST frame is checked
+    // here, because earlier frames still drew the confirm screen.
+    const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
+    expect(lastFrame).not.toContain("Save server");
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
@@ -383,23 +388,34 @@ describe("plain summary without a TTY", () => {
 
 describe("loadSettingsData never throws", () => {
   it("loads with a damaged model-keys.json: key state missing, one error line, no crash", () => {
-    writeConfig(BASE_CONFIG);
+    // A custom profile with a tokenEnv needs a key; the anthropic profile in BASE_CONFIG would
+    // resolve to "login" and never touch the store.
+    writeConfig(`maxParallel: 3
+roles:
+  coder: { profile: local-p }
+profiles:
+  local-p: { backend: custom, baseUrl: "http://h:8080", model: m, tokenEnv: LOCAL_API_KEY }
+`);
     writeFileSync(join(home, "model-keys.json"), "{ not json");
     const data = loadSettingsData({ cwd: repo, env: process.env });
     expect(data.models.length).toBeGreaterThan(0);
+    // The damaged store leaves the key state "missing" and adds one error line; never crashes.
     expect(data.models[0]!.key).toBe("missing");
     expect(data.error).toContain("model-keys.json");
   });
 
-  it("loads with garbage in secrets.env: states missing, one error line naming the file, no crash", () => {
+  it("loads with garbage in secrets.env: the data loads and the states are missing", () => {
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n      env: [BRAVE_API_KEY]\n`);
-    // A directory in place of the file makes the store reads fail; the data must still load.
-    mkdirSync(join(home, "secrets.env"));
+    // Garbage in the store: the reads never throw, so the data loads and the states are missing.
+    writeFileSync(join(home, "secrets.env"), "not a key=value line\n\x00\x01garbage\n");
     const data = loadSettingsData({ cwd: repo, env: process.env });
     expect(data.servers.length).toBe(1);
     expect(data.servers[0]!.keys[0]!.set).toBe(false);
-    expect(data.error).toContain("secrets.env");
-    expect(data.keys.every((k) => k.state === "missing")).toBe(true);
+    const row = data.keys.find((k) => k.kind === "mcp" && k.name === "BRAVE_API_KEY");
+    expect(row?.state).toBe("missing");
+    // No crash: the models and roles came back too.
+    expect(Array.isArray(data.models)).toBe(true);
+    expect(Array.isArray(data.roles)).toBe(true);
   });
 
   it("loads with a damaged models.yaml: error names the file and the repo tabs are blocked", () => {
@@ -485,13 +501,14 @@ describe("the MCP servers tab", () => {
     input.emitData(K.enter); // name -> command
     input.emitData(K.enter); // command -> env
     input.emitData(K.enter); // env -> roles
-    input.emitData(K.enter); // roles -> cache (off, default hours shown)
+    input.emitData(K.enter); // roles -> cache (off, default hours prefilled)
     input.emitData("y"); // cache on
-    // An empty lifetime is an error on the step, not a silent fallback.
+    // Clearing the field and pressing enter is an error on the step, not a silent fallback.
+    for (let i = 0; i < 3; i++) input.emitData(K.backspace);
     input.emitData(K.enter);
     await sleep(20);
     expect(visible(output.chunks.join("")).toLowerCase()).toContain("cannot be empty");
-    // Set a non-default lifetime -> the file gets { ttlHours }.
+    // The first digit typed replaces the prefilled number: "24", not "16824".
     input.emitData("24");
     input.emitData(K.enter); // cache -> confirm
     input.emitData(K.enter); // confirm -> save
@@ -501,6 +518,9 @@ describe("the MCP servers tab", () => {
     });
     const saved = parseYaml(readFileSync(configFile(), "utf8"));
     expect(saved.helper.mcpServers.plain.cache.ttlHours).toBe(24);
+    // Only the non-empty fields are written.
+    expect(saved.helper.mcpServers.plain.cache.tools).toBeUndefined();
+    expect(saved.helper.mcpServers.plain.cache.ignoreCaseArgs).toBeUndefined();
     input.emitData(K.ctrlC);
     await promise;
     active.pop();

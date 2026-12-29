@@ -7,8 +7,7 @@ import {
 import { configFile } from "../config-editor.js";
 import { repoRootOf } from "../git.js";
 import { listServers } from "../helper-mcp/config-edit.js";
-import { keyStatus, launchEnv, readKeys, secretsFile } from "../helper-mcp/keys.js";
-import type { KeyStatusRow } from "../mcp-console-state.js";
+import { keyStatus, launchEnv, readKeys } from "../helper-mcp/keys.js";
 import { destinationOf, listModelKeys, modelKeySource, type ModelKeySource } from "../model-keys.js";
 import { modelsFile, readSharedProfiles } from "../shared-models.js";
 import { getMode } from "../state.js";
@@ -56,14 +55,6 @@ function rawDoc(file: string | undefined): unknown {
 export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
   const env = o.env ?? process.env;
   const errors: string[] = [];
-  // One error line for the key store, however many reads of it fail; loading never throws.
-  let secretsErrorShown = false;
-  const noteSecretsError = (e: unknown): void => {
-    if (secretsErrorShown) return;
-    secretsErrorShown = true;
-    const detail = errorText(e);
-    errors.push(detail === "" ? `${secretsFile(env)}: cannot be read` : `${secretsFile(env)}: ${detail}`);
-  };
 
   // Where we are: a git repository, and whether it is a harness repo (has a config file).
   let repoRoot: string | undefined;
@@ -100,21 +91,16 @@ export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
     }
   }
 
-  // MCP servers, with their key states, only when the repo config loaded. A damaged key store
-  // leaves the states "missing" and adds one error line; loading never throws.
+  // MCP servers, with their key states, only when the repo config loaded. The key store reads
+  // never throw (a missing or unreadable file yields no keys), so the states stay "missing".
   let servers: ConsoleServer[] = [];
   if (repoRoot !== undefined && config !== undefined) {
     try {
-      servers = listServers(repoRoot).map(({ name, entry }) => {
-        let keys: KeyStatusRow[];
-        try {
-          keys = keyStatus(entry.env ?? [], env);
-        } catch (e) {
-          keys = (entry.env ?? []).map((n) => ({ name: n, set: false, source: null }));
-          noteSecretsError(e);
-        }
-        return { name, entry, keys };
-      });
+      servers = listServers(repoRoot).map(({ name, entry }) => ({
+        name,
+        entry,
+        keys: keyStatus(entry.env ?? [], env),
+      }));
     } catch (e) {
       errors.push(errorText(e));
     }
@@ -122,15 +108,7 @@ export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
 
   // Resolve keys against the same environment a launch uses, so a stored MCP key of the same name
   // counts for a model exactly as it does in `doctor` (src/doctor.ts keyState).
-  let launch: NodeJS.ProcessEnv = env;
-  if (config !== undefined) {
-    try {
-      launch = launchEnv(config.helper, env);
-    } catch (e) {
-      launch = env;
-      noteSecretsError(e);
-    }
-  }
+  const launch = config !== undefined ? launchEnv(config.helper, env) : env;
 
   // Model rows, from the merged profiles (the repo config's, else the shared ones alone).
   const profiles: Record<string, Profile> = config !== undefined ? config.profiles : shared;
@@ -166,7 +144,7 @@ export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
     }
   }
 
-  const keyRows = buildKeyRows(modelRows, servers, env, savedModelKeys, noteSecretsError);
+  const keyRows = buildKeyRows(modelRows, servers, env, savedModelKeys);
 
   return {
     repoRoot,
@@ -195,7 +173,6 @@ function buildKeyRows(
   servers: ConsoleServer[],
   env: NodeJS.ProcessEnv,
   savedModelKeys: { name: string; destination: string }[],
-  noteSecretsError: (e: unknown) => void,
 ): KeyRow[] {
   const rows: KeyRow[] = [];
   const modelByKey = new Map<string, KeyRow>();
@@ -248,15 +225,9 @@ function buildKeyRows(
     }
   }
 
-  // Saved MCP keys no server lists (names only; values are never read into the data). A damaged
-  // key store leaves the section out and adds one error line; loading never throws.
-  let savedMcpNames: string[] = [];
-  try {
-    savedMcpNames = Object.keys(readKeys(env));
-  } catch (e) {
-    noteSecretsError(e);
-  }
-  for (const name of savedMcpNames) {
+  // Saved MCP keys no server lists (names only; values are never read into the data). The store
+  // read never throws, so loading never throws here either.
+  for (const name of Object.keys(readKeys(env))) {
     if (!mcpByName.has(name)) {
       rows.push({ kind: "mcp", name, usedBy: [], state: "saved" });
     }

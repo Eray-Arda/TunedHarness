@@ -85,8 +85,11 @@ function cleanEntry(entry: ServerEntry): Record<string, unknown> {
       const source = value as Partial<McpCacheConfig>;
       const cache: Record<string, unknown> = {};
       if (source.ttlHours !== undefined) cache.ttlHours = source.ttlHours;
-      if (source.tools !== undefined) cache.tools = { ...source.tools };
-      if (source.ignoreCaseArgs !== undefined) cache.ignoreCaseArgs = [...source.ignoreCaseArgs];
+      // Empty tool/argument maps are not written; the schema fills its defaults on load.
+      if (source.tools !== undefined && Object.keys(source.tools).length > 0) cache.tools = { ...source.tools };
+      if (source.ignoreCaseArgs !== undefined && source.ignoreCaseArgs.length > 0) {
+        cache.ignoreCaseArgs = [...source.ignoreCaseArgs];
+      }
       out.cache = cache;
     }
   }

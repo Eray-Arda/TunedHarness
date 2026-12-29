@@ -306,9 +306,10 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
       return;
     }
     const message = errorText(e);
-    const savedPart = saved.length > 0 ? ` Already saved: ${saved.join("; ")}.` : "";
+    // What was saved comes first, so a wrapped status still shows it; the failure follows.
+    const text = saved.length > 0 ? `Saved: ${saved.join("; ")}. Then failed: ${message}` : message;
     reloadData();
-    shellState = withShellStatus(shellState, "error", `${message}${savedPart}`);
+    shellState = withShellStatus(shellState, "error", text);
     // The tab recovers after the reload: the MCP tab returns to its list screen.
     shellState = failActiveTab(shellState, message, data);
   };

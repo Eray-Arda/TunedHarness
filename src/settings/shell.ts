@@ -248,9 +248,12 @@ function tabBarLine(state: ShellState, width: number): Line {
     parts.push(span(active ? `[${tab.title}]` : tab.title, active ? "accent" : "dim"));
   });
   if (lineWidth(parts) <= width) return parts;
-  // Too narrow for the whole bar: keep the active tab readable with its position.
+  // Too narrow for the whole bar: keep the active tab readable, with its position when it fits.
+  const title = tabById(state.active).title;
   const index = TAB_ORDER.indexOf(state.active);
-  return fitLine([span(`[${tabById(state.active).title}] ${index + 1}/${TAB_ORDER.length}`, "accent")], width);
+  const bracketed = `[${title}]`;
+  if (displayWidth(bracketed) <= width) return [span(bracketed, "accent")];
+  return fitLine([span(`${bracketed} ${index + 1}/${TAB_ORDER.length}`, "accent")], width);
 }
 
 /**
@@ -332,10 +335,20 @@ function bodyLines(state: ShellState, data: SettingsData, width: number, budget:
   return [...banner, ...tab.view(tabState, data, { width, height: Math.max(0, budget - banner.length) })];
 }
 
+/** An error status wraps over up to 3 lines above the bottom, taking the space from the body. */
+function statusBannerLines(state: ShellState, width: number): Line[] {
+  const status = state.status;
+  if (status === undefined || status.kind !== "error") return [];
+  return wrap(safeText(status.text), Math.max(1, width))
+    .slice(0, 3)
+    .map((part) => [span(part, "err")] as Line);
+}
+
 /**
  * The whole frame: header, tab bar, a blank line, the active tab's body (or the error / init
- * screen), and the footer (status line, else the active tab's longest fitting hint). Never wider
- * than `size.width`, never taller than `size.height`; heights from 5 rows up lay out fully.
+ * screen), an error status banner above the bottom, and the footer (info status, else the active
+ * tab's longest fitting hint). Never wider than `size.width`, never taller than `size.height`;
+ * heights from 5 rows up lay out fully.
  */
 export function viewShell(
   state: ShellState,
@@ -350,16 +363,19 @@ export function viewShell(
   if (height >= 2) lines.push(tabBarLine(state, width));
   if (height >= 4) lines.push([]); // the blank line under the tab bar
   const bodyStart = lines.length;
-  const bodyBudget = Math.max(0, height - bodyStart - 1);
+  const banner = statusBannerLines(state, width);
+  const bodyBudget = Math.max(0, height - bodyStart - 1 - banner.length);
   lines.push(...fitBody(bodyLines(state, data, width, bodyBudget), bodyBudget));
+  lines.push(...banner);
   while (lines.length < height - 1) lines.push([]);
   lines.push(footerLine(state, data, width));
   return lines.slice(0, height);
 }
 
 function footerLine(state: ShellState, data: SettingsData, width: number): Line {
-  if (state.status !== undefined) {
-    return [span(safeText(state.status.text), state.status.kind === "error" ? "err" : "ok")];
+  // Error statuses render as the banner above the bottom; the footer keeps the info status.
+  if (state.status !== undefined && state.status.kind === "info") {
+    return [span(safeText(state.status.text), "ok")];
   }
   const tab = tabById(state.active);
   const tabState = state.tabStates[state.active];
