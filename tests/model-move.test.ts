@@ -625,6 +625,7 @@ helper:
   coder: { profile: one }
 profiles:
   # all our models
+
   # about two
   two: { backend: opencode-go, model: m2 }
   # trailing note
@@ -679,6 +680,7 @@ profiles:
     model: m1
   # about two
   two: { backend: opencode-go, model: m2 }
+
 # shared tail
 `);
     expect(readText(configFile(repo))).toBe(`roles:

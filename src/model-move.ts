@@ -179,7 +179,9 @@ function sectionCommentBefore(parts: ProfilesComments): string | undefined {
   const chunks: string[] = [];
   if (parts.sameLine !== undefined) chunks.push(parts.sameLine);
   if (parts.section !== undefined) chunks.push(parts.section);
-  return chunks.length > 0 ? chunks.join("\n") : undefined;
+  if (chunks.length === 0) return undefined;
+  // A blank line after the section's paragraphs keeps them apart from the next model's comment.
+  return parts.section !== undefined ? `${chunks.join("\n")}\n` : chunks.join("\n");
 }
 
 /** The comment going on the first moved model: section paragraphs (if the section goes) then its own. */
@@ -709,7 +711,7 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
     }
     const rootMap = repoDoc.contents;
     const rootProfilesIndex =
-      isMap(rootMap) && profilesPair !== undefined ? rootMap.items.indexOf(profilesPair) : -1;
+      isMap(rootMap) && profilesPair !== undefined ? rootMap.items.findIndex((item) => item === profilesPair) : -1;
     const nextTopPair =
       isMap(rootMap) && rootProfilesIndex >= 0 ? rootMap.items[rootProfilesIndex + 1] : undefined;
     const hasPreviousTop = rootProfilesIndex > 0;
