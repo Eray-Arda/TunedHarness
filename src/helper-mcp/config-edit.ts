@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { isMap } from "yaml";
 import { parseConfig, type McpCacheConfig } from "../config.js";
 import {
@@ -7,6 +8,7 @@ import {
   lockFileFor,
   parseYamlDoc,
   readConfigText,
+  sectionHasOwnComment,
   writeAtomic,
   type ParsedDoc,
 } from "../config-editor.js";
@@ -63,6 +65,15 @@ function lockFile(repoRoot: string): string {
   return lockFileFor(configFile(repoRoot));
 }
 
+/** The repo config file, refusing a missing one before any lock or directory is created. */
+function requireConfigFile(repoRoot: string): string {
+  const file = configFile(repoRoot);
+  if (!existsSync(file)) {
+    throw new HarnessError("NO_CONFIG", `No config at ${file}. Run \`harness init\` to create one.`);
+  }
+  return file;
+}
+
 function rawServers(raw: unknown): Record<string, ServerEntry> {
   if (raw === null || typeof raw !== "object") return {};
   const helper = (raw as { helper?: unknown }).helper;
@@ -93,9 +104,14 @@ function cleanEntry(entry: ServerEntry): Record<string, unknown> {
   return out;
 }
 
+/**
+ * Delete a section that became empty, unless it holds a comment of its own: a section with the
+ * user's comment is kept (as the config editor's pruner keeps it), even when empty.
+ */
 function pruneEmptyBlockMap(doc: ParsedDoc, path: string[]): void {
   const node = doc.getIn(path, true);
   if (!isMap(node) || node.flow || node.items.length > 0) return;
+  if (sectionHasOwnComment(doc, path)) return;
   doc.deleteIn(path);
 }
 
@@ -119,6 +135,7 @@ export function upsertServer(
   entry: ServerEntry,
   opts: { replace?: boolean } = {},
 ): void {
+  requireConfigFile(repoRoot); // a missing config is refused before the lock creates directories
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
@@ -150,6 +167,7 @@ export function upsertServer(
 
 /** Remove one `helper.mcpServers.<name>` entry, keeping all other keys and comments. */
 export function removeServer(repoRoot: string, name: string): void {
+  requireConfigFile(repoRoot); // a missing config is refused before the lock creates directories
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);
@@ -172,6 +190,7 @@ export function removeServer(repoRoot: string, name: string): void {
 
 /** Set a server's roles, or remove its `roles` key (every role) when `roles` is undefined. */
 export function setServerRoles(repoRoot: string, name: string, roles: string[] | undefined): void {
+  requireConfigFile(repoRoot); // a missing config is refused before the lock creates directories
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
     const doc = parseYamlDoc(text, file);

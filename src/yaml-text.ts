@@ -167,7 +167,9 @@ function lcsMatch(n0Lines: string[], n1Lines: string[]): number[] {
  * and consecutively, in the edited printing, the group's original lines are written byte for byte;
  * when only part of a group matches, that part comes from the edited printing. Blank lines between
  * two preserved neighbouring groups keep the original bytes (the printer collapses several blank
- * lines into one). The file's line ending (CRLF or LF) and its final newline are preserved.
+ * lines into one), and the file's leading and trailing blank lines are kept as they are: blank
+ * lines at the start and end of the edited printing are dropped first, so they cannot appear twice.
+ * The file's line ending (CRLF or LF) and its final newline are preserved.
  * Undefined when n0 does not correspond to the original text, in which case the caller uses n1.
  */
 export function linePreservingRewrite(original: string, n0: string, n1: string): string | undefined {
@@ -175,7 +177,14 @@ export function linePreservingRewrite(original: string, n0: string, n1: string):
   const endsWithNewline = original.endsWith("\n");
   const originalLines = splitLines(original, endsWithNewline);
   const n0Lines = splitLines(n0, n0.endsWith("\n"));
-  const n1Lines = splitLines(n1, n1.endsWith("\n"));
+  const printed = splitLines(n1, n1.endsWith("\n"));
+  // The original file's leading and trailing blank lines are added below, so blank lines at the
+  // start and end of the edited printing are dropped to keep them from appearing twice.
+  let n1Start = 0;
+  let n1End = printed.length;
+  while (n1Start < n1End && squash(printed[n1Start]) === "") n1Start++;
+  while (n1End > n1Start && squash(printed[n1End - 1]) === "") n1End--;
+  const n1Lines = printed.slice(n1Start, n1End);
 
   const groups = correspondence(originalLines, n0Lines);
   if (!groups) return undefined;
@@ -202,6 +211,9 @@ export function linePreservingRewrite(original: string, n0: string, n1: string):
   });
 
   const out: string[] = [];
+  // The blank lines around the sections belong to no group (groups cover every non-blank line),
+  // so the file's leading blank lines are untouched: keep them before everything else.
+  for (let o = 0; o < groups[0].origStart; o++) out.push(originalLines[o]);
   const emitted = new Set<number>();
   let previousGroup = -2; // index of the last preserved group written; -2 when none was written yet
   let buffer: string[] = [];
@@ -233,6 +245,10 @@ export function linePreservingRewrite(original: string, n0: string, n1: string):
     j++;
   }
   out.push(...buffer);
+  // The lines after the last group are blank (every non-blank original line is in a group): the
+  // file's trailing blank lines are untouched, so keep them at the end.
+  const lastGroupEnd = groups[groups.length - 1].origEnd;
+  for (let o = lastGroupEnd; o < originalLines.length; o++) out.push(originalLines[o]);
 
   let result = out.join(eol);
   if (endsWithNewline) result += eol;
