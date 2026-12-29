@@ -36,11 +36,19 @@ const QWEN: Profile = {
 };
 const GO: Profile = { backend: "opencode-go", model: "deepseek-v4.1-flash" };
 const CLAUDE: Profile = { backend: "anthropic", model: "claude-opus-4-5" };
+const DS: Profile = {
+  backend: "custom",
+  baseUrl: "http://ds:9090",
+  model: "ds-model",
+  runtime: "deepseek-harness",
+  native: { contextWindow: 100000, maxOutputTokens: 1000, thinkingFormat: "openai" },
+};
 
 const ROW_QWEN: ModelRow = { name: "local-qwen", profile: QWEN, source: "shared", key: "saved", roles: ["coder", "reviewer"] };
 const ROW_GO: ModelRow = { name: "go-deepseek", profile: GO, source: "shared", key: "saved", roles: [] };
 const ROW_CLAUDE: ModelRow = { name: "repo-claude", profile: CLAUDE, source: "repo", key: "login", roles: ["explorer"] };
 const ROW_OVR: ModelRow = { name: "ovr", profile: GO, source: "repo-override", key: "missing", roles: [] };
+const ROW_DS: ModelRow = { name: "ds", profile: DS, source: "shared", key: "not-needed", roles: [] };
 
 const RAW_SHARED = {
   profiles: {
@@ -53,6 +61,14 @@ const RAW_SHARED = {
     },
     "go-deepseek": { backend: "opencode-go", model: "deepseek-v4.1-flash" },
   },
+};
+
+const RAW_DS = {
+  backend: "custom",
+  baseUrl: "http://ds:9090",
+  model: "ds-model",
+  runtime: "deepseek-harness",
+  native: { contextWindow: 100000, maxOutputTokens: 1000, thinkingFormat: "openai" },
 };
 
 const RAW_REPO = {
@@ -117,6 +133,11 @@ function openForm(state: ModelsState): ModelFormState {
   return state.screen.kind === "form" ? state.screen.form : ({} as ModelFormState);
 }
 
+/** The test screen's state when the screen is a test, typed for the assertions. */
+function testOf(state: ModelsState): TestScreenState | undefined {
+  return state.screen.kind === "test" ? state.screen.test : undefined;
+}
+
 function press(state: ModelsState, data: SettingsData, key: Key): ModelsState {
   return modelsTab.reduce(state, key, data).state;
 }
@@ -131,11 +152,6 @@ function moveUp(state: ModelsState, data: SettingsData, times: number): ModelsSt
   let s = state;
   for (let i = 0; i < times; i++) s = press(s, data, { name: "up" });
   return s;
-}
-
-/** The test screen's state when the screen is a test, typed for the assertions. */
-function testOf(state: ModelsState): TestScreenState | undefined {
-  return state.screen.kind === "test" ? state.screen.test : undefined;
 }
 
 describe("the model list", () => {
@@ -154,11 +170,13 @@ describe("the model list", () => {
     expect(text).toContain("OpenCode Go");
     expect(text).toContain("Claude");
     expect(text).toContain("key missing");
+    // The full source wording is shown, not cut to a fixed column.
+    expect(text).toContain("this repo (over shared)");
     // The selected row's roles line; other rows show no line.
     expect(text.split("\n").filter((l) => l.includes("used by")).length).toBe(1);
   });
 
-  it("drops roles, then address, then key state on narrow screens", () => {
+  it("drops roles, then address, then key state on narrow screens, cutting model then name", () => {
     const data = makeData();
     const state = modelsTab.init(data);
     const wide = renderView(state, data, 100, 20);
@@ -172,10 +190,17 @@ describe("the model list", () => {
     expect(mid).toContain("key saved");
     expect(mid).toContain("shared");
     // Narrower still: the key state goes last.
-    const narrow = renderView(state, data, 55, 20);
+    const narrow = renderView(state, data, 65, 20);
     expect(narrow).not.toContain("key saved");
     expect(narrow).toContain("shared");
-    // Too narrow for the smallest row: cut with an ellipsis, never wider than the screen.
+    // Still too narrow: the model column is cut first, the name stays.
+    const cut = renderView(state, data, 50, 20);
+    expect(cut).toContain("local-qwen");
+    expect(cut).not.toContain("qwen4-35b-a3b");
+    for (const line of cut.split("\n")) {
+      expect(line.length).toBeLessThanOrEqual(50);
+    }
+    // Too narrow even for that: cut with an ellipsis, never wider than the screen.
     const tiny = renderView(state, data, 30, 20);
     expect(tiny).toContain("…");
     for (const line of tiny.split("\n")) {
@@ -231,24 +256,49 @@ describe("the edit form", () => {
       "model", "address", "key", "contextWindow", "maxOutputTokens", "effort", "runtime",
     ]);
     // Thinking format only for custom + deepseek-harness.
-    const native = {
-      backend: "custom" as const,
-      baseUrl: "http://h:8080",
-      model: "m",
-      runtime: "deepseek-harness" as const,
-      native: { contextWindow: 1000, maxOutputTokens: 100 },
-    };
-    expect(visibleFields(native).map((f) => f.id)).toContain("thinkingFormat");
+    expect(visibleFields(DS).map((f) => f.id)).toContain("thinkingFormat");
     expect(visibleFields({ ...GO, runtime: "deepseek-harness" }).map((f) => f.id)).not.toContain("thinkingFormat");
     expect(visibleFields({ ...CLAUDE, runtime: "deepseek-harness" }).map((f) => f.id)).not.toContain("thinkingFormat");
     // Address only for custom; no address for the fixed backends.
     expect(visibleFields(GO).map((f) => f.id)).not.toContain("address");
     expect(visibleFields(CLAUDE).map((f) => f.id)).not.toContain("address");
-    // The key field needs a credential name: opencode-go and deepseek have one, anthropic and
-    // a keyless custom server do not.
+    // Every backend except anthropic has a key row: a custom server may gain a key.
     expect(visibleFields(GO).map((f) => f.id)).toContain("key");
     expect(visibleFields(CLAUDE).map((f) => f.id)).not.toContain("key");
-    expect(visibleFields({ backend: "custom", baseUrl: "http://h:8080", model: "m" }).map((f) => f.id)).not.toContain("key");
+    expect(visibleFields({ backend: "custom", baseUrl: "http://h:8080", model: "m" }).map((f) => f.id)).toContain("key");
+  });
+
+  it("shows a key row for a custom server without a key and generates a variable name for a typed one", () => {
+    const noKeyProfile: Profile = { backend: "custom", baseUrl: "http://nk:9090", model: "nk-model" };
+    const row: ModelRow = { name: "nk", profile: noKeyProfile, source: "shared", key: "not-needed", roles: [] };
+    const data = makeData({
+      models: [row],
+      rawShared: { profiles: { nk: { backend: "custom", baseUrl: "http://nk:9090", model: "nk-model" } } },
+    });
+    // rows: model(0), address(1), key(2), ctx(3), out(4), effort(5), runtime(6), saveTo(7), save(8), test(9)
+    let state = press(modelsTab.init(data), data, enter);
+    expect(openForm(state).visible).toContain("key");
+    state = moveCursor(state, data, 2); // the key row
+    state = press(state, data, enter); // the masked input opens
+    for (const c of "nk-secret") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit the typed key
+    expect(openForm(state).typedKey).toBe("nk-secret");
+    state = moveCursor(state, data, 6); // the save row
+    const saved = modelsTab.reduce(state, enter, data);
+    expect(saved.effects.map((e) => e.type)).toEqual(["saveKey", "edit"]);
+    const keyEffect = saved.effects[0]!;
+    if (keyEffect.type === "saveKey") {
+      expect(keyEffect.name).toBe("NK_KEY");
+      expect(keyEffect.destination).toBe("http://nk:9090");
+    }
+    const edit = saved.effects[1]!;
+    expect(edit.type).toBe("edit");
+    if (edit.type === "edit") {
+      const tokenEnvEdit = edit.edits.find((e) => e.path.join(".") === "profiles.nk.tokenEnv");
+      expect(tokenEnvEdit).toBeDefined();
+      expect(tokenEnvEdit!.value).toBe("NK_KEY");
+      expect(tokenEnvEdit!.expect).toEqual({ value: undefined });
+    }
   });
 
   it("shows the name and backend, and the current values", () => {
@@ -258,12 +308,22 @@ describe("the edit form", () => {
     expect(text).toContain("Edit model 'local-qwen'");
     expect(text).toContain("name: local-qwen");
     expect(text).toContain("backend: custom");
-    expect(text).toContain("model: qwen4-35b-a3b");
-    expect(text).toContain("address: http://192.168.3.43:8080");
+    // The labels are padded to the widest one ("context limit"), so the values align.
+    expect(text).toContain(`model${" ".repeat(8)}: qwen4-35b-a3b`);
+    expect(text).toContain(`address${" ".repeat(6)}: http://192.168.3.43:8080`);
     expect(text).toContain("context limit: 128000");
     expect(text).toContain("Save to: shared (all repos)");
     expect(text).toContain("Save");
     expect(text).toContain("Test");
+  });
+
+  it("aligns the form as a label/value table", () => {
+    const data = makeData({ models: [ROW_DS], rawShared: { profiles: { ds: RAW_DS } } });
+    const state = press(modelsTab.init(data), data, enter);
+    const text = renderView(state, data, 100, 24);
+    // "thinking format" is the widest label; every field value starts at the same column.
+    expect(text).toContain(`model${" ".repeat(10)}: ds-model`);
+    expect(text).toContain("thinking format: openai");
   });
 
   it("asks for the key again when the origin changes, and not when only the path does", () => {
@@ -277,7 +337,8 @@ describe("the edit form", () => {
     state = moveCursor(state, data, 6); // the Save row
     const pathSave = modelsTab.reduce(state, enter, data);
     expect(pathSave.effects.map((e) => e.type)).toEqual(["edit"]);
-    expect(pathSave.state.screen.kind).toBe("form");
+    expect(pathSave.state.screen.kind).toBe("list");
+    expect(pathSave.state.draft).toBeDefined();
 
     // Origin change: the saved key belongs to the old destination, so the save is refused.
     state = press(modelsTab.init(data), data, enter);
@@ -289,6 +350,7 @@ describe("the edit form", () => {
     state = moveCursor(state, data, 6); // the Save row
     const blocked = modelsTab.reduce(state, enter, data);
     expect(blocked.effects).toEqual([]);
+    expect(blocked.state.screen.kind).toBe("form");
     const form = openForm(blocked.state);
     expect(form.error).toContain("key again");
     expect(form.fieldErrors.key).toBeDefined();
@@ -301,6 +363,7 @@ describe("the edit form", () => {
     state = moveCursor(state, data, 6); // the Save row
     const saved = modelsTab.reduce(state, enter, data);
     expect(saved.effects.map((e) => e.type)).toEqual(["saveKey", "edit"]);
+    expect(saved.state.screen.kind).toBe("list");
     const keyEffect = saved.effects[0]!;
     expect(keyEffect.type).toBe("saveKey");
     if (keyEffect.type === "saveKey") {
@@ -315,10 +378,11 @@ describe("the edit form", () => {
     for (let i = 0; i < 24; i++) state = press(state, data, backspace);
     for (const c of "http://other.test:9090") state = press(state, data, ch(c));
     state = press(state, data, enter); // commit
-    state = press(state, data, ch("n")); // no key
+    state = press(state, data, ch("n")); // no key, on the key row
     state = moveCursor(state, data, 6); // the Save row
     const noKeySave = modelsTab.reduce(state, enter, data);
     expect(noKeySave.effects.map((e) => e.type)).toEqual(["edit"]);
+    expect(noKeySave.state.screen.kind).toBe("list");
     const edit = noKeySave.effects[0]!;
     expect(edit.type).toBe("edit");
     if (edit.type === "edit") {
@@ -328,6 +392,70 @@ describe("the edit form", () => {
       expect(tokenEnvEdit!.value).toBeUndefined();
       expect(tokenEnvEdit!.expect).toEqual({ value: "LOCAL_API_KEY" });
     }
+  });
+
+  it("does not ask for the key again when a key is already saved for the new destination", () => {
+    const data = makeData({
+      keys: [{ kind: "model", name: "LOCAL_API_KEY", destination: "http://other.test:9090", usedBy: [], state: "saved" }],
+    });
+    let state = press(modelsTab.init(data), data, enter);
+    state = moveCursor(state, data, 1); // address row
+    state = press(state, data, enter);
+    for (let i = 0; i < 24; i++) state = press(state, data, backspace);
+    for (const c of "http://other.test:9090") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit
+    state = moveCursor(state, data, 6); // the Save row
+    const saved = modelsTab.reduce(state, enter, data);
+    expect(saved.effects.map((e) => e.type)).toEqual(["edit"]);
+    expect(saved.state.screen.kind).toBe("list");
+  });
+
+  it("the no-key choice works only on the key row of a custom server", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen, cursor at the model row
+    // n on the model row does nothing.
+    const onModel = modelsTab.reduce(state, ch("n"), data);
+    expect(openForm(onModel.state).noKey).toBe(false);
+    // n on the key row of a custom server chooses "no key", and the row shows it.
+    state = moveCursor(state, data, 2); // the key row
+    const chosen = modelsTab.reduce(state, ch("n"), data);
+    expect(openForm(chosen.state).noKey).toBe(true);
+    expect(renderView(chosen.state, data, 100, 20)).toContain("no key (n to undo)");
+    // n again undoes it.
+    const undone = modelsTab.reduce(chosen.state, ch("n"), data);
+    expect(openForm(undone.state).noKey).toBe(false);
+    // On a server that needs a key (opencode-go), n does nothing.
+    let go = modelsTab.init(data);
+    go = press(go, data, down); // go-deepseek
+    go = press(go, data, enter); // form
+    go = moveCursor(go, data, 1); // its key row
+    const onGo = modelsTab.reduce(go, ch("n"), data);
+    expect(openForm(onGo.state).noKey).toBe(false);
+  });
+
+  it("the Test row follows the key re-entry rule", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter);
+    state = moveCursor(state, data, 1); // address row
+    state = press(state, data, enter);
+    for (let i = 0; i < 24; i++) state = press(state, data, backspace);
+    for (const c of "http://other.test:9090") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit, cursor at the key row
+    state = moveCursor(state, data, 7); // the Test row
+    const blocked = modelsTab.reduce(state, enter, data);
+    expect(blocked.state.screen.kind).toBe("form");
+    expect(blocked.effects).toEqual([]);
+    expect(openForm(blocked.state).error).toContain("key again");
+    // With the key typed again, the test opens with the typed key.
+    state = moveUp(state, data, 7); // back to the key row
+    state = press(state, data, enter); // the masked input opens
+    for (const c of "new-secret") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit
+    state = moveCursor(state, data, 7); // the Test row
+    const tested = modelsTab.reduce(state, enter, data);
+    expect(tested.state.screen.kind).toBe("test");
+    expect(testOf(tested.state)?.draft.key).toBe("new-secret");
+    expect(testOf(tested.state)?.draft.profile.baseUrl).toBe("http://other.test:9090");
   });
 
   it("moves cursor up with the up key", () => {
@@ -349,6 +477,7 @@ describe("the edit form", () => {
     state = moveCursor(state, data, 4); // the Save row
     const emptied = modelsTab.reduce(state, enter, data);
     expect(emptied.effects.map((e) => e.type)).toEqual(["edit"]);
+    expect(emptied.state.screen.kind).toBe("list");
     const edit = emptied.effects[0]!;
     expect(edit.type).toBe("edit");
     if (edit.type === "edit") {
@@ -356,17 +485,83 @@ describe("the edit form", () => {
         { path: ["profiles", "local-qwen", "contextWindow"], value: undefined, expect: { value: 128000 } },
       ]);
     }
-    // A number that does not parse whole is refused on the spot, under the field.
+    // A number that is not a positive whole number is refused on the spot, under the field.
     state = press(modelsTab.init(data), data, enter);
     state = moveCursor(state, data, 3);
     state = press(state, data, enter);
     state = press(state, data, ch("1"));
     state = press(state, data, ch("x"));
     const bad = modelsTab.reduce(state, enter, data);
-    const form = openForm(bad.state);
-    expect(form.editing).toBe("contextWindow");
-    expect(form.fieldErrors.contextWindow).toBe("must be a whole number");
+    expect(openForm(bad.state).editing).toBe("contextWindow");
+    expect(openForm(bad.state).fieldErrors.contextWindow).toBe("must be a positive whole number");
     expect(bad.effects).toEqual([]);
+  });
+
+  it("refuses a limit of zero or too large to be exact, on enter and on save", () => {
+    const data = makeData();
+    // On enter: "0" is refused under the field and the field stays open.
+    let state = press(modelsTab.init(data), data, enter);
+    state = moveCursor(state, data, 3); // context limit row
+    state = press(state, data, enter); // start editing ("128000")
+    for (let i = 0; i < 6; i++) state = press(state, data, backspace);
+    state = press(state, data, ch("0"));
+    const refused = modelsTab.reduce(state, enter, data);
+    expect(openForm(refused.state).editing).toBe("contextWindow");
+    expect(openForm(refused.state).fieldErrors.contextWindow).toBe("must be a positive whole number");
+    expect(refused.effects).toEqual([]);
+    // On save: the same refusal, with no effects.
+    const dirty: ModelsState = {
+      ...refused.state,
+      screen: { kind: "form", form: { ...openForm(refused.state), editing: null, cursor: 8 } },
+    };
+    const saved = modelsTab.reduce(dirty, enter, data);
+    expect(saved.effects).toEqual([]);
+    expect(openForm(saved.state).fieldErrors.contextWindow).toBe("must be a positive whole number");
+    expect(openForm(saved.state).error).toContain("positive whole number");
+    // A number too large to be exact is refused the same way.
+    state = press(state, data, backspace); // remove the "0"
+    for (const c of "99999999999999999999") state = press(state, data, ch(c));
+    const huge = modelsTab.reduce(state, enter, data);
+    expect(openForm(huge.state).editing).toBe("contextWindow");
+    expect(openForm(huge.state).fieldErrors.contextWindow).toBe("must be a positive whole number");
+  });
+
+  it("recomputes the visible fields when the runtime changes and never writes a hidden value", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen (claude-code)
+    expect(openForm(state).visible).not.toContain("thinkingFormat");
+    // The runtime row (6): open the picker on claude-code, move to deepseek-harness, choose it.
+    state = moveCursor(state, data, 6);
+    state = press(state, data, enter); // the picker opens on claude-code
+    state = press(state, data, down); // deepseek-harness
+    state = press(state, data, enter); // choose it
+    expect(openForm(state).visible).toContain("thinkingFormat");
+    // The thinking format row is now visible (7): pick a format.
+    state = press(state, data, down);
+    state = press(state, data, enter); // the picker opens on "(default)"
+    state = press(state, data, down); // openai
+    state = press(state, data, enter);
+    expect(openForm(state).picks.thinkingFormat).toBe("openai");
+    // Change the model so the save has something to write.
+    state = moveUp(state, data, 7); // back to the model row
+    state = press(state, data, enter); // edit the model
+    state = press(state, data, ch("X"));
+    state = press(state, data, enter); // commit, cursor at the address row
+    // Switch the runtime back: the thinking format row disappears.
+    state = moveCursor(state, data, 5); // the runtime row (6)
+    state = press(state, data, enter); // the picker opens on deepseek-harness
+    state = press(state, data, { name: "up" }); // claude-code
+    state = press(state, data, enter); // choose it
+    expect(openForm(state).visible).not.toContain("thinkingFormat");
+    // Save: the hidden thinking format is not written, and the runtime is back to the default.
+    state = moveCursor(state, data, 2); // the Save row (8)
+    const saved = modelsTab.reduce(state, enter, data);
+    expect(saved.state.screen.kind).toBe("list");
+    const edit = saved.effects[0]!;
+    expect(edit.type).toBe("edit");
+    if (edit.type === "edit") {
+      expect(edit.edits.map((e) => e.path.join("."))).toEqual(["profiles.local-qwen.model"]);
+    }
   });
 
   it("validates with the profile schema and shows the message under the field", () => {
@@ -379,6 +574,7 @@ describe("the edit form", () => {
     state = moveCursor(state, data, 7); // the Save row
     const refused = modelsTab.reduce(state, enter, data);
     expect(refused.effects).toEqual([]);
+    expect(refused.state.screen.kind).toBe("form");
     const form = openForm(refused.state);
     expect(form.fieldErrors.model).toBeDefined();
     expect(form.error).toBeDefined();
@@ -386,12 +582,12 @@ describe("the edit form", () => {
     expect(text).toContain("model");
   });
 
-  it("asks before leaving a changed form and leaves an unchanged one at once", () => {
+  it("asks before leaving a changed form with y, and stays with n or esc", () => {
     const data = makeData();
     // Unchanged: esc leaves without a question.
     const unchanged = modelsTab.reduce(press(modelsTab.init(data), data, enter), escape, data);
     expect(unchanged.state.screen.kind).toBe("list");
-    // Changed: esc asks first; enter confirms the leave.
+    // Changed: esc asks first; y leaves, n or esc stays.
     let state = press(modelsTab.init(data), data, enter);
     state = press(state, data, enter); // edit the model
     state = press(state, data, ch("X"));
@@ -399,37 +595,87 @@ describe("the edit form", () => {
     const asked = modelsTab.reduce(state, escape, data);
     expect(asked.state.screen.kind).toBe("form");
     expect(renderView(asked.state, data, 100, 20)).toContain("Unsaved changes");
-    const left = modelsTab.reduce(asked.state, enter, data);
+    const left = modelsTab.reduce(asked.state, ch("y"), data);
     expect(left.state.screen.kind).toBe("list");
-    // Esc again while asking stays in the form.
     const stayed = modelsTab.reduce(asked.state, escape, data);
     expect(stayed.state.screen.kind).toBe("form");
     expect(openForm(stayed.state).askLeave).toBe(false);
+    const stayedN = modelsTab.reduce(asked.state, ch("n"), data);
+    expect(stayedN.state.screen.kind).toBe("form");
+    expect(openForm(stayedN.state).askLeave).toBe(false);
   });
 
-  it("keeps an open form with everything typed when an effect fails, and drops the typed key", () => {
+  it("counts a changed Save-to choice as a change", () => {
     const data = makeData();
     let state = press(modelsTab.init(data), data, enter);
+    state = moveCursor(state, data, 7); // the Save-to row
+    state = press(state, data, enter); // the picker opens on shared
+    state = press(state, data, down); // only this repo
+    state = press(state, data, enter); // choose it
+    expect(openForm(state).saveTo).toBe("repo");
+    const asked = modelsTab.reduce(state, escape, data);
+    expect(asked.state.screen.kind).toBe("form"); // esc asks, it does not leave
+    expect(openForm(asked.state).askLeave).toBe(true);
+  });
+
+  it("submits to the list, keeps the form as a draft, and failed() restores it without the secret", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    // Change the model text.
     state = press(state, data, enter); // edit the model
     state = press(state, data, ch("X"));
-    state = press(state, data, enter); // commit
-    // Type a key, then fail: the form stays open with the typed model, the key is dropped.
-    state = moveCursor(state, data, 1); // key row
-    state = press(state, data, enter); // masked input
+    state = press(state, data, enter); // commit, cursor at the address row
+    // Type a key.
+    state = moveCursor(state, data, 1); // the key row
+    state = press(state, data, enter); // the masked input opens
     for (const c of "s3cr3t") state = press(state, data, ch(c));
-    state = press(state, data, enter); // commit the key
+    state = press(state, data, enter); // commit the typed key
     expect(openForm(state).typedKey).toBe("s3cr3t");
-    const failed = modelsTab.failed(state, "boom", data);
+    // clearSecrets drops the typed key from an open form too.
+    expect(openForm(modelsTab.clearSecrets(state)).typedKey).toBeUndefined();
+    // Submit.
+    state = moveCursor(state, data, 6); // the Save row
+    const submitted = modelsTab.reduce(state, enter, data);
+    expect(submitted.effects.map((e) => e.type)).toEqual(["saveKey", "edit"]);
+    expect(submitted.state.screen.kind).toBe("list");
+    expect(submitted.state.draft).toBeDefined();
+    // The next key on the list drops the draft.
+    const moved = modelsTab.reduce(submitted.state, down, data);
+    expect(moved.state.draft).toBeUndefined();
+    // A failed save restores the draft with everything typed, without the secret.
+    const failed = modelsTab.failed(submitted.state, "boom", data);
     expect(failed.screen.kind).toBe("form");
+    expect(failed.draft).toBeUndefined();
     const form = openForm(failed);
     expect(form.texts.model).toContain("X");
     expect(form.typedKey).toBeUndefined();
     // The shell shows the failure message itself; the form does not repeat it.
     expect(form.error).toBeUndefined();
-    // clearSecrets drops the typed key from an open form too.
-    const cleared = modelsTab.clearSecrets(state);
-    expect(openForm(cleared).typedKey).toBeUndefined();
-    expect(JSON.stringify(cleared)).not.toContain("s3cr3t");
+    // The baselines never moved: the restored form still counts as changed.
+    const asked = modelsTab.reduce(failed, escape, data);
+    expect(asked.state.screen.kind).toBe("form");
+    expect(openForm(asked.state).askLeave).toBe(true);
+  });
+
+  it("keeps the cursor row visible when field errors shift the row lines", () => {
+    const data = makeData();
+    const state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    const form = openForm(state);
+    // Errors under early rows push the row lines down; the window must follow the cursor row.
+    const dirty: ModelsState = {
+      ...state,
+      screen: {
+        kind: "form",
+        form: {
+          ...form,
+          error: "This model is not valid.",
+          fieldErrors: { model: "the model name is too short" },
+          cursor: 9, // the Test row
+        },
+      },
+    };
+    const text = renderView(dirty, data, 20, 6);
+    expect(text).toContain("Test");
   });
 
   it("generates a credential variable name from the model's name", () => {
@@ -444,7 +690,7 @@ describe("the edit form", () => {
     let state = press(modelsTab.init(data), data, enter);
     state = moveCursor(state, data, 5); // the effort row
     state = press(state, data, enter); // open the picker on "high"
-    expect(renderView(state, data, 100, 24)).toContain("effort: high");
+    expect(renderView(state, data, 100, 24)).toContain(`effort${" ".repeat(7)}: high`);
     const same = modelsTab.reduce(state, enter, data);
     expect(same.effects).toEqual([]);
     expect(openForm(same.state).picks.effort).toBe("high");
@@ -468,7 +714,7 @@ describe("the edit form", () => {
     state = press(state, data, enter); // form on go-deepseek
     const text = renderView(state, data, 100, 24);
     expect(text).toContain("context limit: Empty = default");
-    expect(text).toContain("output limit: Empty = default");
+    expect(text).toContain(`output limit${" ".repeat(1)}: Empty = default`);
     // Saving without a change lists nothing: no effects, one note.
     state = moveCursor(state, data, 7); // the Save row
     const unchanged = modelsTab.reduce(state, enter, data);
@@ -487,6 +733,46 @@ describe("the edit form", () => {
     for (const l of text.split("\n")) {
       expect(l.length).toBeLessThanOrEqual(20);
     }
+  });
+
+  it("shows hints for what is open and keeps hint lines out of the bodies", () => {
+    const data = makeData();
+    // The rows: the generic form hints.
+    let state = press(modelsTab.init(data), data, enter);
+    expect(modelsTab.hints(state, data)[0]).toBe("up/down move  enter edit  esc back");
+    // Editing a field.
+    state = press(state, data, enter); // edit the model row
+    expect(modelsTab.hints(state, data)[0]).toBe("enter done  esc cancel");
+    expect(renderView(state, data, 100, 20)).not.toContain("enter done");
+    state = press(state, data, escape); // cancel the edit
+    // The key input.
+    state = moveCursor(state, data, 2); // the key row
+    state = press(state, data, enter); // the masked input opens
+    expect(modelsTab.hints(state, data)[0]).toBe("enter save  esc cancel");
+    expect(renderView(state, data, 100, 20)).not.toContain("enter save");
+    state = press(state, data, escape); // close the key input
+    // The picker.
+    state = moveCursor(state, data, 3); // the effort row
+    state = press(state, data, enter); // the picker opens
+    expect(modelsTab.hints(state, data)[0]).toBe("up/down choose  enter choose  esc cancel");
+    expect(renderView(state, data, 100, 20)).not.toContain("enter choose");
+    state = press(state, data, escape); // close the picker
+    // The leave question.
+    state = moveUp(state, data, 5); // the model row
+    state = press(state, data, enter); // edit the model
+    state = press(state, data, ch("X"));
+    state = press(state, data, enter); // commit
+    const askedState = modelsTab.reduce(state, escape, data).state;
+    expect(modelsTab.hints(askedState, data)[0]).toBe("y leave  n stay");
+    // The test and delete bodies carry no hint lines; the footer does.
+    const asked = modelsTab.reduce(modelsTab.init(data), ch("t"), data);
+    expect(renderView(asked.state, data, 100, 20)).not.toContain("enter start");
+    expect(modelsTab.hints(asked.state, data)[0]).toBe("enter start  esc back");
+    let del = modelsTab.init(data);
+    del = press(del, data, down); // go-deepseek: no roles use it
+    del = press(del, data, ch("d"));
+    expect(renderView(del.state, data, 100, 20)).not.toContain("enter delete");
+    expect(modelsTab.hints(del.state, data)[0]).toBe("y delete  n or esc back");
   });
 });
 
@@ -547,7 +833,7 @@ describe("toEdits", () => {
 describe("the save destination", () => {
   it("'only this repo' writes the full entry into the repo; removing the override deletes it there", () => {
     const data = makeData();
-    // A shared model: the Save-to row switches to "only this repo", and the save writes one
+    // A shared model: the Save-to picker switches to "only this repo", and the save writes one
     // whole entry into the repo config.
     let state = press(modelsTab.init(data), data, enter); // form on local-qwen, cursor at model
     state = moveCursor(state, data, 7); // the Save-to row
@@ -560,6 +846,7 @@ describe("the save destination", () => {
     state = moveCursor(state, data, 1); // the Save row
     const saved = modelsTab.reduce(state, enter, data);
     expect(saved.effects.map((e) => e.type)).toEqual(["edit"]);
+    expect(saved.state.screen.kind).toBe("list");
     const edit = saved.effects[0]!;
     expect(edit.type).toBe("edit");
     if (edit.type === "edit") {
@@ -582,7 +869,10 @@ describe("the save destination", () => {
     const text = renderView(removing.state, data, 120, 24);
     expect(text).toContain("The shared model applies again");
     expect(text).toContain("Its key stays in the Keys tab");
-    const gone = modelsTab.reduce(removing.state, enter, data);
+    // y confirms; enter does not.
+    const byEnter = modelsTab.reduce(removing.state, enter, data);
+    expect(byEnter.effects).toEqual([]);
+    const gone = modelsTab.reduce(removing.state, ch("y"), data);
     expect(gone.effects.map((e) => e.type)).toEqual(["edit"]);
     const del = gone.effects[0]!;
     expect(del.type).toBe("edit");
@@ -609,22 +899,24 @@ describe("the test screen", () => {
     expect(startEffect.type).toBe("testModel");
     const id = startEffect.type === "testModel" ? startEffect.id : -1;
     expect(testOf(running.state)?.phase).toBe("running");
-    // The spinner advances on tick.
+    // The spinner advances on tick; tick returns the state itself.
     const ticked = modelsTab.tick(running.state);
-    expect(testOf(ticked.state)?.frame).toBe(1);
+    expect(testOf(ticked)?.frame).toBe(1);
     // Esc cancels with the cancel effect and returns to the list.
     const cancelled = modelsTab.reduce(running.state, escape, data);
     expect(cancelled.effects).toEqual([{ type: "cancel", id }]);
     expect(cancelled.state.screen.kind).toBe("list");
   });
 
-  it("says the Claude test only checks the login", () => {
+  it("says the Claude test only checks the login, and nothing about a cost", () => {
     const data = makeData();
     let state = modelsTab.init(data);
     state = press(state, data, down);
     state = press(state, data, down); // repo-claude
     const asked = modelsTab.reduce(state, ch("t"), data);
-    expect(renderView(asked.state, data, 100, 20)).toContain("only checks your login");
+    const text = renderView(asked.state, data, 100, 20);
+    expect(text).toContain("only checks your login");
+    expect(text).not.toContain("may cost a fraction of a cent");
   });
 
   it("ignores a test result with an old id", () => {
@@ -636,13 +928,14 @@ describe("the test screen", () => {
     // A result with another id changes nothing.
     const stale = modelsTab.receive(state, { type: "test", id: 99, result: { steps: [] } }, data);
     expect(stale).toBe(state);
+    // receive returns the state itself.
     const current = modelsTab.receive(
       state,
       { type: "test", id: 1, result: { steps: [{ step: "reachable", ok: true }] } },
       data,
     );
-    expect(testOf(current.state)?.phase).toBe("done");
-    expect(testOf(current.state)?.result?.steps.length).toBe(1);
+    expect(testOf(current)?.phase).toBe("done");
+    expect(testOf(current)?.result?.steps.length).toBe(1);
   });
 
   it("shows every step with ok or failed, its detail, and the time to first output", () => {
@@ -679,7 +972,36 @@ describe("the test screen", () => {
     expect(text).toContain("The reply contained no tool call.");
     expect(text).toContain("first output after 123 ms");
   });
+
+  it("clearSecrets drops the typed key from the test draft, its form and the saved draft", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    state = moveCursor(state, data, 2); // the key row
+    state = press(state, data, enter); // the masked input opens
+    for (const c of "s3cr3t") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit the typed key
+    state = moveCursor(state, data, 7); // the Test row
+    const tested = modelsTab.reduce(state, enter, data);
+    expect(tested.state.screen.kind).toBe("test");
+    expect(testOf(tested.state)?.draft.key).toBe("s3cr3t");
+    const cleared = modelsTab.clearSecrets(tested.state);
+    expect(testOf(cleared)?.draft.key).toBeUndefined();
+    const from = testOf(cleared)?.from;
+    expect(from !== "list" && from.typedKey).toBeUndefined();
+    expect(JSON.stringify(cleared)).not.toContain("s3cr3t");
+    // The saved draft of a submitted form loses its secret too.
+    const withDraft: ModelsState = {
+      ...submittedDraftState(),
+      draft: { ...openForm(state), typedKey: "s3cr3t" },
+    };
+    expect(modelsTab.clearSecrets(withDraft).draft?.typedKey).toBeUndefined();
+  });
 });
+
+/** A list state with a submitted form's draft, for the clearSecrets test. */
+function submittedDraftState(): ModelsState {
+  return { screen: { kind: "list", selected: "local-qwen" }, nextId: 1 };
+}
 
 describe("deleting", () => {
   it("d is refused while a role uses the model, naming the roles", () => {
@@ -688,11 +1010,16 @@ describe("deleting", () => {
     expect(refused.effects).toEqual([]);
     expect(refused.state.screen.kind).toBe("list");
     const text = renderView(refused.state, data, 120, 20);
-    expect(text).toContain("used by roles coder, reviewer");
+    expect(text).toContain("is used by roles coder, reviewer");
     expect(text).toContain("local-qwen");
+    // One role is named in the singular.
+    const one = makeData({ models: [{ ...ROW_QWEN, roles: ["coder"] }] });
+    const single = modelsTab.reduce(modelsTab.init(one), ch("d"), one);
+    expect(renderView(single.state, one, 120, 20)).toContain("is used by role coder");
+    expect(renderView(single.state, one, 120, 20)).not.toContain("roles coder");
   });
 
-  it("d on a shared model warns that other repos may use it; the key stays", () => {
+  it("d on a shared model warns that other repos may use it; the key stays; y confirms, n goes back", () => {
     const data = makeData();
     let state = modelsTab.init(data);
     state = press(state, data, down); // go-deepseek: no roles use it
@@ -701,7 +1028,15 @@ describe("deleting", () => {
     const text = renderView(asked.state, data, 120, 20);
     expect(text).toContain("Other repos may use it");
     expect(text).toContain("Its key stays in the Keys tab");
-    const deleted = modelsTab.reduce(asked.state, enter, data);
+    // n or esc goes back without an effect.
+    const back = modelsTab.reduce(asked.state, ch("n"), data);
+    expect(back.effects).toEqual([]);
+    expect(back.state.screen.kind).toBe("list");
+    const backEsc = modelsTab.reduce(asked.state, escape, data);
+    expect(backEsc.effects).toEqual([]);
+    expect(backEsc.state.screen.kind).toBe("list");
+    // y confirms.
+    const deleted = modelsTab.reduce(asked.state, ch("y"), data);
     expect(deleted.effects.map((e) => e.type)).toEqual(["edit"]);
     expect(deleted.state.screen.kind).toBe("list");
     const edit = deleted.effects[0]!;
