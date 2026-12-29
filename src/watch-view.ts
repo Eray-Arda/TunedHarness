@@ -206,7 +206,7 @@ function contextLimitOf(job: Job): number | undefined {
  * limit; `short` gives the narrow `ctx 16%` / `ctx 83k` form. The percent is floored and capped
  * at 100. Normal below 80%, warning style from 80%, error style from 95%; without a limit, plain.
  */
-function formatContext(tokens: number, limit: number | undefined, short: boolean): { text: string; style: Style | undefined } {
+function formatContext(tokens: number, limit: number | undefined, short: boolean): { text: string; style?: Style } {
   if (limit === undefined) {
     return short
       ? { text: `ctx ${formatTokens(tokens)}` }
@@ -214,9 +214,10 @@ function formatContext(tokens: number, limit: number | undefined, short: boolean
   }
   const pct = Math.min(100, Math.floor((tokens / limit) * 100));
   const style: Style | undefined = pct >= 95 ? "err" : pct >= 80 ? "warn" : undefined;
-  return short
-    ? { text: `ctx ${pct}%`, style }
-    : { text: `context ${formatTokens(tokens)} / ${formatTokens(limit)} (${pct}%)`, style };
+  const text = short
+    ? `ctx ${pct}%`
+    : `context ${formatTokens(tokens)} / ${formatTokens(limit)} (${pct}%)`;
+  return style === undefined ? { text } : { text, style };
 }
 
 function tokenUsage(row: HelperRow): { total: number; estimated: boolean } | undefined {
@@ -303,10 +304,11 @@ function buildRow(
   const tokens = usage ? `${usage.estimated ? "~" : ""}${formatTokens(usage.total)} tok` : "";
   const speed = job.state === "running" ? formatSpeed(row.tokensPerSecond) : "";
 
-  // Context use of the opened helper: only the selected row of the detail view shows it, and it
-  // is the first thing sacrificed on narrow terminals (full, then short, then dropped).
-  let contextFull: { text: string; style: Style | undefined } | undefined;
-  let contextShort: { text: string; style: Style | undefined } | undefined;
+  // Context use of the opened helper: only the selected row of the detail view shows it. The user
+  // asked for it, so on narrow terminals it is shortened (full, then short) and kept while speed,
+  // facts, tokens and the role are dropped around it; it goes last.
+  let contextFull: { text: string; style?: Style } | undefined;
+  let contextShort: { text: string; style?: Style } | undefined;
   if (o.open === true && o.selected && row.contextTokens !== undefined && Number.isFinite(row.contextTokens)) {
     const limit = contextLimitOf(job);
     contextFull = formatContext(row.contextTokens, limit, false);
@@ -347,11 +349,20 @@ function buildRow(
     return rw > 0 ? [...l, span(" ".repeat(width - widthOf(l) - rw)), ...r] : l;
   };
 
-  // Narrow fallbacks in order: the context text shortens, then drops, before anything else on
-  // the row is sacrificed (state, model and goal are kept far longer than this).
+  // Narrow fallbacks. A row showing context keeps it to the end: everything with the full text,
+  // everything with the short text, then speed, facts, tokens and the role are dropped one by
+  // one while the short text stays, and only after the context is gone does the row fall back
+  // to today's order. Rows without context keep exactly today's order.
   const tries: Array<[boolean, Line]> = [];
   if (contextFull !== undefined && contextShort !== undefined) {
-    tries.push([true, right(true, true, true, "full")], [true, right(true, true, true, "short")]);
+    tries.push(
+      [true, right(true, true, true, "full")],
+      [true, right(true, true, true, "short")],
+      [true, right(true, true, false, "short")],
+      [true, right(false, true, false, "short")],
+      [true, right(false, false, false, "short")],
+      [false, right(false, false, false, "short")],
+    );
   }
   tries.push([true, right(true, true, true, "none")], [true, right(true, true, false, "none")], [true, right(false, true, false, "none")]);
   for (const [withRole, line] of tries) {

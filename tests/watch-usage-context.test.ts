@@ -56,6 +56,21 @@ describe("WatchUsage context", () => {
     expect(usage.context()).toBe(42120);
   });
 
+  it("does not replace the tracked context with a message that carries no usage", () => {
+    const usage = new WatchUsage();
+    usage.observe(startMessage("m1", START_USAGE));
+    usage.observe(messageDelta(DELTA_USAGE));
+    expect(usage.context()).toBe(215601);
+    // A message without any usage must not reset the tracked context to 0.
+    usage.observe(startMessage("m2"));
+    expect(usage.context()).toBe(215601);
+    usage.observe({ type: "assistant", message: { id: "m2" } });
+    expect(usage.context()).toBe(215601);
+    // Once the new message reports usage, it takes over.
+    usage.observe(assistant("m2", { input_tokens: 300, cache_read_input_tokens: 41700, cache_creation_input_tokens: 0, output_tokens: 120 }));
+    expect(usage.context()).toBe(42120);
+  });
+
   it("ignores events from subagents", () => {
     const usage = new WatchUsage();
     usage.observe(startMessage("m1", START_USAGE));

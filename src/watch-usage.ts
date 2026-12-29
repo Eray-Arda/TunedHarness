@@ -115,7 +115,8 @@ export class WatchUsage {
    * Track the context use of one message of the main conversation: the prompt grows to the
    * largest prompt sum seen, the output to the largest reported count. A different message id
    * starts a new tracked message (the value then follows the latest message, e.g. after a
-   * compaction boundary the next message_start carries a much smaller prompt).
+   * compaction boundary the next message_start carries a much smaller prompt) - but only when
+   * the message carries any usage: a message without usage must not reset the context to 0.
    */
   private trackContext(messageId: string, usage: Usage | undefined): void {
     const prompt = promptSum(usage);
@@ -124,7 +125,7 @@ export class WatchUsage {
     if (current !== undefined && current.messageId === messageId) {
       current.prompt = Math.max(current.prompt, prompt);
       current.output = Math.max(current.output, reported);
-    } else {
+    } else if (prompt > 0) {
       this.contextState = { messageId, prompt, output: reported };
     }
   }

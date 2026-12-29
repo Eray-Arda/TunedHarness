@@ -363,7 +363,7 @@ describe("renderView context use in the opened helper", () => {
     expect(colored(120_000)).toContain("\x1b[31m");
   });
 
-  it("shortens to ctx N% and drops before anything else on the row when narrow", () => {
+  it("shortens to ctx N% and keeps the context while speed, facts and tokens give way", () => {
     const row = makeRow(
       { activity: "Reading", filesRead: 2, contextTokens: 83_900 },
       { id: "job-ctx4", contextLimit: 524_000, task: "task" },
@@ -371,7 +371,7 @@ describe("renderView context use in the opened helper", () => {
     let sawFull = false;
     let sawShort = false;
     let sawNone = false;
-    for (const width of [80, 75, 70, 60, 55, 40, 30, 20]) {
+    for (const width of [80, 75, 70, 60, 55, 45, 40, 35, 30, 20]) {
       const line = view({ rows: [row], width })[1];
       expect(displayWidth(line)).toBeLessThanOrEqual(width);
       expect(line).toContain("●"); // the state survives while the context is shortened or dropped
@@ -382,11 +382,50 @@ describe("renderView context use in the opened helper", () => {
     expect(sawFull).toBe(true);
     expect(sawShort).toBe(true);
     expect(sawNone).toBe(true);
-    // Once the context is dropped the line is exactly the one without any context: nothing
-    // else (state, role, task) changed first.
+    // The context is the last thing dropped: only once it is gone does the row become exactly
+    // the one without any context (state, role and task were never touched first).
     const withCtx = view({ rows: [row], width: 30 })[1];
     const withoutCtx = view({ rows: [makeRow({ activity: "Reading", filesRead: 2 }, { id: "job-ctx4", contextLimit: 524_000, task: "task" })], width: 30 })[1];
     expect(withCtx).toBe(withoutCtx);
+  });
+
+  it("keeps the context visible on a typical running row at 80 columns", () => {
+    const row = makeRow(
+      {
+        activity: "Reading src/watch-view.ts",
+        changes: { files: 2, added: 120, removed: 30, first: "src/watch-view.ts" },
+        liveTokens: { total: 1_200_000, estimated: true },
+        tokensPerSecond: 52,
+        contextTokens: 83_900,
+      },
+      { id: "20260101-120000-9f3c", role: "coder", contextLimit: 524_000, task: "Fix the watch view" },
+    );
+    const line = view({ rows: [row], width: 80 })[1];
+    expect(displayWidth(line)).toBeLessThanOrEqual(80);
+    expect(line).toContain("ctx 16%"); // the context survives; the speed is what gives way first
+    expect(line).toContain("~1.2m tok");
+    expect(line).toContain("2 files +120 −30");
+    expect(line).not.toContain("52 tok/s");
+  });
+
+  it("shows the short context form at 60 columns", () => {
+    const row = makeRow(
+      {
+        activity: "Reading src/watch-view.ts",
+        changes: { files: 2, added: 120, removed: 30, first: "src/watch-view.ts" },
+        liveTokens: { total: 1_200_000, estimated: true },
+        tokensPerSecond: 52,
+        contextTokens: 83_900,
+      },
+      { id: "20260101-120000-9f3c", role: "coder", contextLimit: 524_000, task: "Fix the watch view" },
+    );
+    const line = view({ rows: [row], width: 60 })[1];
+    expect(displayWidth(line)).toBeLessThanOrEqual(60);
+    expect(line).toContain("ctx 16%");
+    expect(line).not.toContain("context 83.9k / 524k (16%)");
+    expect(line).toContain("~1.2m tok");
+    expect(line).not.toContain("52 tok/s"); // speed and facts gave way before the context
+    expect(line).not.toContain("2 files +120 −30");
   });
 
   it("shows context for finished helpers too", () => {
