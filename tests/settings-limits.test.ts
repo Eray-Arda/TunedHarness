@@ -97,12 +97,15 @@ function getShape(schema: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
-/** The wrapped schema of an optional/default/nullable, or undefined for a leaf. */
+/**
+ * The wrapped schema of an optional/default/nullable, or undefined for a leaf: only
+ * `_def.innerType`. Zod 4's arrays also have an `unwrap()` (returning the element), so the
+ * fallback must not be used here or the walk steps past the array.
+ */
 function getInner(schema: unknown): unknown {
   const s = schema as Record<string, unknown>;
   const def = s._def as Record<string, unknown> | undefined;
   if (def && "innerType" in def) return def.innerType;
-  if (typeof s.unwrap === "function") return (s.unwrap as () => unknown).call(s);
   return undefined;
 }
 
@@ -122,27 +125,18 @@ function leafPaths(schema: unknown): string[][] {
   return [[]];
 }
 
-/** The element schema of an array, however this zod build stores it. */
+/** The element schema of an array: zod 4 stores it as `_def.element`. */
 function arrayElementOf(schema: unknown): unknown {
   const s = schema as Record<string, unknown>;
   const def = s._def as Record<string, unknown> | undefined;
-  if (typeof s.element === "object" && s.element !== null) return s.element;
   if (def && typeof def.element === "object" && def.element !== null) return def.element;
-  if (def && typeof def.type === "object" && def.type !== null) return def.type;
-  if (def && typeof def.elements === "object" && def.elements !== null) return def.elements;
-  if (typeof s.type === "object" && s.type !== null) return s.type;
   return undefined;
 }
 
-/** The values of an enum schema, however this zod build stores them. */
+/** The values of an enum schema: zod 4 exposes them as `.options`. */
 function enumValuesOf(schema: unknown): string[] {
   const s = schema as Record<string, unknown>;
   if (Array.isArray(s.options)) return (s.options as unknown[]).map(String);
-  const def = s._def as Record<string, unknown> | undefined;
-  if (def && typeof def.values === "object" && def.values !== null) {
-    return Object.values(def.values as Record<string, unknown>).map(String);
-  }
-  if (def && Array.isArray(def.enum)) return (def.enum as unknown[]).map(String);
   return [];
 }
 
