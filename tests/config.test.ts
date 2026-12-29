@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
+  loadConfig, resolveEffort, resolveRole, credentialName, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
   CREDENTIAL_ENV_NAMES, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_RUNTIME, RUNTIMES,
   isReservedMcpEnvName, resolveRuntime,
 } from "../src/config.js";
@@ -168,18 +168,23 @@ describe("loadConfig", () => {
     expect(e.message).toContain("backend");
   });
 
-  it("accepts a custom server for deepseek-harness runtime and requires baseUrl and tokenEnv", () => {
+  it("accepts a custom server for deepseek-harness runtime and requires only baseUrl", () => {
     const custom = (extra: string) =>
       `roles: {}\nprofiles:\n  p: { backend: custom, model: m, runtime: deepseek-harness${extra} }\n`;
     write(custom(", baseUrl: 'http://x.example:8080', tokenEnv: MY_TOK"));
     const p = loadConfig(repo).profiles.p;
     expect(p.baseUrl).toBe("http://x.example:8080");
     expect(p.native).toStrictEqual({ contextWindow: 1000000, maxOutputTokens: 49152 });
-    for (const bad of ["", ", baseUrl: 'http://x.example:8080'", ", tokenEnv: MY_TOK"]) {
+    // Without tokenEnv the server needs no key: no credential name, so launches send the placeholder.
+    write(custom(", baseUrl: 'http://x.example:8080'"));
+    const noKey = loadConfig(repo).profiles.p;
+    expect(noKey.tokenEnv).toBeUndefined();
+    expect(credentialName(noKey)).toBeUndefined();
+    for (const bad of ["", ", tokenEnv: MY_TOK"]) {
       write(custom(bad));
       const e = codeOf(() => loadConfig(repo));
       expect(e.code, bad).toBe("BAD_CONFIG");
-      expect(e.message).toContain("baseUrl and tokenEnv");
+      expect(e.message).toContain("baseUrl");
     }
   });
 
@@ -283,9 +288,13 @@ describe("loadConfig", () => {
     expect(e.message).toContain("ghost");
   });
 
-  it("custom without tokenEnv", () => {
+  it("custom without tokenEnv means the server needs no key", () => {
     write("roles:\n  coder: { profile: c }\nprofiles:\n  c: { backend: custom, model: m, baseUrl: 'http://x' }\n");
-    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    const c = loadConfig(repo).profiles.c;
+    expect(c.tokenEnv).toBeUndefined();
+    expect(credentialName(c)).toBeUndefined();
+    expect(credentialName({ backend: "anthropic", model: "m" })).toBeUndefined();
+    expect(credentialName({ backend: "opencode-go", model: "m" })).toBe("OPENCODE_API_KEY");
   });
 
   it("parses verify.command with a default timeout and rejects an empty command", () => {

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isReservedMcpEnvName, type Effort, type HarnessConfig, type NativeConfig, type Profile, type ThinkingFormat, serversForRole } from "../config.js";
+import { credentialName, isReservedMcpEnvName, NO_KEY_TOKEN, type Effort, type HarnessConfig, type NativeConfig, type Profile, type ThinkingFormat, serversForRole } from "../config.js";
 import { HarnessError } from "../errors.js";
 import { harnessHome } from "../paths.js";
 import type { HelperLaunch } from "../profiles.js";
@@ -93,9 +93,11 @@ export function resolveNativeInstallation(env: NodeJS.ProcessEnv): { node: strin
   return { node, dshBin };
 }
 
-export function nativeCredentialName(profile: Profile): string {
+/** The credential variable for this profile, or undefined when the server needs no key (custom without tokenEnv). */
+export function nativeCredentialName(profile: Profile): string | undefined {
   if (profile.backend === "opencode-go") return "OPENCODE_API_KEY";
-  if ((profile.backend === "deepseek" || profile.backend === "custom") && profile.tokenEnv) return profile.tokenEnv;
+  if (profile.backend === "custom") return credentialName(profile);
+  if (profile.backend === "deepseek" && profile.tokenEnv) return profile.tokenEnv;
   throw new HarnessError("UNSUPPORTED_RUNTIME_PROVIDER", "Native runtime supports opencode-go, deepseek and custom backends.");
 }
 
@@ -169,11 +171,11 @@ function writePrivate(file: string, value: unknown): void {
 
 export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
   const credential = nativeCredentialName(input.profile);
-  if (!input.env[credential]) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}.`);
+  if (credential && !input.env[credential]) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}.`);
   const servers = serversForRole(input.helper, input.role);
   for (const [name, server] of Object.entries(servers)) {
     for (const key of server.env ?? []) {
-      if (key === credential) throw new HarnessError("BAD_CONFIG", `MCP server '${name}' cannot receive the inference credential.`);
+      if (credential !== undefined && key === credential) throw new HarnessError("BAD_CONFIG", `MCP server '${name}' cannot receive the inference credential.`);
       if (isControlledNativeEnvName(key)) {
         throw new HarnessError("BAD_CONFIG", `MCP server '${name}' cannot override controlled native environment variable ${key}.`);
       }
@@ -226,8 +228,9 @@ export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
     env.DSH_CONTEXT_WINDOW = String(input.profile.native?.contextWindow ?? 1_000_000);
     env.HARNESS_WORKTREE = input.worktree;
     const route = nativeRoute(input.profile.backend);
-    env[route.tokenEnv] = input.env[credential]!;
-    const credentialNames = new Set([credential, route.tokenEnv, "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
+    // A custom server without tokenEnv declares no credential; send the fixed placeholder instead.
+    env[route.tokenEnv] = credential ? input.env[credential]! : NO_KEY_TOKEN;
+    const credentialNames = new Set([...(credential ? [credential] : []), route.tokenEnv, "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
     const serverRows: Record<string, unknown>[] = [];
     for (const [name, server] of Object.entries(servers)) {
       const keys = server.env ?? [];

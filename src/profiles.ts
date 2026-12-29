@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, mcpEnvNames, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
+import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, credentialName, mcpEnvNames, NO_KEY_TOKEN, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { harnessHome } from "./paths.js";
 import type { McpCacheProxyConfig } from "./mcp-cache.js";
@@ -133,9 +133,8 @@ export function missingLaunchEnv(
   const need = (name: string | undefined) => {
     if (name && !env[name] && !missing.includes(name)) missing.push(name);
   };
-  if (profile.backend !== "anthropic") {
-    need(profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv);
-  }
+  // No credential name means the backend needs no key (anthropic, or custom without tokenEnv).
+  need(credentialName(profile));
   const servers = role !== undefined ? serversForRole(helper, role) : (helper?.mcpServers ?? {});
   for (const server of Object.values(servers)) {
     for (const name of server.env ?? []) need(name);
@@ -217,20 +216,29 @@ export function buildHelperLaunch(input: {
     if (foreign.includes(name) || /^ANTHROPIC_.*_(API_KEY|TOKEN)$/.test(name)) delete env[name];
   }
   if (profile.backend !== "anthropic") delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  // Per-model limits override inherited CLAUDE_CODE_MAX_* values for this launch only; unset limits let
+  // inherited values pass through. These names are neither scrubbed nor reserved.
+  if (profile.contextWindow !== undefined) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(profile.contextWindow);
+  if (profile.maxOutputTokens !== undefined) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(profile.maxOutputTokens);
 
   let baseUrl: string | undefined;
   let authToken: string | undefined;
   if (profile.backend !== "anthropic") {
-    const tokenVar = profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv!;
-    const token = input.env[tokenVar];
-    if (!token) {
-      throw new HarnessError(
-        "MISSING_TOKEN",
-        `Profile '${profileName}' needs the environment variable ${tokenVar} to be set.`,
-      );
+    const tokenVar = credentialName(profile);
+    if (tokenVar) {
+      const token = input.env[tokenVar];
+      if (!token) {
+        throw new HarnessError(
+          "MISSING_TOKEN",
+          `Profile '${profileName}' needs the environment variable ${tokenVar} to be set.`,
+        );
+      }
+      authToken = token;
+    } else {
+      // A custom server without tokenEnv declares no credential; the harness sends a fixed placeholder.
+      authToken = NO_KEY_TOKEN;
     }
     baseUrl = profile.backend === "opencode-go" ? OPENCODE_GO_URL : profile.baseUrl!;
-    authToken = token;
   }
 
   // Validation callers only want the fail-fast checks; never touch runtime config or config dirs.
