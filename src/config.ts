@@ -349,7 +349,8 @@ const linkPath = z.string().transform((value, ctx) => {
   return path;
 });
 
-const configSchema = z.object({
+/** The whole repo config schema. Exported so the Limits tab's coverage test can walk it. */
+export const configSchema = z.object({
   maxParallel: z.number().int().positive().default(3),
   roles: z
     .record(z.string(), z.object({
