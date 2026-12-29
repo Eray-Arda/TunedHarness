@@ -2,7 +2,7 @@ import { EFFORT_LEVELS, roleFindings, type HarnessConfig, type Profile } from ".
 import { displayWidth, padRight, truncate, wrap } from "../text.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
-import { editText, initialPick, pickReduce, pickView, type PickList, type TextField } from "./fields.js";
+import { editText, initialPick, pickReduce, pickView, textLine, type PickList, type TextField } from "./fields.js";
 import type { Effect, SettingsData, Tab } from "./types.js";
 
 /**
@@ -86,41 +86,6 @@ const RESERVED_ROLE_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
 function span(text: string, style?: Style): Span {
   return style === undefined ? { text } : { text, style };
-}
-
-/** The end of `text` in at most `max` columns, prefixed with "…" when cut: typing happens at the end. */
-function tailText(text: string, max: number): string {
-  if (max <= 0) return "";
-  if (displayWidth(text) <= max) return text;
-  if (max === 1) return "…";
-  const chars = Array.from(text);
-  let out = "";
-  let w = 0;
-  for (let i = chars.length - 1; i >= 0; i--) {
-    const cw = displayWidth(chars[i]!);
-    if (w + cw > max - 1) break; // reserve the leading "…"
-    out = chars[i]! + out;
-    w += cw;
-  }
-  return `…${out}`;
-}
-
-/**
- * One line for a text field: the label, then the text's end (where typing happens) when it is
- * longer than the room left. Never wider than `width`; a shared version arrives from another branch.
- */
-function textLine(label: string, text: string, width: number): Line {
-  const safeLabel = safeText(label);
-  const labelW = displayWidth(safeLabel);
-  if (labelW > width) {
-    // The label alone does not fit: show as much of the line as fits.
-    return [span(truncate(safeLabel + safeText(text), Math.max(1, width)))];
-  }
-  const shown = tailText(safeText(text), Math.max(0, width - labelW));
-  const line: Line = [];
-  if (safeLabel !== "") line.push(span(safeLabel, "accent"));
-  line.push(span(shown));
-  return line;
 }
 
 /** The value at `path` in plain YAML-derived data (`data.rawRepo`); undefined when absent. */
@@ -436,10 +401,10 @@ function confirmDeleteReduce(
   key: Key,
   data: SettingsData,
 ): { state: RolesState; effects: Effect[] } {
-  if (key.name === "escape" || (key.name === "char" && key.ch === "n")) {
+  if (key.name === "escape" || (key.name === "char" && (key.ch === "n" || key.ch === "N"))) {
     return { state: { ...state, open: undefined }, effects: [] };
   }
-  if (key.name === "char" && key.ch === "y") {
+  if (key.name === "char" && (key.ch === "y" || key.ch === "Y")) {
     const effect: Effect = {
       type: "edit",
       target: "repo",
@@ -503,7 +468,7 @@ function roleTableLines(state: RolesState, data: SettingsData, width: number, he
     findings: findingsText(role),
   }));
   if (rows.length === 0) {
-    return [[span("(no roles)", "dim")], [span("a adds a role", "dim")]].slice(0, height);
+    return [[span("(no roles)", "dim")]].slice(0, height);
   }
   const cols: TableCol[] = [
     { label: "role", get: (r) => r.name },
@@ -574,7 +539,7 @@ function formLines(state: RolesState, data: SettingsData, width: number, height:
       lines.push([span(truncate(safeText(`Role: ${open.role}`), width), "bold")]);
       const role = roleEntry(data, open.role);
       if (role === undefined) {
-        lines.push([span("This role is gone; esc returns to the list.", "dim")]);
+        lines.push([span("This role no longer exists.", "dim")]);
         return lines.slice(0, height);
       }
       const profile = data.config?.profiles[role.profile];
@@ -598,8 +563,8 @@ function formLines(state: RolesState, data: SettingsData, width: number, height:
     case "instructions": {
       lines.push([span(truncate(safeText(`Instructions for ${open.role}`), width), "bold")]);
       // The field shows the end of the text, where typing happens.
-      lines.push(textLine("› ", open.field.text, width));
-      lines.push([span(truncate("enter saves; empty removes the key", Math.max(1, width)), "dim")]);
+      lines.push(textLine("›", open.field.text, width));
+      lines.push([span(truncate("Empty removes the key", Math.max(1, width)), "dim")]);
       return lines.slice(0, height);
     }
     case "model-pick": {
@@ -626,7 +591,7 @@ function formLines(state: RolesState, data: SettingsData, width: number, height:
     case "add-name": {
       lines.push([span(truncate("Add role", width), "bold")]);
       // The field shows the end of the text, where typing happens.
-      lines.push(textLine("› ", open.field.text, width));
+      lines.push(textLine("›", open.field.text, width));
       if (open.field.error !== undefined) {
         for (const part of wrap(safeText(open.field.error), Math.max(1, width)).slice(0, 2)) {
           lines.push([span(part, "err")]);
@@ -733,7 +698,7 @@ export const rolesTab: Tab<RolesState> = {
       case "add-name":
         return ["enter next  esc back", "esc back"];
       case "confirm-delete":
-        return ["y delete  esc cancel", "esc cancel"];
+        return ["y delete  n or esc back", "y delete"];
     }
   },
 
