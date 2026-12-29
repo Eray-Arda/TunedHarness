@@ -91,6 +91,12 @@ export interface Job extends RuntimeBinding {
   streamStartOffset?: number;
   costUsd?: number;
   tokens?: { input: number; output: number; cacheRead: number };
+  /**
+   * Context window token limit the helper was launched with (claude-code: the launch's
+   * CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: the profile's native.contextWindow).
+   * Absent when the limit was unknown at launch and on old job records.
+   */
+  contextLimit?: number;
   /** Agentic turns and wall duration reported by Claude Code's result event. */
   numTurns?: number;
   durationMs?: number;
