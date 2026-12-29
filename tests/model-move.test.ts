@@ -604,6 +604,211 @@ profiles:
     expect(repoText).not.toContain("profiles");
   });
 
+  const SECTIONED_REPO = `roles:
+  coder: { profile: one }
+profiles:
+  # all our models
+
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+  # about two
+  two: { backend: opencode-go, model: m2 }
+  # trailing note
+# before helper
+helper:
+  maxTurns: 60
+`;
+
+  const SECTIONED_REPO_TWO_STAYS = `roles:
+  coder: { profile: one }
+profiles:
+  # all our models
+  # about two
+  two: { backend: opencode-go, model: m2 }
+  # trailing note
+# before helper
+helper:
+  maxTurns: 60
+`;
+
+  it("keeps section, first-model and trailing comments when moving every model to an empty shared file", () => {
+    const { env } = makeHome();
+    const repo = makeRepo(SECTIONED_REPO);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(`profiles:
+  # all our models
+
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+  # about two
+  two: { backend: opencode-go, model: m2 }
+`);
+    expect(readText(configFile(repo))).toBe(`roles:
+  coder: { profile: one }
+# trailing note
+# before helper
+helper:
+  maxTurns: 60
+`);
+  });
+
+  it("keeps comments when appending to an existing shared file with its own trailing comment", () => {
+    const { env } = makeHome(`# shared models
+profiles:
+  existing:
+    backend: opencode-go
+    model: old
+# shared tail
+`);
+    const repo = makeRepo(SECTIONED_REPO);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(`# shared models
+profiles:
+  existing:
+    backend: opencode-go
+    model: old
+  # all our models
+
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+  # about two
+  two: { backend: opencode-go, model: m2 }
+# shared tail
+`);
+    expect(readText(configFile(repo))).toBe(`roles:
+  coder: { profile: one }
+# trailing note
+# before helper
+helper:
+  maxTurns: 60
+`);
+  });
+
+  it("keeps comments when the first model moves and the second stays as an override", () => {
+    const { env } = makeHome(`profiles:
+  two:
+    backend: opencode-go
+    model: shared-m
+`);
+    const repo = makeRepo(SECTIONED_REPO);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(`profiles:
+  two:
+    backend: opencode-go
+    model: shared-m
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+`);
+    expect(readText(configFile(repo))).toBe(SECTIONED_REPO_TWO_STAYS);
+  });
+
+  it("keeps comments when the first model is dropped as a duplicate and the second stays", () => {
+    const shared = `profiles:
+  one:
+    backend: opencode-go
+    model: m1
+  two:
+    backend: opencode-go
+    model: shared-m
+`;
+    const { env } = makeHome(shared);
+    const repo = makeRepo(SECTIONED_REPO);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(shared);
+    expect(readText(configFile(repo))).toBe(SECTIONED_REPO_TWO_STAYS);
+  });
+
+  it("keeps trailing comments when profiles is the last section", () => {
+    const { env } = makeHome();
+    const repo = makeRepo(`roles:
+  coder: { profile: one }
+profiles:
+  one:
+    backend: opencode-go
+    model: m1
+  # trailing note
+`);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(`profiles:
+  one:
+    backend: opencode-go
+    model: m1
+`);
+    expect(readText(configFile(repo))).toBe(`roles:
+  coder: { profile: one }
+
+# trailing note
+`);
+  });
+
+  it("keeps the profiles line comment separate from the first model when the section is removed", () => {
+    const { env } = makeHome();
+    const repo = makeRepo(`roles:
+  coder: { profile: one }
+profiles:   # how a helper is run
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+  # about two
+  two: { backend: opencode-go, model: m2 }
+`);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(`profiles:
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+  # about two
+  two: { backend: opencode-go, model: m2 }
+`);
+    expect(readText(configFile(repo))).toBe(`roles:
+  coder: { profile: one }
+`);
+  });
+
+  it("keeps the profiles line comment while the section stays after its first model moves", () => {
+    const { env } = makeHome(`profiles:
+  two:
+    backend: opencode-go
+    model: shared-m
+`);
+    const repo = makeRepo(`roles:
+  coder: { profile: one }
+profiles:   # how a helper is run
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+  # about two
+  two: { backend: opencode-go, model: m2 }
+`);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    expect(readText(modelsFile(env))).toBe(`profiles:
+  two:
+    backend: opencode-go
+    model: shared-m
+  # about one
+  one:
+    backend: opencode-go
+    model: m1
+`);
+    expect(readText(configFile(repo))).toBe(`roles:
+  coder: { profile: one }
+profiles:   # how a helper is run
+  # about two
+  two: { backend: opencode-go, model: m2 }
+`);
+  });
+
   it("refuses an invalid repo config or shared file without writing", () => {
     const { env } = makeHome();
     const badRepo = makeRepo("profiles: [\n");

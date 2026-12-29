@@ -101,6 +101,130 @@ function pairOf(mapNode: unknown, key: string): Pair<unknown, unknown> | undefin
   return undefined;
 }
 
+/** Raw string metadata on a YAML node or document (comments, spaceBefore is boolean). */
+function nodeString(node: unknown, key: string): string | undefined {
+  if (typeof node !== "object" || node === null) return undefined;
+  const value = (node as unknown as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function setNodeString(node: unknown, key: string, value: string | undefined): void {
+  if (typeof node !== "object" || node === null) return;
+  const record = node as unknown as Record<string, unknown>;
+  if (value === undefined || value === "") delete record[key];
+  else record[key] = value;
+}
+
+function setNodeFlag(node: unknown, key: string, value: boolean): void {
+  if (typeof node !== "object" || node === null) return;
+  (node as unknown as Record<string, unknown>)[key] = value;
+}
+
+/** True when a `#` comment follows `profiles:` on the same line of the repo config text. */
+function commentFollowsKeyOnSameLine(text: string, keyNode: unknown): boolean {
+  if (!isScalar(keyNode) || !keyNode.range) return false;
+  const start = keyNode.range[1];
+  const lineEnd = text.indexOf("\n", start);
+  const rest = text.slice(start, lineEnd === -1 ? text.length : lineEnd);
+  return /(^|[ \t:])#/.test(rest);
+}
+
+/** Comments of the repo's `profiles:` section, split into the parts that own them. */
+interface ProfilesComments {
+  /** A comment on the `profiles:` line itself; it describes the section key, never a model. */
+  sameLine?: string;
+  /** Earlier paragraphs describing the section. */
+  section?: string;
+  /** The last paragraph: the first model's own comment. */
+  firstModel?: string;
+}
+
+/**
+ * Split the `profiles` map's commentBefore. yaml attaches every leading comment to the map node:
+ * the first line may be an inline comment after `profiles:`, and the last paragraph (after the last
+ * blank line) belongs to the first model. Blank lines inside earlier paragraphs stay as "\n\n".
+ */
+function splitProfilesCommentBefore(
+  commentBefore: string | undefined,
+  sameLine: boolean,
+): ProfilesComments {
+  if (commentBefore === undefined || commentBefore === "") return {};
+  const lines = commentBefore.split("\n");
+  let sameLineText: string | undefined;
+  if (sameLine && lines.length > 0) sameLineText = lines.shift();
+  const paragraphs: string[] = [];
+  let paragraph: string[] = [];
+  for (const line of lines) {
+    if (line === "") {
+      if (paragraph.length > 0) {
+        paragraphs.push(paragraph.join("\n"));
+        paragraph = [];
+      }
+    } else {
+      paragraph.push(line);
+    }
+  }
+  if (paragraph.length > 0) paragraphs.push(paragraph.join("\n"));
+  const parts: ProfilesComments = {};
+  if (sameLineText !== undefined) parts.sameLine = sameLineText;
+  if (paragraphs.length > 0) {
+    parts.firstModel = paragraphs[paragraphs.length - 1];
+    if (paragraphs.length > 1) parts.section = paragraphs.slice(0, -1).join("\n\n");
+  }
+  return parts;
+}
+
+/** The commentBefore left on the repo's profiles map after its first model leaves. */
+function sectionCommentBefore(parts: ProfilesComments): string | undefined {
+  const chunks: string[] = [];
+  if (parts.sameLine !== undefined) chunks.push(parts.sameLine);
+  if (parts.section !== undefined) chunks.push(parts.section);
+  return chunks.length > 0 ? chunks.join("\n") : undefined;
+}
+
+/** The comment going on the first moved model: section paragraphs (if the section goes) then its own. */
+function firstMovedComment(
+  parts: ProfilesComments,
+  sectionRemoved: boolean,
+  includeFirstModel: boolean,
+): string | undefined {
+  const chunks: string[] = [];
+  if (sectionRemoved && parts.section !== undefined) chunks.push(parts.section);
+  if (includeFirstModel && parts.firstModel !== undefined) chunks.push(parts.firstModel);
+  return chunks.length > 0 ? chunks.join("\n\n") : undefined;
+}
+
+/** Put `comment` above a model key, ahead of any comment the key already carries. */
+function addCommentBefore(node: unknown, comment: string | undefined): void {
+  if (comment === undefined || comment === "") return;
+  const existing = nodeString(node, "commentBefore");
+  const combined = existing !== undefined && existing !== "" ? `${comment}\n\n${existing}` : comment;
+  setNodeString(node, "commentBefore", combined);
+}
+
+/** Attach a removed section's trailing comment before the next top-level key. */
+function attachTrailingToKey(key: unknown, comment: string, hasPrevious: boolean): void {
+  let text = comment;
+  let leadingBlank = false;
+  while (text.startsWith("\n")) {
+    text = text.slice(1);
+    leadingBlank = true;
+  }
+  if (leadingBlank && hasPrevious) setNodeFlag(key, "spaceBefore", true);
+  if (text === "") return;
+  const existing = nodeString(key, "commentBefore");
+  const combined = existing !== undefined && existing !== "" ? `${text}\n${existing}` : text;
+  setNodeString(key, "commentBefore", combined);
+}
+
+/** Attach a removed last section's trailing comment at the end of the repo document. */
+function attachTrailingToDocument(doc: ParsedDoc, comment: string): void {
+  if (comment === "") return;
+  const existing = nodeString(doc, "comment");
+  const combined = existing !== undefined && existing !== "" ? `${comment}\n${existing}` : comment;
+  setNodeString(doc, "comment", combined);
+}
+
 // ---------------------------------------------------------------------------
 // Planning
 // ---------------------------------------------------------------------------
@@ -469,6 +593,34 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
   const removed = new Set(plan.models.filter((m) => m.action !== "keep-override").map((m) => m.name));
   refuseAnchorsOrAliases(repoDoc, removed, repoFile);
 
+  // The repo profiles section's comments belong either to the section, to its first model, or
+  // (a trailing map comment) to the lines after it. Decide their owners before anything moves.
+  const profilesPair = pairOf(repoDoc.contents, "profiles");
+  const repoProfilesMap = profilesPair?.value;
+  let firstModelName: string | undefined;
+  let firstModelLeaves = false;
+  let sectionRemoved = false;
+  let profilesComments: ProfilesComments = {};
+  if (isMap(repoProfilesMap)) {
+    const firstPair = repoProfilesMap.items[0];
+    const firstKey = firstPair?.key;
+    if (isScalar(firstKey)) firstModelName = String(firstKey.value);
+    firstModelLeaves = firstModelName !== undefined && removed.has(firstModelName);
+    if (removed.size > 0) {
+      sectionRemoved = !repoProfilesMap.items.some((pair) => {
+        const name = isScalar(pair.key) ? String(pair.key.value) : undefined;
+        return name === undefined || !removed.has(name);
+      });
+      if (profilesPair !== undefined) {
+        const sameLine = commentFollowsKeyOnSameLine(repoText, profilesPair.key);
+        profilesComments = splitProfilesCommentBefore(
+          nodeString(repoProfilesMap, "commentBefore"),
+          sameLine,
+        );
+      }
+    }
+  }
+
   const limitLines: string[] = [];
   const storedLimitVars = new Set<"contextWindow" | "maxOutputTokens">();
   let limitsSkipped = false;
@@ -497,11 +649,11 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
     // An empty flow `profiles: {}` becomes a block map when the first model joins it, as edits do.
     const targetProfiles = profilesMap;
     if (targetProfiles.flow === true && targetProfiles.items.length === 0) targetProfiles.flow = false;
-    const repoProfilesMap = pairOf(repoDoc.contents, "profiles")?.value;
     if (!isMap(repoProfilesMap)) {
       throw new HarnessError("BAD_CONFIG", `${repoFile}: the repo profiles section is not a mapping.`);
     }
     const limits = o.storeLimits ? plan.limits : undefined;
+    const firstMovedName = moved[0]?.name;
     for (const { name } of moved) {
       const pair = pairOf(repoProfilesMap, name);
       if (!pair) {
@@ -527,7 +679,18 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
           limitLines.push(`Stored limits on model '${name}': ${stored.join(", ")}.`);
         }
       }
-      const movedPair = new Pair<unknown, unknown>(cloneNode(pair.key), valueNode);
+      const keyNode = cloneNode(pair.key);
+      if (name === firstMovedName) {
+        addCommentBefore(
+          keyNode,
+          firstMovedComment(
+            profilesComments,
+            sectionRemoved,
+            firstModelLeaves && name === firstModelName,
+          ),
+        );
+      }
+      const movedPair = new Pair<unknown, unknown>(keyNode, valueNode);
       copyNodeMeta(pair, movedPair);
       targetProfiles.items.push(movedPair);
     }
@@ -540,10 +703,16 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
   let repoNewText: string | undefined;
   if (removed.size > 0) {
     const untouchedRepo = repoDoc.toString({ lineWidth: 0 });
-    const profiles = pairOf(repoDoc.contents, "profiles")?.value;
+    const profiles = repoProfilesMap;
     if (!isMap(profiles)) {
       throw new HarnessError("BAD_CONFIG", `${repoFile}: the repo profiles section is not a mapping.`);
     }
+    const rootMap = repoDoc.contents;
+    const rootProfilesIndex =
+      isMap(rootMap) && profilesPair !== undefined ? rootMap.items.indexOf(profilesPair) : -1;
+    const nextTopPair =
+      isMap(rootMap) && rootProfilesIndex >= 0 ? rootMap.items[rootProfilesIndex + 1] : undefined;
+    const hasPreviousTop = rootProfilesIndex > 0;
     for (const name of removed) {
       const at = profiles.items.findIndex((pair) => isScalar(pair.key) && String(pair.key.value) === name);
       if (at === -1) {
@@ -554,7 +723,17 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
       }
       profiles.items.splice(at, 1);
     }
-    if (profiles.items.length === 0) repoDoc.deleteIn(["profiles"]);
+    if (profiles.items.length === 0) {
+      const trailing = nodeString(profiles, "comment");
+      repoDoc.deleteIn(["profiles"]);
+      if (trailing !== undefined && trailing !== "") {
+        if (nextTopPair !== undefined) attachTrailingToKey(nextTopPair.key, trailing, hasPreviousTop);
+        else attachTrailingToDocument(repoDoc, trailing);
+      }
+    } else if (firstModelLeaves) {
+      // The first model left: its paragraph goes with it, never above the next model.
+      setNodeString(profiles, "commentBefore", sectionCommentBefore(profilesComments));
+    }
     repoNewText = documentText(repoFile, repoText, untouchedRepo, repoDoc);
     // The repo config against the new shared models must validate before anything is written.
     parseConfig(docRaw(parseYamlDoc(repoNewText, repoFile)) ?? {}, repoFile, newSharedProfiles);
