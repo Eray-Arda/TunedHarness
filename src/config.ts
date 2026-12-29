@@ -3,6 +3,7 @@ import { join, posix } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
+import { readSharedProfiles } from "./shared-models.js";
 
 export const BACKENDS = ["opencode-go", "anthropic", "custom", "deepseek"] as const;
 export type Backend = (typeof BACKENDS)[number];
@@ -286,6 +287,9 @@ const profileSchema = z
     };
   });
 
+/** The `profiles:` mapping, shared by repo configs and `$HARNESS_HOME/models.yaml`. */
+const profilesRecordSchema = z.record(z.string(), profileSchema);
+
 /**
  * A `worktree.link` entry, normalised to `a/b` form: a trailing slash or leading `./` would keep the
  * exclude pattern from matching the symlink, which then gets committed and replaces the real directory.
@@ -343,7 +347,7 @@ const configSchema = z.object({
       allowLocalBinding: false,
       mcpServers: {},
     }),
-  profiles: z.record(z.string(), profileSchema).default({}),
+  profiles: profilesRecordSchema.default({}),
   notify: z
     .object({
       command: z.string().trim().min(1),
@@ -370,7 +374,43 @@ const configSchema = z.object({
     .default({ link: [] }),
 });
 
-export function loadConfig(repoRoot: string): HarnessConfig {
+/** Where a profile came from when repo and shared `models.yaml` are merged. */
+export type ProfileSource = "shared" | "repo" | "repo-override";
+
+/**
+ * Validate the `profiles` mapping of a `$HARNESS_HOME/models.yaml` document. The file allows exactly
+ * one top-level key, `profiles`; a null document (empty or comment-only) or a null `profiles` value
+ * means no shared models. Any other invalidity is BAD_CONFIG naming `file`.
+ */
+export function parseProfiles(raw: unknown, file: string): Record<string, Profile> {
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new HarnessError("BAD_CONFIG", `${file}: expected a mapping with an optional \`profiles\` key`);
+  }
+  const extra = Object.keys(raw).filter((key) => key !== "profiles");
+  if (extra.length > 0) {
+    throw new HarnessError(
+      "BAD_CONFIG",
+      `${file}: unknown top-level key${extra.length > 1 ? "s" : ""} '${extra.join("', '")}'; models.yaml allows only \`profiles\``,
+    );
+  }
+  const profiles = (raw as { profiles?: unknown }).profiles;
+  if (profiles === null || profiles === undefined) return {};
+  const parsed = profilesRecordSchema.safeParse(profiles);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
+      .join("; ");
+    throw new HarnessError("BAD_CONFIG", `${file}: ${detail}`);
+  }
+  return parsed.data;
+}
+
+/** Read the repo config and merge `$HARNESS_HOME/models.yaml` into it, reporting each profile's source. */
+export function loadConfigWithSources(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { config: HarnessConfig; sources: Record<string, ProfileSource> } {
   const file = join(repoRoot, ".harness", "config.yaml");
   let text: string;
   try {
@@ -384,11 +424,26 @@ export function loadConfig(repoRoot: string): HarnessConfig {
   } catch (e) {
     throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${(e as Error).message}`);
   }
-  return parseConfig(raw, file);
+  const shared = readSharedProfiles(env);
+  const cfg = parseConfig(raw, file, shared);
+  const sources: Record<string, ProfileSource> = {};
+  for (const name of Object.keys(shared)) sources[name] = "shared";
+  for (const name of Object.keys(cfg.profiles)) {
+    sources[name] = Object.hasOwn(shared, name) ? "repo-override" : "repo";
+  }
+  return { config: { ...cfg, profiles: { ...shared, ...cfg.profiles } }, sources };
 }
 
-/** Validate an already-parsed config document (schema, role/profile links and MCP server roles). */
-export function parseConfig(raw: unknown, file: string): HarnessConfig {
+export function loadConfig(repoRoot: string, env: NodeJS.ProcessEnv = process.env): HarnessConfig {
+  return loadConfigWithSources(repoRoot, env).config;
+}
+
+/**
+ * Validate an already-parsed config document (schema, role/profile links and MCP server roles).
+ * `shared` (profiles from `$HARNESS_HOME/models.yaml`) joins the repo profiles when roles are
+ * checked; the returned config keeps only the repo's own profiles.
+ */
+export function parseConfig(raw: unknown, file: string, shared: Record<string, Profile> = {}): HarnessConfig {
   const parsed = configSchema.safeParse(raw);
   if (!parsed.success) {
     const detail = parsed.error.issues
@@ -397,11 +452,12 @@ export function parseConfig(raw: unknown, file: string): HarnessConfig {
     throw new HarnessError("BAD_CONFIG", `${file}: ${detail}`);
   }
   const cfg = parsed.data as HarnessConfig;
+  const known = { ...shared, ...cfg.profiles };
   for (const [role, { profile }] of Object.entries(cfg.roles)) {
-    if (!cfg.profiles[profile]) {
+    if (!known[profile]) {
       throw new HarnessError(
         "BAD_CONFIG",
-        `${file}: role '${role}' refers to unknown profile '${profile}' (profiles: ${Object.keys(cfg.profiles).join(", ") || "none"})`,
+        `${file}: role '${role}' refers to unknown profile '${profile}' (profiles: ${Object.keys(known).join(", ") || "none"}); add it with \`harness settings\``,
       );
     }
   }
