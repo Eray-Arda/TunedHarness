@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isMap, isScalar, parse, parseDocument, type Document } from "yaml";
+import { isMap, isScalar, isSeq, parse, parseDocument, type Document } from "yaml";
 import { parseConfig, parseProfiles, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { withLockSync } from "./lock.js";
@@ -85,21 +86,40 @@ export function docRaw(doc: ParsedDoc): unknown {
   return doc.contents === null ? null : doc.toJS();
 }
 
-/** Write text to `file` atomically (temp file + rename), keeping its mode; `mode` overrides. */
+/**
+ * Write text to `file` atomically (temp file + rename), keeping its mode; `mode` overrides.
+ * A symlinked file is followed: the temp file is written beside the real file and renamed onto it,
+ * so the link stays a link and the real file keeps its mode. A dangling link is BAD_CONFIG; a
+ * missing file is created at `file` itself.
+ */
 export function writeAtomic(file: string, text: string, mode?: number): void {
+  let real = file;
+  let isLink = false;
+  try {
+    isLink = lstatSync(file).isSymbolicLink();
+  } catch {
+    /* the file does not exist yet; writing creates it at `file` */
+  }
+  if (isLink) {
+    try {
+      real = realpathSync(file);
+    } catch (e) {
+      throw new HarnessError("BAD_CONFIG", `${file}: broken symlink: ${(e as Error).message}`);
+    }
+  }
   let target = mode;
   if (target === undefined) {
     try {
-      target = statSync(file).mode & 0o777;
+      target = statSync(real).mode & 0o777;
     } catch {
       target = undefined;
     }
   }
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const tmp = `${real}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
     writeFileSync(tmp, text, target === undefined ? undefined : { mode: target });
     if (target !== undefined) chmodSync(tmp, target);
-    renameSync(tmp, file);
+    renameSync(tmp, real);
   } catch (e) {
     try {
       rmSync(tmp, { force: true });
@@ -270,6 +290,15 @@ function sectionHoldsComments(doc: ParsedDoc, sectionPath: unknown[]): boolean {
 }
 
 /**
+ * True when the section at `sectionPath` holds a comment of its own (on its key or value node), so
+ * an emptied section must be kept rather than pruned. `sectionPath` is resolved like an edit path.
+ * Shared by every pruner so all of them keep such sections.
+ */
+export function sectionHasOwnComment(doc: ParsedDoc, sectionPath: string[]): boolean {
+  return sectionHoldsComments(doc, resolvePath(doc, sectionPath));
+}
+
+/**
  * Delete a section that became empty, walking up while sections empty out. Flow maps (`{}`) and
  * sections holding a comment of their own stay, so their bytes and comments survive.
  */
@@ -327,13 +356,17 @@ function plainCopy(value: unknown): unknown {
   return out;
 }
 
+/** Assign `segment` on a plain-data container; a list only accepts an integer index within its length. */
 function assignChild(container: unknown, segment: string, value: unknown): void {
   if (Array.isArray(container)) {
     const index = Number(segment);
-    if (Number.isInteger(index) && index >= 0) {
-      while (container.length < index) container.push(null);
-      container[index] = value;
+    if (!Number.isInteger(index) || index < 0 || index >= container.length) {
+      throw new HarnessError(
+        "BAD_ARGS",
+        `Invalid list index '${segment}' in config edit path: a list position must be an integer within the current length.`,
+      );
     }
+    container[index] = value;
     return;
   }
   if (container !== null && typeof container === "object") {
@@ -391,17 +424,22 @@ function prunePlain(expected: unknown, deletedPath: string[], doc: ParsedDoc): v
 }
 
 /**
- * Prepare a `setIn` target: replace null scalar parents along the path with an empty block map
+ * Prepare a `setIn` target: replace any scalar parent along the path with an empty block map
  * (doc.setIn throws on those) and turn an empty flow map into a block map, so an added key is
- * written in block style.
+ * written in block style. A list parent refuses the edit: BAD_ARGS naming the dotted key.
  */
 function prepareForAdd(doc: ParsedDoc, path: string[]): void {
   const resolved = resolvePath(doc, path);
   for (let depth = 1; depth < resolved.length; depth++) {
     const node = doc.getIn(resolved.slice(0, depth), true);
     if (node === undefined) return; // absent intermediates are created by setIn itself
-    if (isScalar(node) && node.value === null) {
+    if (isScalar(node)) {
       doc.setIn(resolved.slice(0, depth), doc.createNode({}));
+    } else if (isSeq(node)) {
+      throw new HarnessError(
+        "BAD_ARGS",
+        `Cannot add under the list at '${path.slice(0, depth).join(".")}'.`,
+      );
     } else if (isMap(node) && node.flow === true && node.items.length === 0) {
       node.flow = false;
     }
@@ -480,6 +518,10 @@ export function applyEdits(
 ): void {
   for (const edit of edits) assertSafePath(edit.path);
   const file = targetFile(target, repoRoot, env);
+  if (target === "repo" && !existsSync(file)) {
+    // Check before the lock is taken: a wrong repoRoot must not create any directory.
+    throw new HarnessError("NO_CONFIG", `No config at ${file}. Run \`harness init\` to create one.`);
+  }
   if (target === "shared") ensureSharedDir(dirname(file));
   withLockSync(lockFileFor(file), () => {
     const text = readTargetText(file, target);
@@ -515,15 +557,19 @@ export function applyEdits(
     }
 
     // Apply the edits to a copy of the plain data (the expected result) and decide each edit.
+    // Splice plans are unique per path: when a path is edited twice, the last edit wins and only
+    // its plan survives.
     let expected: unknown = plainCopy(raw);
     const decisions: { edit: ConfigEdit; apply: boolean }[] = [];
-    const plans: Splice[] = [];
+    const plansByKey = new Map<string, Splice>();
     let allSpliceable = true;
     let changed = 0;
     for (const edit of edits) {
+      const key = JSON.stringify(edit.path);
       const onDisk = valueAtPath(expected, edit.path);
       if (edit.value === undefined) {
         const apply = onDisk !== undefined; // deleting an absent key is a no-op
+        plansByKey.delete(key); // the path ends deleted: no splice may write a value there
         if (apply) {
           changed++;
           deleteAtPath(expected, edit.path);
@@ -536,8 +582,11 @@ export function applyEdits(
       if (apply) {
         changed++;
         const plan = splicePlanFor(text, doc, edit);
-        if (plan) plans.push(plan);
-        else allSpliceable = false;
+        if (plan) plansByKey.set(key, plan);
+        else {
+          plansByKey.delete(key);
+          allSpliceable = false;
+        }
         // An empty document has no root mapping yet; adding a key starts one (as doc.setIn does).
         if (expected === null || expected === undefined) expected = {};
         setAtPath(expected, edit.path, edit.value);
@@ -564,9 +613,19 @@ export function applyEdits(
     const n1 = doc.toString({ lineWidth: 0 });
 
     // Write the first candidate that re-parses to exactly the expected data; splice first, then
-    // the line-preserving rewrite, then the edited document's own printing.
+    // the line-preserving rewrite, then the edited document's own printing. Splices are used only
+    // when all edits are spliceable and no two planned ranges overlap.
+    const plans = [...plansByKey.values()];
+    let rangesOverlap = false;
+    const byStart = [...plans].sort((a, b) => a.start - b.start);
+    for (let i = 1; i < byStart.length; i++) {
+      if (byStart[i].start < byStart[i - 1].end) {
+        rangesOverlap = true;
+        break;
+      }
+    }
     const candidates: (string | undefined)[] = [];
-    if (allSpliceable) candidates.push(applySplices(text, plans));
+    if (allSpliceable && !rangesOverlap) candidates.push(applySplices(text, plans));
     candidates.push(linePreservingRewrite(text, untouched, n1));
     candidates.push(n1);
     for (const candidate of candidates) {

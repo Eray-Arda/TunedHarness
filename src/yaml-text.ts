@@ -167,7 +167,8 @@ function lcsMatch(n0Lines: string[], n1Lines: string[]): number[] {
  * and consecutively, in the edited printing, the group's original lines are written byte for byte;
  * when only part of a group matches, that part comes from the edited printing. Blank lines between
  * two preserved neighbouring groups keep the original bytes (the printer collapses several blank
- * lines into one). The file's line ending (CRLF or LF) and its final newline are preserved.
+ * lines into one), and the file's leading and trailing blank lines are kept as they are. The file's
+ * line ending (CRLF or LF) and its final newline are preserved.
  * Undefined when n0 does not correspond to the original text, in which case the caller uses n1.
  */
 export function linePreservingRewrite(original: string, n0: string, n1: string): string | undefined {
@@ -202,6 +203,9 @@ export function linePreservingRewrite(original: string, n0: string, n1: string):
   });
 
   const out: string[] = [];
+  // The blank lines around the sections belong to no group (groups cover every non-blank line),
+  // so the file's leading blank lines are untouched: keep them before everything else.
+  for (let o = 0; o < groups[0].origStart; o++) out.push(originalLines[o]);
   const emitted = new Set<number>();
   let previousGroup = -2; // index of the last preserved group written; -2 when none was written yet
   let buffer: string[] = [];
@@ -233,6 +237,10 @@ export function linePreservingRewrite(original: string, n0: string, n1: string):
     j++;
   }
   out.push(...buffer);
+  // The lines after the last group are blank (every non-blank original line is in a group): the
+  // file's trailing blank lines are untouched, so keep them at the end.
+  const lastGroupEnd = groups[groups.length - 1].origEnd;
+  for (let o = lastGroupEnd; o < originalLines.length; o++) out.push(originalLines[o]);
 
   let result = out.join(eol);
   if (endsWithNewline) result += eol;

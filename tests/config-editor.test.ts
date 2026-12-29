@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -738,5 +739,356 @@ profiles:
     expect(readSharedProfiles(env)["123"]).toBeUndefined();
     expect(readSharedProfiles(env).other!.model).toBe("m2");
     expect(readText(file)).not.toMatch(/^\s*123:/gm);
+  });
+
+  it("replaces a scalar parent with a map when adding a nested key", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  mcpServers:
+    brave:
+      command: npx
+      cache: true
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [
+      { path: ["helper", "mcpServers", "brave", "cache", "ttlHours"], value: 24 },
+    ], env);
+
+    // The scalar `cache: true` becomes a map holding the new key; every other byte is kept.
+    expect(readText(configPath(repo))).toBe(
+      config.replace("      cache: true\n", "      cache:\n        ttlHours: 24\n"),
+    );
+    const raw = readRaw("repo", repo, env) as {
+      helper: { mcpServers: { brave: Record<string, unknown> } };
+    };
+    expect(raw.helper.mcpServers.brave).toEqual({ command: "npx", cache: { ttlHours: 24 } });
+    expect(loadConfig(repo, env).helper.mcpServers.brave!.cache).toEqual({
+      ttlHours: 24,
+      tools: {},
+      ignoreCaseArgs: [],
+    });
+  });
+
+  it("refuses to add under a list parent with BAD_ARGS naming the dotted key", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  mcpServers:
+    brave:
+      command: npx
+      tags:
+        - one
+        - two
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+    const before = readText(configPath(repo));
+
+    const e = codeOf(() =>
+      applyEdits("repo", repo, [
+        { path: ["helper", "mcpServers", "brave", "tags", "0", "command"], value: "x" },
+      ], env),
+    );
+    expect(e.code).toBe("BAD_ARGS");
+    expect(e.message).toContain("helper.mcpServers.brave.tags");
+    expect(readText(configPath(repo))).toBe(before);
+  });
+
+  it("keeps a commented section when its last key is deleted, and it still loads", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  # helper comment
+  mcpServers: # user's servers
+    brave:
+      command: npx
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["helper", "mcpServers", "brave"], value: undefined }], env);
+
+    const text = readText(configPath(repo));
+    // Both comments and the section keys stay; the emptied mcpServers is not null but {}.
+    expect(text).toContain("# helper comment");
+    expect(text).toContain("mcpServers:");
+    expect(text).not.toContain("brave");
+    const cfg = loadConfig(repo, env);
+    expect(cfg.helper.mcpServers).toEqual({});
+    expect(cfg.helper.timeoutMinutes).toBe(30);
+  });
+
+  it("checks expect on a delete: mismatch refuses, match writes the exact result", () => {
+    const repo = makeRepo(BASE);
+    const { env } = makeHome();
+    const before = readText(configPath(repo));
+
+    // The shown value is not what is on disk: refuse and change nothing.
+    const e = codeOf(() =>
+      applyEdits("repo", repo, [
+        { path: ["helper", "timeoutMinutes"], value: undefined, expect: { value: 45 } },
+      ], env),
+    );
+    expect(e.code).toBe("CHANGED");
+    expect(e.message).toContain("helper.timeoutMinutes");
+    expect(readText(configPath(repo))).toBe(before);
+
+    // The shown value matches: the delete applies and the emptied section is pruned.
+    applyEdits("repo", repo, [
+      { path: ["helper", "timeoutMinutes"], value: undefined, expect: { value: 30 } },
+    ], env);
+    expect(readText(configPath(repo))).toBe(
+      `# top comment stays
+maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`,
+    );
+    expect(loadConfig(repo, env).helper.timeoutMinutes).toBe(30); // the default, once the key is gone
+  });
+
+  it("writes the exact result when expect matches a scalar edit", () => {
+    const repo = makeRepo(BASE);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [
+      { path: ["helper", "timeoutMinutes"], value: 45, expect: { value: 30 } },
+    ], env);
+
+    expect(readText(configPath(repo))).toBe(BASE.replace("timeoutMinutes: 30", "timeoutMinutes: 45"));
+  });
+
+  it("applies two edits of one path with the last one winning", () => {
+    const repo = makeRepo(BASE);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [
+      { path: ["maxParallel"], value: 9 },
+      { path: ["maxParallel"], value: 11 },
+    ], env);
+
+    expect(readText(configPath(repo))).toBe(BASE.replace("maxParallel: 2", "maxParallel: 11"));
+    expect(loadConfig(repo, env).maxParallel).toBe(11);
+  });
+
+  it("applies a parent edit and a child edit of it in order", () => {
+    const repo = makeRepo(BASE);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [
+      { path: ["helper"], value: { timeoutMinutes: 30, stallMinutes: 10 } },
+      { path: ["helper", "stallMinutes"], value: 15 },
+    ], env);
+
+    expect(readText(configPath(repo))).toBe(
+      `# top comment stays
+maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  timeoutMinutes: 30
+  stallMinutes: 15
+`,
+    );
+    expect(loadConfig(repo, env).helper.stallMinutes).toBe(15);
+  });
+
+  it("does not create directories when the repo config is missing", () => {
+    const parent = mkdtempSync(join(tmpdir(), "harness-editor-missing-"));
+    dirs.push(parent);
+    const repo = join(parent, "no-such-repo");
+    const { env } = makeHome();
+
+    const e = codeOf(() => applyEdits("repo", repo, [{ path: ["maxParallel"], value: 5 }], env));
+    expect(e.code).toBe("NO_CONFIG");
+    expect(existsSync(repo)).toBe(false); // not even the repo directory was created
+    expect(existsSync(join(repo, ".harness"))).toBe(false);
+  });
+
+  it("refuses list index edits that would pad a list or use a non-integer index", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  mcpServers:
+    brave:
+      command: npx
+      tags:
+        - one
+        - two
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+    const before = readText(configPath(repo));
+
+    // An index beyond the end would pad the list: refused, and the file is untouched.
+    const beyond = codeOf(() =>
+      applyEdits("repo", repo, [
+        { path: ["helper", "mcpServers", "brave", "tags", "5"], value: "x" },
+      ], env),
+    );
+    expect(beyond.code).toBe("BAD_ARGS");
+    expect(readText(configPath(repo))).toBe(before);
+
+    // A non-integer segment on a list is refused too.
+    const nonInteger = codeOf(() =>
+      applyEdits("repo", repo, [
+        { path: ["helper", "mcpServers", "brave", "tags", "first"], value: "x" },
+      ], env),
+    );
+    expect(nonInteger.code).toBe("BAD_ARGS");
+    expect(nonInteger.message).toContain("first");
+    expect(readText(configPath(repo))).toBe(before);
+  });
+
+  it("writes through a symlinked config, keeping the link and the real file's mode", () => {
+    const parent = mkdtempSync(join(tmpdir(), "harness-editor-link-"));
+    dirs.push(parent);
+    const realDir = join(parent, "real");
+    mkdirSync(realDir);
+    const realFile = join(realDir, "config.yaml");
+    writeFileSync(realFile, BASE);
+    chmodSync(realFile, 0o640);
+    const repo = join(parent, "repo");
+    mkdirSync(join(repo, ".harness"));
+    const link = join(repo, ".harness", "config.yaml");
+    symlinkSync(realFile, link);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["maxParallel"], value: 5 }], env);
+
+    // The link is still a link, the real file holds the edit with its mode, and nothing else
+    // (lock, guard or temp file) appeared beside the real file.
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readText(link)).toBe(readText(realFile));
+    expect(readText(realFile)).toBe(BASE.replace("maxParallel: 2", "maxParallel: 5"));
+    expect(statSync(realFile).mode & 0o777).toBe(0o640);
+    expect(readdirSync(realDir)).toEqual(["config.yaml"]);
+    expect(existsSync(lockPath(repo))).toBe(false); // the lock was taken and released at the link
+  });
+
+  it("refuses a dangling symlinked models.yaml with BAD_CONFIG and writes nothing", () => {
+    const parent = mkdtempSync(join(tmpdir(), "harness-editor-dangling-"));
+    dirs.push(parent);
+    const home = join(parent, "home");
+    mkdirSync(home);
+    const missingTarget = join(parent, "missing-models.yaml");
+    const link = join(home, "models.yaml");
+    symlinkSync(missingTarget, link);
+    const env: NodeJS.ProcessEnv = { HARNESS_HOME: home };
+
+    const e = codeOf(() =>
+      applyEdits("shared", undefined, [
+        { path: ["profiles", "x"], value: { backend: "opencode-go", model: "m" } },
+      ], env),
+    );
+    expect(e.code).toBe("BAD_CONFIG");
+    expect(e.message).toContain("symlink");
+    expect(lstatSync(link).isSymbolicLink()).toBe(true); // the link itself is untouched
+    expect(existsSync(missingTarget)).toBe(false); // nothing was written at the target
+    expect(readdirSync(home)).toEqual(["models.yaml"]); // no lock or temp file left behind
+  });
+
+  it("keeps leading, trailing and section-adjacent blank lines", () => {
+    const config = `
+maxParallel: 2
+
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+
+helper:
+  timeoutMinutes: 30
+
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    // A structural edit inside helper: the blank lines around the sections must stay.
+    applyEdits("repo", repo, [{ path: ["helper", "maxTurns"], value: 60 }], env);
+
+    const text = readText(configPath(repo));
+    expect(text.startsWith("\nmaxParallel: 2\n\nroles:")).toBe(true);
+    expect(text.endsWith("  timeoutMinutes: 30\n  maxTurns: 60\n\n")).toBe(true);
+    expect(loadConfig(repo, env).helper.maxTurns).toBe(60);
+  });
+
+  it("keeps anchors, aliases and a merge key exactly when an unrelated scalar is edited", () => {
+    const config = `maxParallel: 2
+defaults: &defaults
+  timeoutMinutes: 30
+helper:
+  <<: *defaults
+  mcpServers: {}
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["maxParallel"], value: 4 }], env);
+
+    expect(readText(configPath(repo))).toBe(config.replace("maxParallel: 2", "maxParallel: 4"));
+    expect(loadConfig(repo, env).maxParallel).toBe(4);
+    expect(loadConfig(repo, env).helper.timeoutMinutes).toBe(30); // the merge key still resolves
+  });
+
+  it("changes only that place when editing a value written as an alias", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  maxBudgetUsd: &budget 2
+  stallMinutes: *budget
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["helper", "stallMinutes"], value: 5 }], env);
+
+    // Only the aliased value changes; the anchored value and its anchor keep their bytes.
+    expect(readText(configPath(repo))).toBe(config.replace("  stallMinutes: *budget", "  stallMinutes: 5"));
+    expect(loadConfig(repo, env).helper.stallMinutes).toBe(5);
+    expect(loadConfig(repo, env).helper.maxBudgetUsd).toBe(2);
+  });
+
+  it("edits a generated 2000-line config in under two seconds", () => {
+    const pad = (i: number): string => String(i).padStart(4, "0");
+    const lines = ["maxParallel: 2", "roles:"];
+    for (let i = 0; i < 999; i++) lines.push(`  role${pad(i)}: { profile: p${pad(i)} }`);
+    lines.push("profiles:");
+    for (let i = 0; i < 999; i++) lines.push(`  p${pad(i)}: { backend: opencode-go, model: m${pad(i)} }`);
+    const config = `${lines.join("\n")}\n`;
+    expect(config.split("\n").length).toBeGreaterThanOrEqual(2000);
+
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    const start = Date.now();
+    applyEdits("repo", repo, [{ path: ["maxParallel"], value: 4 }], env);
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeLessThan(2000);
+    expect(readText(configPath(repo))).toBe(config.replace("maxParallel: 2", "maxParallel: 4"));
+    expect(loadConfig(repo, env).maxParallel).toBe(4);
   });
 });
