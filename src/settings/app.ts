@@ -10,18 +10,21 @@ import { createKeyParser } from "../watch-state.js";
 import { runEffectSync, type EffectContext } from "./actions.js";
 import { loadSettingsData } from "./data.js";
 import {
+  activeTabBlocked,
   clearAllSecrets,
   clearShellStatus,
-  deliverShell,
+  deliverToShell,
   failActiveTab,
   initialShell,
   reduceShell,
   refreshShell,
+  routeResult,
   tickShell,
   viewShell,
   withShellStatus,
   type ShellState,
 } from "./shell.js";
+import type { McpTabState } from "./tab-mcp.js";
 import type { AsyncResult, Effect, SettingsData, TabId } from "./types.js";
 
 /**
@@ -69,11 +72,21 @@ const CURSOR_HOME = "\x1b[H";
 const CLEAR_LINE = "\x1b[K";
 const CLEAR_BELOW = "\x1b[J";
 const TICK_MS = 120;
+/** While a repo tab is blocked, the data reloads about every 2 s, so a fixed file shows itself. */
+const BLOCKED_RELOAD_MS = 2000;
 
 function errorText(e: unknown): string {
   if (e instanceof Error && e.message) return e.message;
   if (typeof e === "string" && e.length > 0) return e;
   return String(e);
+}
+
+/**
+ * The text of the one line drawn when rendering itself failed: control characters removed (a raw
+ * escape sequence must never reach the terminal) and cut to the width.
+ */
+export function renderErrorText(message: string, width: number): string {
+  return truncate(safeText(message), Math.max(1, width));
 }
 
 function sourceText(source: ProfileSource): string {
@@ -222,7 +235,7 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     } catch (e) {
       try {
         const size = sizeNow();
-        safeWrite(CURSOR_HOME + truncate(errorText(e), Math.max(1, size.columns - 1)) + CLEAR_LINE + CLEAR_BELOW);
+        safeWrite(CURSOR_HOME + renderErrorText(errorText(e), size.columns - 1) + CLEAR_LINE + CLEAR_BELOW);
       } catch {
         /* closed output */
       }
@@ -235,12 +248,28 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
   };
 
   const aborts = new Map<number, AbortController>();
+  /**
+   * Which tab started which asynchronous work: request ids (model list/test) and probe names.
+   * Results travel to the tab that started them, even when another tab is active.
+   */
+  const requestTabs = new Map<number, TabId>();
+  const probeTabs = new Map<string, TabId>();
+
+  /** Running MCP server probes: name -> abort controller. A probe ends on quit, when the user
+   * leaves its test screen, and when another probe starts, so its child process never outlives it. */
+  const probes = new Map<string, AbortController>();
   let probeSeq = 0;
+  /** When the data last reloaded because a repo tab was blocked (key press or the 2 s tick). */
+  let lastBlockedReload = 0;
 
   const startProbe = (name: string): void => {
     const sv = data.servers.find((s) => s.name === name);
     if (sv === undefined) {
-      shellState = withShellStatus(shellState, "error", `MCP server '${name}' not found.`);
+      // The server is gone (removed on disk while the test screen was open): return the tab to
+      // its list with the message instead of leaving it on the running test screen forever.
+      const message = `MCP server '${name}' not found.`;
+      shellState = withShellStatus(shellState, "error", message);
+      shellState = failActiveTab(shellState, message, data);
       renderCurrent();
       return;
     }
@@ -250,21 +279,60 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     } catch {
       /* fall back to the process environment */
     }
+    // Starting a probe ends any still-running one: only the newest result is ever used.
+    for (const ctrl of probes.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    probes.clear();
     const seq = ++probeSeq;
+    const ctrl = new AbortController();
+    probes.set(name, ctrl);
     const apply = (result: ProbeResult): void => {
+      // Only remove the entry when it is still this probe's own controller.
+      if (probes.get(name) === ctrl) probes.delete(name);
       if (quitting || seq !== probeSeq) return;
-      shellState = deliverShell(shellState, { type: "probe", name, result }, data);
-      renderCurrent();
+      const tab = probeTabs.get(name) ?? "mcp";
+      shellState = deliverToShell(shellState, tab, { type: "probe", name, result }, data);
+      // Draw only what is visible: a result for a tab that is not active changes no visible line.
+      if (tab === shellState.active) renderCurrent();
     };
-    void probeServer(sv.entry, env, { cwd: data.repoRoot ?? o.cwd }).then(apply, (e: unknown) => {
+    void probeServer(sv.entry, env, { cwd: data.repoRoot ?? o.cwd, signal: ctrl.signal }).then(apply, (e: unknown) => {
       apply(redactProbeResult({ ok: false, stage: "spawn", message: errorText(e), stderrTail: "" }, sv.entry, env));
     });
+  };
+
+  /** Abort probes whose test screen is gone (the user left it), so the child process ends. */
+  const abortStaleProbes = (): void => {
+    if (probes.size === 0) return;
+    const state = shellState.tabStates.mcp as McpTabState | undefined;
+    const screen = state?.console?.screen;
+    const running =
+      screen !== undefined && screen.kind === "test" && screen.phase === "running"
+        ? screen.serverName
+        : undefined;
+    for (const [name, ctrl] of [...probes]) {
+      if (name !== running) {
+        try {
+          ctrl.abort();
+        } catch {
+          /* ignore */
+        }
+        probes.delete(name);
+      }
+    }
   };
 
   const ctx: EffectContext = {
     cwd: o.cwd,
     get repoRoot(): string | undefined {
       return data.repoRoot;
+    },
+    get rawRepo(): unknown {
+      return data.rawRepo;
     },
     env: process.env,
     get config(): HarnessConfig | undefined {
@@ -273,25 +341,32 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     fetch: o.fetch,
     deliver: (result: AsyncResult): void => {
       if (quitting) return;
-      shellState = deliverShell(shellState, result, data);
-      renderCurrent();
+      const tab = routeResult(result, requestTabs, probeTabs);
+      shellState = deliverToShell(shellState, tab, result, data);
+      // Draw only what is visible: a result for a tab that is not active changes no visible line.
+      if (tab === shellState.active) renderCurrent();
     },
-    cancel: (id: number): void => {
-      const ctrl = aborts.get(id);
-      if (ctrl !== undefined) {
-        ctrl.abort();
-        aborts.delete(id);
-      }
+    cancel: (id: number, ctrl?: AbortController): void => {
+      const registered = aborts.get(id);
+      if (registered === undefined) return;
+      // Only remove the entry when the registered controller is the one being cancelled: a newer
+      // request that reused the id keeps running.
+      if (ctrl !== undefined && registered !== ctrl) return;
+      registered.abort();
+      aborts.delete(id);
     },
     trackAbort: (id: number, ctrl: AbortController): void => {
       aborts.set(id, ctrl);
     },
     requestQuit,
+    isQuitting: (): boolean => quitting,
     setStatus: (kind, text): void => {
+      if (quitting) return; // a completion after the quit must not draw over the restored terminal
       shellState = withShellStatus(shellState, kind, text);
       renderCurrent();
     },
     reload: (): void => {
+      if (quitting) return;
       reloadData();
       renderCurrent();
     },
@@ -334,7 +409,12 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
       }
       try {
         const done = runEffectSync(effect, ctx);
-        if (done !== undefined) saved.push(done);
+        if (done !== undefined) {
+          saved.push(done);
+          // A later effect's expect must see what this effect wrote: refresh the data between
+          // effects, so for example roles after a save in the same list do not fail as changed.
+          reloadData();
+        }
       } catch (e) {
         handleFailure(e, saved);
         return false;
@@ -351,6 +431,17 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     return true;
   };
 
+  /** Remember which tab started each asynchronous effect, so its result travels back to it. */
+  const registerIssuing = (tab: TabId, effects: Effect[]): void => {
+    for (const effect of effects) {
+      if (effect.type === "listModels" || effect.type === "testModel") {
+        requestTabs.set(effect.id, tab);
+      } else if (effect.type === "mcp" && effect.effect.type === "probe") {
+        probeTabs.set(effect.effect.name, tab);
+      }
+    }
+  };
+
   const feed = createKeyParser();
   const handleChunk = (chunk: string): void => {
     if (!chunk) return;
@@ -358,9 +449,18 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     for (const key of keys) {
       if (quitting) break;
       shellState = clearShellStatus(shellState);
+      // A blocked repo tab reloads on every key press, so a file fixed in another terminal (or
+      // `harness init` run elsewhere) shows at once, on this very key.
+      if (activeTabBlocked(shellState, data)) {
+        reloadData();
+        lastBlockedReload = Date.now();
+      }
+      const issuing = shellState.active;
       const result = reduceShell(shellState, key, data);
       shellState = result.state;
+      registerIssuing(issuing, result.effects);
       const ok = runEffects(result.effects);
+      abortStaleProbes();
       if (quitting) break;
       if (!ok) break; // as the old console did: a failed effect ends the chunk
     }
@@ -384,6 +484,16 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
 
   const onTick = (): void => {
     if (quitting) return;
+    // While a repo tab is blocked, reload about every 2 s: the tab shows as soon as the file
+    // becomes valid. Nothing reloads while nothing is blocked.
+    if (activeTabBlocked(shellState, data)) {
+      const now = Date.now();
+      if (now - lastBlockedReload >= BLOCKED_RELOAD_MS) {
+        lastBlockedReload = now;
+        reloadData();
+        renderCurrent();
+      }
+    }
     const next = tickShell(shellState);
     if (next === shellState) return;
     shellState = next;
@@ -454,7 +564,8 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     } catch {
       /* ignore */
     }
-    // Leaving the app aborts running work.
+    // Leaving the app aborts running work. MCP server probes end with it: their child processes
+    // are terminated instead of keeping the process alive until the probe timeout.
     for (const ctrl of aborts.values()) {
       try {
         ctrl.abort();
@@ -463,6 +574,14 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
       }
     }
     aborts.clear();
+    for (const ctrl of probes.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    probes.clear();
     if (interrupted) process.exitCode = 130;
   }
 }

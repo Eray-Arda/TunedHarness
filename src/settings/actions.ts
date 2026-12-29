@@ -6,6 +6,8 @@ import { removeServer, setServerRoles, upsertServer } from "../helper-mcp/config
 import { launchEnv, setKey, unsetKey } from "../helper-mcp/keys.js";
 import { listModels, testModel } from "../model-check.js";
 import { deleteModelKey, saveModelKey } from "../model-keys.js";
+import { truncate } from "../text.js";
+import { safeText } from "../watch-format.js";
 import type { AsyncResult, Effect } from "./types.js";
 
 /**
@@ -21,15 +23,24 @@ export interface EffectContext {
   env: NodeJS.ProcessEnv;
   /** The repo config, when one loaded; model list/test resolve keys against its launch environment. */
   config?: HarnessConfig;
+  /** The repo config's raw plain data, as the UI loaded it; MCP server writes check `expect` against it. */
+  rawRepo?: unknown;
   /** Injected fetch for model list/test (tests inject one); defaults to the global fetch. */
   fetch?: typeof fetch;
-  /** Hand an asynchronous result back to the shell, which routes it to the active tab. */
+  /** Hand an asynchronous result back to the shell, which routes it to the tab that started the work. */
   deliver(result: AsyncResult): void;
-  /** Abort the asynchronous operation registered under `id`. */
-  cancel(id: number): void;
+  /**
+   * Abort the asynchronous operation registered under `id`. With `ctrl`, only the operation
+   * registered under that id is aborted and removed when it is still `ctrl` itself — a newer
+   * request that reused the id keeps running. Without `ctrl` (the cancel effect), whatever is
+   * registered under the id is aborted.
+   */
+  cancel(id: number, ctrl?: AbortController): void;
   /** Remember an operation's abort controller so `cancel(id)` can abort it. */
   trackAbort(id: number, ctrl: AbortController): void;
   requestQuit(): void;
+  /** True once the user quit; asynchronous completions must not act after it. */
+  isQuitting?(): boolean;
   setStatus(kind: "info" | "error", text: string): void;
   /** Reload the data and refresh every tab (after a save or a mode change). */
   reload(): void;
@@ -54,6 +65,40 @@ function redactedThrow(e: unknown, value: string): never {
   const message = redactValue(errorText(e), value);
   if (e instanceof HarnessError) throw new HarnessError(e.code, message);
   throw new Error(message);
+}
+
+/** The cap model-check puts on every message it shows. */
+const CHECK_MESSAGE_CHARS = 200;
+
+/** Replace the draft's key wherever it appears, the way model-check's own error paths do. */
+function scrubKeyValue(text: string, key: string | undefined): string {
+  if (key === undefined || key === "") return text;
+  let out = text;
+  for (const variant of [key, encodeURIComponent(key), JSON.stringify(key).slice(1, -1)]) {
+    if (variant !== "" && out.includes(variant)) out = out.split(variant).join("***");
+  }
+  return out;
+}
+
+/** One line, at most 200 characters, with the draft's key scrubbed: the shape of a model-check message. */
+function checkErrorMessage(e: unknown, key: string | undefined): string {
+  const text = safeText(errorText(e)).replace(/\s+/g, " ").trim();
+  return truncate(scrubKeyValue(text, key), CHECK_MESSAGE_CHARS);
+}
+
+/**
+ * The raw `helper.mcpServers.<name>` entry of the repo config the UI loaded, or undefined when
+ * absent. This is what the MCP server write effects pass as `expect`, so a save, removal or roles
+ * change refuses (CHANGED, nothing written) when the entry changed on disk meanwhile.
+ */
+function rawServerEntry(raw: unknown, name: string): unknown {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const helper = (raw as { helper?: unknown }).helper;
+  if (helper === null || typeof helper !== "object") return undefined;
+  const servers = (helper as { mcpServers?: unknown }).mcpServers;
+  if (servers === null || typeof servers !== "object") return undefined;
+  const desc = Object.getOwnPropertyDescriptor(servers, name);
+  return desc !== undefined && "value" in desc ? desc.value : undefined;
 }
 
 function requireRepo(repoRoot: string | undefined): string {
@@ -133,12 +178,22 @@ export function runEffectSync(effect: Effect, ctx: EffectContext): string | unde
     case "setMode": {
       const lines: string[] = [];
       const out = (line: string): void => { lines.push(line); };
+      // The completion must not act after the user quit (it would draw over the restored terminal),
+      // and it acts at most once, whether the mode change succeeds or rejects.
+      let settled = false;
+      const claim = (): boolean => {
+        if (settled || ctx.isQuitting?.() === true) return false;
+        settled = true;
+        return true;
+      };
       void modeCmd(ctx.repoRoot ?? ctx.cwd, effect.mode, out)
         .then(() => {
+          if (!claim()) return;
           ctx.setStatus("info", lines.join(" "));
           ctx.reload();
         })
         .catch((e: unknown) => {
+          if (!claim()) return;
           ctx.setStatus("error", errorText(e));
         });
       return undefined;
@@ -152,8 +207,17 @@ export function runEffectSync(effect: Effect, ctx: EffectContext): string | unde
         .then((result) => {
           if (!ctrl.signal.aborted) ctx.deliver({ type: "models", id: effect.id, result });
         })
-        .catch(() => undefined)
-        .finally(() => ctx.cancel(effect.id));
+        .catch((e: unknown) => {
+          // An unexpected rejection is still a result: the tab must not wait forever.
+          if (!ctrl.signal.aborted) {
+            ctx.deliver({
+              type: "models",
+              id: effect.id,
+              result: { ok: false, message: checkErrorMessage(e, effect.draft.key) },
+            });
+          }
+        })
+        .finally(() => ctx.cancel(effect.id, ctrl));
       return undefined;
     }
 
@@ -164,8 +228,20 @@ export function runEffectSync(effect: Effect, ctx: EffectContext): string | unde
         .then((result) => {
           if (!ctrl.signal.aborted) ctx.deliver({ type: "test", id: effect.id, result });
         })
-        .catch(() => undefined)
-        .finally(() => ctx.cancel(effect.id));
+        .catch((e: unknown) => {
+          // An unexpected rejection is still a result: the tab must not wait forever. The first
+          // step failed with the message, the shape every failed test result uses.
+          if (!ctrl.signal.aborted) {
+            ctx.deliver({
+              type: "test",
+              id: effect.id,
+              result: {
+                steps: [{ step: "reachable", ok: false, detail: checkErrorMessage(e, effect.draft.key) }],
+              },
+            });
+          }
+        })
+        .finally(() => ctx.cancel(effect.id, ctrl));
       return undefined;
     }
 
@@ -203,17 +279,22 @@ function runMcpEffect(
       return undefined;
     case "save": {
       const repoRoot = requireRepo(ctx.repoRoot);
-      upsertServer(repoRoot, effect.name, effect.entry, { replace: effect.replace });
+      // The raw entry the UI loaded (undefined value = it must be absent); adding a server expects
+      // absence. A difference from disk throws CHANGED inside the lock: nothing is written.
+      const expect = effect.replace
+        ? { value: rawServerEntry(ctx.rawRepo, effect.name) }
+        : { value: undefined };
+      upsertServer(repoRoot, effect.name, effect.entry, { replace: effect.replace, expect });
       return `Saved MCP server '${effect.name}'`;
     }
     case "remove": {
       const repoRoot = requireRepo(ctx.repoRoot);
-      removeServer(repoRoot, effect.name);
+      removeServer(repoRoot, effect.name, { value: rawServerEntry(ctx.rawRepo, effect.name) });
       return `Removed MCP server '${effect.name}'`;
     }
     case "setRoles": {
       const repoRoot = requireRepo(ctx.repoRoot);
-      setServerRoles(repoRoot, effect.name, effect.roles);
+      setServerRoles(repoRoot, effect.name, effect.roles, { value: rawServerEntry(ctx.rawRepo, effect.name) });
       return `Updated roles for ${effect.name}`;
     }
     case "setKey":

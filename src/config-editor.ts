@@ -193,7 +193,7 @@ function readTargetText(file: string, target: EditTarget): string {
 }
 
 /** Deep equality of plain YAML-derived values (primitives, arrays, plain objects, Dates). */
-function deepEqual(a: unknown, b: unknown): boolean {
+export function deepEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b);
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
