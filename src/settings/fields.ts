@@ -98,22 +98,27 @@ function tailWithin(s: string, max: number): string {
   return "…" + out;
 }
 
+/** The insertion mark: shown right after the text, where typing continues. One column wide. */
+const INSERTION_MARK = "▏";
+
 /**
- * A label and a value on one line: the label dimmed, then the text. When they do not fit, the END
- * of the text is shown with a leading "…" — the end is where typing happens — and the line is never
- * wider than `width`. Both texts pass through `safeText`.
+ * A label and a value on one line: the label dimmed, then the text, then an insertion mark (accent)
+ * right after it, so an empty field still shows where typing goes. When they do not fit, the END of
+ * the text is shown with a leading "…" — the end is where typing happens — and the line is never
+ * wider than `width` (the mark counts in the width). Both texts pass through `safeText`.
  */
 export function textLine(label: string, text: string, width: number): Line {
   const safeLabel = safeText(label);
   const safeValue = safeText(text);
-  if (safeLabel === "") return [span(tailWithin(safeValue, Math.max(1, width)))];
+  const mark = span(INSERTION_MARK, "accent");
+  if (safeLabel === "") return [span(tailWithin(safeValue, Math.max(0, width - 1))), mark];
   const lw = displayWidth(safeLabel);
-  if (lw + 1 + displayWidth(safeValue) <= width) {
-    return [span(safeLabel, "dim"), span(" "), span(safeValue)];
+  if (lw + 1 + displayWidth(safeValue) + 1 <= width) {
+    return [span(safeLabel, "dim"), span(" "), span(safeValue), mark];
   }
-  const avail = width - lw - 1; // one column reserved for the space after the label
-  if (avail <= 0) return [span(safeLabel, "dim")];
-  return [span(safeLabel, "dim"), span(" "), span(tailWithin(safeValue, avail))];
+  const avail = width - lw - 1 - 1; // the label, the space and the insertion mark reserve columns
+  if (avail <= 0) return [span(truncate(safeLabel, Math.max(1, width)), "dim")]; // even the label alone must fit
+  return [span(safeLabel, "dim"), span(" "), span(tailWithin(safeValue, avail)), mark];
 }
 
 // ---------------------------------------------------------------------------

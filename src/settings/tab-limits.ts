@@ -1,5 +1,5 @@
 import { configSchema } from "../config.js";
-import { displayWidth, padRight, wrap } from "../text.js";
+import { displayWidth, padRight, truncate, wrap } from "../text.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
 import { checkReduce, checkView, editText, textLine, type TextField } from "./fields.js";
@@ -566,6 +566,10 @@ function viewList(state: LimitsState, data: SettingsData, width: number, height:
   }
   const shown = entries.slice(start, start + budget);
   const maxLabel = Math.max(...limitsRows.map((r) => displayWidth(r.label)));
+  // Alignment is decided once for the whole list: the longest label plus 12 columns of value must
+  // fit (indent + marker + gap take 6), or no row aligns. Deciding per row mixes aligned and
+  // unaligned rows on a narrow terminal, which reads as broken.
+  const aligned = maxLabel + 12 + 6 <= width;
   for (const entry of shown) {
     if (entry.kind === "heading") {
       lines.push([span(safeText(entry.name ?? ""), "bold")]);
@@ -575,15 +579,14 @@ function viewList(state: LimitsState, data: SettingsData, width: number, height:
     const focused = entry.index === state.cursor;
     const marker = focused ? "▸ " : "  ";
     const label = safeText(row.label);
+    // The columns left for the value: after indent, marker, label and the two-space gap.
+    const valueRoom = Math.max(1, width - 6 - (aligned ? maxLabel : displayWidth(label)));
     let value = safeText(rowValueText(row, data));
     if (row.unsandboxed === true) {
       const suffix = "  runs outside the sandbox";
-      const withSuffix = 2 + displayWidth(marker) + maxLabel + 2 + displayWidth(value) + displayWidth(suffix);
-      if (withSuffix <= width) value += suffix;
+      if (displayWidth(value) + displayWidth(suffix) <= valueRoom) value += suffix;
     }
-    // Align values by padding labels to the widest label; fall back to two spaces when that does
-    // not fit a narrow terminal. Rows are indented under their heading.
-    const aligned = 2 + displayWidth(marker) + maxLabel + 2 + displayWidth(value) <= width;
+    value = truncate(value, valueRoom);
     lines.push([
       span("  "),
       span(marker, focused ? "accent" : undefined),
@@ -617,7 +620,7 @@ function viewQuestion(question: LimitsQuestion, width: number, height: number): 
   for (const part of wrap(safeText(question.detail), Math.max(1, width))) {
     lines.push([span(part)]);
   }
-  lines.push([span("y yes  n no  esc back", "dim")]);
+  // The y/n/esc keys belong to the footer hints; the body does not repeat them.
   return lines.slice(0, height);
 }
 
@@ -666,13 +669,14 @@ export const limitsTab: Tab<LimitsState> = {
         : ["enter save  esc back"];
     }
     if (state.question !== undefined) return ["y yes  n no  esc back"];
-    // "space toggle" only when the selected row is a yes/no row; "tab next tab" sits in the second
-    // longest hint.
+    // Longest first: the full action list, then the same without row movement, then the shortest.
+    // "tab next tab" stays in the longer hints; "space toggle" joins the longest hint only when the
+    // selected row is a yes/no row.
     const row = limitsRows[state.cursor];
-    const action = row !== undefined && row.kind === "bool"
-      ? "enter edit  space toggle  up/down move  esc quit"
-      : "enter edit  up/down move  esc quit";
-    return [action, "up/down move  tab next tab", "enter edit"];
+    const longest = row !== undefined && row.kind === "bool"
+      ? "enter edit  space toggle  up/down move  tab next tab  esc quit"
+      : "enter edit  up/down move  tab next tab  esc quit";
+    return [longest, "enter edit  tab next tab  esc quit", "enter edit  esc quit"];
   },
 
   /**

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configSchema, type HarnessConfig } from "../src/config.js";
 import { limitsRows, limitsTab, NOTIFY_EVENTS, type LimitsState } from "../src/settings/tab-limits.js";
+import { displayWidth } from "../src/text.js";
 import { runSettings } from "../src/settings/app.js";
 import type { Effect, SettingsData } from "../src/settings/types.js";
 import type { Line } from "../src/watch-format.js";
@@ -126,6 +127,7 @@ function arrayElementOf(schema: unknown): unknown {
   const s = schema as Record<string, unknown>;
   const def = s._def as Record<string, unknown> | undefined;
   if (typeof s.element === "object" && s.element !== null) return s.element;
+  if (def && typeof def.element === "object" && def.element !== null) return def.element;
   if (def && typeof def.type === "object" && def.type !== null) return def.type;
   if (def && typeof def.elements === "object" && def.elements !== null) return def.elements;
   if (typeof s.type === "object" && s.type !== null) return s.type;
@@ -144,10 +146,26 @@ function enumValuesOf(schema: unknown): string[] {
   return [];
 }
 
-/** The `notify.on` enum values, read straight from the config schema. */
+/** Unwrap optional/default/nullable layers until no inner schema is left. */
+function unwrapInner(schema: unknown): unknown {
+  let current = schema;
+  while (current !== null && current !== undefined) {
+    const inner = getInner(current);
+    if (inner === undefined) break;
+    current = inner;
+  }
+  return current;
+}
+
+/**
+ * The `notify.on` enum values, read straight from the config schema. The key is an array inside a
+ * default inside an optional, so each layer is unwrapped before the next one is taken.
+ */
 function schemaNotifyOnValues(): string[] {
-  const notifyObj = getInner(getShape(configSchema)?.notify); // optional -> object
-  const onSchema = getShape(notifyObj)?.on; // the array
+  const notifyObj = unwrapInner(getShape(configSchema)?.notify); // optional -> object
+  if (notifyObj === undefined) return [];
+  const onSchema = unwrapInner(getShape(notifyObj)?.on); // default -> array
+  if (onSchema === undefined) return [];
   return enumValuesOf(arrayElementOf(onSchema));
 }
 
@@ -237,6 +255,25 @@ describe("the limits list", () => {
     expect(marked.some((l) => l.includes("teardown"))).toBe(true);
   });
 
+  it("aligns the whole list once, or not at all when it does not fit", () => {
+    const data = makeData({});
+    // Wide enough for the longest label plus a 12-column value: every row's label is padded to the
+    // widest label, so all values start at the same column.
+    const wide = limitsTab.view(limitsTab.init(data), data, { width: 60, height: 40 });
+    const wideRows = wide.filter((l) => l.length === 5); // indent, marker, label, gap, value
+    expect(wideRows.length).toBe(limitsRows.length);
+    for (const l of wideRows) {
+      expect(displayWidth(l[2]!.text)).toBe(displayWidth("parallel helpers")); // the widest label
+    }
+    // Too narrow for that: no row aligns, and no label carries padding spaces.
+    const narrow = limitsTab.view(limitsTab.init(data), data, { width: 30, height: 40 });
+    const narrowRows = narrow.filter((l) => l.length === 5);
+    expect(narrowRows.length).toBe(limitsRows.length);
+    for (const l of narrowRows) {
+      expect(l[2]!.text).toBe(l[2]!.text.trimEnd()); // the raw label, no padding
+    }
+  });
+
   it("scrolls a long list with the cursor visible", () => {
     const data = makeData({});
     // Move to the last row, then render a short screen: the cursor row must still be shown.
@@ -244,6 +281,30 @@ describe("the limits list", () => {
     const text = viewText(state, data, 100, 8);
     expect(text).toContain("mode");
     expect(text).toContain("▸");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hints.
+// ---------------------------------------------------------------------------
+
+describe("hints", () => {
+  it("lists the list hints longest first, with tab switching in the longer ones", () => {
+    const data = makeData({});
+    // A non-yes/no row: no "space toggle" in the longest hint.
+    expect(limitsTab.hints(limitsTab.init(data), data)).toEqual([
+      "enter edit  up/down move  tab next tab  esc quit",
+      "enter edit  tab next tab  esc quit",
+      "enter edit  esc quit",
+    ]);
+    // A yes/no row: "space toggle" joins the longest hint.
+    const onBool = moveTo(limitsTab.init(data), ROW.web, data);
+    expect(limitsTab.hints(onBool, data)[0]).toBe("enter edit  space toggle  up/down move  tab next tab  esc quit");
+    // Longest first, always.
+    for (const hints of [limitsTab.hints(limitsTab.init(data), data), limitsTab.hints(onBool, data)]) {
+      const widths = hints.map(displayWidth);
+      expect(widths).toEqual([...widths].sort((a, b) => b - a));
+    }
   });
 });
 
@@ -521,6 +582,15 @@ describe("the mode row", () => {
     const data2 = makeData({}, { mode: "autonomous" });
     const opened2 = openRow(ROW.mode, data2);
     expect(opened2.state.question?.title).toBe("Switch to supervised?");
+  });
+
+  it("keeps the keys out of the question body: the footer hints carry them", () => {
+    const data = makeData({}, { mode: "supervised" });
+    const opened = openRow(ROW.mode, data);
+    const text = viewText(opened.state, data, 100, 10);
+    expect(text).toContain("Switch to autonomous?");
+    expect(text).not.toContain("y yes"); // the body no longer repeats the footer
+    expect(limitsTab.hints(opened.state, data)).toEqual(["y yes  n no  esc back"]);
   });
 });
 

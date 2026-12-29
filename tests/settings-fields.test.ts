@@ -231,10 +231,17 @@ describe("check list", () => {
 describe("textLine", () => {
   const text = (line: ReturnType<typeof textLine>): string => line.map((s) => s.text).join("");
 
-  it("shows the label dimmed and the whole text when both fit", () => {
+  it("shows the label dimmed, the whole text and the insertion mark when all fit", () => {
     const line = textLine("time limit", "45", 40);
-    expect(text(line)).toBe("time limit 45");
+    expect(text(line)).toBe("time limit 45▏");
     expect(line[0]!.style).toBe("dim"); // the label is dimmed
+    expect(line[line.length - 1]!.style).toBe("accent"); // the mark invites typing
+  });
+
+  it("shows the insertion mark in an empty field, so typing is invited", () => {
+    const line = textLine("time limit", "", 40);
+    expect(text(line)).toBe("time limit ▏");
+    expect(line[line.length - 1]!.style).toBe("accent");
   });
 
   it("passes the label and text through safeText", () => {
@@ -248,7 +255,7 @@ describe("textLine", () => {
     const line = textLine("cmd", "aaaaaaaaaaaaaaaaaaaaZZZZ", 12);
     expect(displayWidth(text(line))).toBeLessThanOrEqual(12);
     expect(text(line)).toContain("…");
-    expect(text(line).endsWith("ZZZZ")).toBe(true); // the end, where typing happens, is kept
+    expect(text(line).endsWith("ZZZZ▏")).toBe(true); // the end, where typing happens, is kept
     expect(text(line)).not.toContain("aaaa"); // the front is cut off
   });
 
@@ -259,6 +266,6 @@ describe("textLine", () => {
 
   it("shows just the text when there is no label", () => {
     const line = textLine("", "abc", 40);
-    expect(text(line)).toBe("abc");
+    expect(text(line)).toBe("abc▏");
   });
 });
