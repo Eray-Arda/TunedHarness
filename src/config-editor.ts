@@ -210,13 +210,42 @@ function valueAtPath(raw: unknown, path: string[]): unknown {
   return current;
 }
 
-/** The mapping pair whose key equals `key`, or undefined. */
-function pairFor(mapNode: unknown, key: string) {
+/** The mapping pair whose key equals `key` (compared as text), or undefined. */
+function pairFor(mapNode: unknown, key: unknown) {
   if (!isMap(mapNode)) return undefined;
+  const target = String(key);
   for (const pair of mapNode.items) {
-    if (isScalar(pair.key) && String(pair.key.value) === key) return pair;
+    if (isScalar(pair.key) && String(pair.key.value) === target) return pair;
   }
   return undefined;
+}
+
+/**
+ * Resolve each path segment to the existing mapping pair's real key. YAML resolves keys such as
+ * `123:` to numbers, so the string edit path "123" would miss that pair and `setIn` would add a
+ * second key beside it; comparing `String(key)` finds the pair and yields its real key value for
+ * `getIn`/`setIn`/`deleteIn`. Segments with no existing pair (new keys) are kept as given.
+ */
+function resolvePath(doc: ParsedDoc, path: string[]): unknown[] {
+  const resolved: unknown[] = [];
+  let current: unknown = doc.contents;
+  for (const segment of path) {
+    const map = isMap(current) ? current : undefined;
+    if (!map) {
+      resolved.push(segment);
+      current = undefined;
+      continue;
+    }
+    const pair = map.items.find((p) => isScalar(p.key) && String(p.key.value) === segment);
+    if (pair && isScalar(pair.key)) {
+      resolved.push(pair.key.value);
+      current = pair.value;
+    } else {
+      resolved.push(segment);
+      current = undefined;
+    }
+  }
+  return resolved;
 }
 
 function hasCommentText(node: unknown): boolean {
@@ -228,14 +257,14 @@ function hasCommentText(node: unknown): boolean {
   );
 }
 
-/** True when the section at `sectionPath` holds a comment of its own (on its key or value node). */
-function sectionHoldsComments(doc: ParsedDoc, sectionPath: string[]): boolean {
+/** True when the section at `sectionPath` (resolved) holds a comment of its own (key or value node). */
+function sectionHoldsComments(doc: ParsedDoc, sectionPath: unknown[]): boolean {
   const valueNode = doc.getIn(sectionPath, true);
   if (hasCommentText(valueNode)) return true;
   if (sectionPath.length === 0) return false;
   const parentPath = sectionPath.slice(0, -1);
   const parentNode = parentPath.length === 0 ? doc.contents : doc.getIn(parentPath, true);
-  const pair = pairFor(parentNode, sectionPath[sectionPath.length - 1]!);
+  const pair = pairFor(parentNode, sectionPath[sectionPath.length - 1]);
   if (!pair) return false;
   return hasCommentText(pair.key) || hasCommentText(pair.value);
 }
@@ -246,7 +275,7 @@ function sectionHoldsComments(doc: ParsedDoc, sectionPath: string[]): boolean {
  */
 function pruneEmptySections(doc: ParsedDoc, deletedPath: string[]): void {
   for (let depth = deletedPath.length - 1; depth >= 1; depth--) {
-    const sectionPath = deletedPath.slice(0, depth);
+    const sectionPath = resolvePath(doc, deletedPath.slice(0, depth));
     const node = doc.getIn(sectionPath, true);
     if (!isMap(node) || node.flow === true || node.items.length > 0) return;
     if (sectionHoldsComments(doc, sectionPath)) return;
@@ -254,10 +283,10 @@ function pruneEmptySections(doc: ParsedDoc, deletedPath: string[]): void {
   }
 }
 
-/** True when the value at `path` sits inside a flow collection (any ancestor is flow). */
-function inFlowContext(doc: ParsedDoc, path: string[]): boolean {
-  for (let depth = 0; depth < path.length; depth++) {
-    const node = depth === 0 ? doc.contents : doc.getIn(path.slice(0, depth), true);
+/** True when the value at a resolved `path` sits inside a flow collection (any ancestor is flow). */
+function inFlowContext(doc: ParsedDoc, resolved: unknown[]): boolean {
+  for (let depth = 0; depth < resolved.length; depth++) {
+    const node = depth === 0 ? doc.contents : doc.getIn(resolved.slice(0, depth), true);
     if (node !== null && typeof node === "object" && (node as { flow?: boolean }).flow === true) return true;
   }
   return false;
@@ -270,13 +299,14 @@ function inFlowContext(doc: ParsedDoc, path: string[]): boolean {
  */
 function splicePlanFor(text: string, doc: ParsedDoc, edit: ConfigEdit): Splice | undefined {
   if (edit.value === undefined) return undefined;
-  const node = doc.getIn(edit.path, true);
+  const resolved = resolvePath(doc, edit.path);
+  const node = doc.getIn(resolved, true);
   if (!isScalar(node)) return undefined;
   const range = node.range;
   if (!range || range[1] <= range[0]) return undefined;
   const original = text.slice(range[0], range[1]);
   if (original.includes("\n")) return undefined;
-  const replacement = scalarText(edit.value, inFlowContext(doc, edit.path));
+  const replacement = scalarText(edit.value, inFlowContext(doc, resolved));
   if (replacement === undefined) return undefined;
   return { start: range[0], end: range[1], text: replacement };
 }
@@ -352,9 +382,10 @@ function prunePlain(expected: unknown, deletedPath: string[], doc: ParsedDoc): v
     if (value === null || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length > 0) {
       return;
     }
-    const node = doc.getIn(sectionPath, true);
+    const resolved = resolvePath(doc, sectionPath);
+    const node = doc.getIn(resolved, true);
     if (!isMap(node) || node.flow === true) return;
-    if (sectionHoldsComments(doc, sectionPath)) return;
+    if (sectionHoldsComments(doc, resolved)) return;
     deleteAtPath(expected, sectionPath);
   }
 }
@@ -365,11 +396,12 @@ function prunePlain(expected: unknown, deletedPath: string[], doc: ParsedDoc): v
  * written in block style.
  */
 function prepareForAdd(doc: ParsedDoc, path: string[]): void {
-  for (let depth = 1; depth < path.length; depth++) {
-    const node = doc.getIn(path.slice(0, depth), true);
+  const resolved = resolvePath(doc, path);
+  for (let depth = 1; depth < resolved.length; depth++) {
+    const node = doc.getIn(resolved.slice(0, depth), true);
     if (node === undefined) return; // absent intermediates are created by setIn itself
     if (isScalar(node) && node.value === null) {
-      doc.setIn(path.slice(0, depth), doc.createNode({}));
+      doc.setIn(resolved.slice(0, depth), doc.createNode({}));
     } else if (isMap(node) && node.flow === true && node.items.length === 0) {
       node.flow = false;
     }
@@ -522,11 +554,11 @@ export function applyEdits(
     for (const { edit, apply } of decisions) {
       if (!apply) continue;
       if (edit.value === undefined) {
-        doc.deleteIn(edit.path);
+        doc.deleteIn(resolvePath(doc, edit.path));
         pruneEmptySections(doc, edit.path);
       } else {
         prepareForAdd(doc, edit.path);
-        doc.setIn(edit.path, edit.value);
+        doc.setIn(resolvePath(doc, edit.path), edit.value);
       }
     }
     const n1 = doc.toString({ lineWidth: 0 });

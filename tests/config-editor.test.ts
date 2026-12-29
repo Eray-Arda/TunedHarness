@@ -626,4 +626,117 @@ profiles:
     removeServer(repo, "brave");
     expect(readText(configPath(repo))).toBe(HAND_FORMATTED);
   });
+
+  it("keeps a section key's trailing comment on its line for add, delete and collection-value edits", () => {
+    const headerLine = "roles:    # role definitions";
+    const config = `maxParallel: 3
+${headerLine}
+  coder:
+    profile: go
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`;
+    const { env } = makeHome();
+    const repo = makeRepo(config);
+
+    // Add a key inside the section: the commented header keeps its line and bytes.
+    applyEdits("repo", repo, [{ path: ["roles", "coder", "instructions"], value: "x" }], env);
+    expect(readText(configPath(repo))).toContain(headerLine);
+    expect(loadConfig(repo, env).roles.coder!.instructions).toBe("x");
+
+    // Delete that key again: the header still keeps its line.
+    applyEdits("repo", repo, [{ path: ["roles", "coder", "instructions"], value: undefined }], env);
+    expect(readText(configPath(repo))).toContain(headerLine);
+
+    // A collection-value edit in another section leaves the header line untouched.
+    applyEdits("repo", repo, [
+      { path: ["profiles", "go"], value: { backend: "opencode-go", model: "m2" } },
+    ], env);
+    expect(readText(configPath(repo))).toContain(headerLine);
+    expect(loadConfig(repo, env).profiles.go!.model).toBe("m2");
+  });
+
+  it("keeps every other line byte-identical for an edit inside a commented section", () => {
+    const headerLine = "roles:    # role definitions";
+    const config = `maxParallel: 3
+${headerLine}
+  coder:
+    profile: go
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+    const before = readText(configPath(repo)).split("\n");
+
+    applyEdits("repo", repo, [{ path: ["roles", "coder", "effort"], value: "high" }], env);
+    const after = readText(configPath(repo)).split("\n");
+    expectUnchangedLinesExact(before, after, "effort");
+    expect(loadConfig(repo, env).roles.coder!.effort).toBe("high");
+    expect(readText(configPath(repo))).toContain(headerLine);
+  });
+
+  it("keeps two consecutive blank lines between untouched sections", () => {
+    const config = `maxParallel: 2
+
+
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    // A structural edit far from the blank lines must not collapse them.
+    applyEdits("repo", repo, [{ path: ["profiles", "go", "contextWindow"], value: 200000 }], env);
+    const text = readText(configPath(repo));
+    expect(text).toContain("maxParallel: 2\n\n\nroles:");
+    expect(loadConfig(repo, env).profiles.go!.contextWindow).toBe(200000);
+  });
+
+  it("keeps CRLF line endings and gives added lines the same ending", () => {
+    const crlf =
+      "maxParallel: 2\r\nroles:\r\n  coder: { profile: go }\r\nprofiles:\r\n  go: { backend: opencode-go, model: m1 }\r\n";
+    const repo = makeRepo(crlf);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["profiles", "go", "contextWindow"], value: 200000 }], env);
+    const text = readText(configPath(repo));
+    expect(text).toContain("\r\n");
+    expect(text.replace(/\r\n/g, "")).not.toContain("\n"); // no lone LF remains
+    expect(text).toContain("contextWindow: 200000");
+    expect(loadConfig(repo, env).profiles.go!.contextWindow).toBe(200000);
+  });
+
+  it("keeps a file without a final newline newline-free", () => {
+    const config =
+      "maxParallel: 2\nroles:\n  coder: { profile: go }\nprofiles:\n  go: { backend: opencode-go, model: m1 }";
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["profiles", "go", "contextWindow"], value: 200000 }], env);
+    const text = readText(configPath(repo));
+    expect(text.endsWith("\n")).toBe(false);
+    expect(text).toContain("contextWindow: 200000");
+    expect(loadConfig(repo, env).profiles.go!.contextWindow).toBe(200000);
+  });
+
+  it("replaces and deletes a numeric key without adding a second key", () => {
+    const { env } = makeHome(
+      "profiles:\n  123:\n    backend: opencode-go\n    model: m1\n  other:\n    backend: opencode-go\n    model: m2\n",
+    );
+    const file = modelsFile(env);
+
+    // Replace a value inside the numeric-keyed profile: the one key stays, its value changes.
+    applyEdits("shared", undefined, [{ path: ["profiles", "123", "model"], value: "m9" }], env);
+    expect(readSharedProfiles(env)["123"]!.model).toBe("m9");
+    expect(readText(file).match(/^\s*123:/gm)).toHaveLength(1);
+
+    // Delete the numeric-keyed profile: it is gone and no stray key is left behind.
+    applyEdits("shared", undefined, [{ path: ["profiles", "123"], value: undefined }], env);
+    expect(readSharedProfiles(env)["123"]).toBeUndefined();
+    expect(readSharedProfiles(env).other!.model).toBe("m2");
+    expect(readText(file)).not.toMatch(/^\s*123:/gm);
+  });
 });
