@@ -1,5 +1,6 @@
 import { StringDecoder } from "node:string_decoder";
 import { HarnessError } from "../errors.js";
+import { assertServersUnchanged } from "../helper-mcp/config-edit.js";
 import { launchEnv } from "../helper-mcp/keys.js";
 import { probeServer, redactProbeResult, type ProbeResult } from "../helper-mcp/probe.js";
 import type { HarnessConfig, ProfileSource } from "../config.js";
@@ -379,11 +380,15 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
   const handleFailure = (e: unknown, saved: string[]): void => {
     const code = e instanceof HarnessError ? e.code : undefined;
     if (code === "CHANGED") {
-      // Show the new value; nothing was written.
+      // Show the new value; nothing was written for the changed key. What earlier effects of the
+      // list saved comes first, so a wrapped status still shows it.
       reloadData();
-      shellState = withShellStatus(shellState, "error", "The file was changed outside; nothing was written.");
+      const text = saved.length > 0
+        ? `Saved: ${saved.join("; ")}. Then failed: The file was changed outside; nothing was written.`
+        : "The file was changed outside; nothing was written.";
+      shellState = withShellStatus(shellState, "error", text);
       // The tab recovers after the reload: a form stays open with everything typed.
-      shellState = failActiveTab(shellState, "The file was changed outside; nothing was written.", data);
+      shellState = failActiveTab(shellState, text, data);
       return;
     }
     const message = errorText(e);
@@ -395,12 +400,46 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     shellState = failActiveTab(shellState, message, data);
   };
 
+  /** The names of the servers an effect list writes (`helper.mcpServers`). */
+  function serverNamesOf(effects: Effect[]): string[] {
+    const names: string[] = [];
+    for (const effect of effects) {
+      if (effect.type === "mcp") {
+        const inner = effect.effect;
+        if (inner.type === "save" || inner.type === "remove" || inner.type === "setRoles") {
+          names.push(inner.name);
+        }
+      }
+    }
+    return names;
+  }
+
   /**
    * One effect list runs in order; it stops at the first failure and says what was saved.
    * Returns false when an effect failed, so the key loop stops with the rest of the chunk.
    */
   const runEffects = (effects: Effect[]): boolean => {
     const saved: string[] = [];
+    // The raw repo data the UI loaded when this list started: every server effect's `expect` is
+    // checked against it, so a change on disk meanwhile is caught even after this list's own
+    // writes reload the data. Servers an earlier effect of the list wrote are expected at their
+    // reloaded value instead (see `serversWritten` below).
+    const snapshot = data.rawRepo;
+    ctx.serverSnapshot = snapshot;
+    const written = new Set<string>();
+    ctx.serversWritten = written;
+    // Before the first write, every server the list will touch must still hold what the UI
+    // loaded: a rename whose old entry changed on disk writes nothing at all, not even the new
+    // one. The in-lock checks stay authoritative for what this pre-check cannot see.
+    const touched = serverNamesOf(effects);
+    if (touched.length > 0 && ctx.repoRoot !== undefined) {
+      try {
+        assertServersUnchanged(ctx.repoRoot, snapshot, touched);
+      } catch (e) {
+        handleFailure(e, saved);
+        return false;
+      }
+    }
     for (const effect of effects) {
       if (quitting) return false;
       if (isQuit(effect)) {
@@ -411,6 +450,12 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
         const done = runEffectSync(effect, ctx);
         if (done !== undefined) {
           saved.push(done);
+          if (effect.type === "mcp") {
+            const inner = effect.effect;
+            if (inner.type === "save" || inner.type === "remove" || inner.type === "setRoles") {
+              written.add(inner.name);
+            }
+          }
           // A later effect's expect must see what this effect wrote: refresh the data between
           // effects, so for example roles after a save in the same list do not fail as changed.
           reloadData();

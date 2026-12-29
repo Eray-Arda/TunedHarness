@@ -5,15 +5,17 @@ import { displayWidth } from "../src/text.js";
 import { renderLine } from "../src/watch-format.js";
 import type { Key } from "../src/watch-state.js";
 import {
+  deliverToShell,
   failActiveTab,
   fitLine,
   initialShell,
   reduceShell,
+  routeResult,
   viewShell,
   type ShellState,
 } from "../src/settings/shell.js";
 import type { HarnessConfig } from "../src/config.js";
-import type { ModelRow, SettingsData } from "../src/settings/types.js";
+import type { AsyncResult, ModelRow, SettingsData, TabId } from "../src/settings/types.js";
 
 const ch = (c: string): Key => ({ name: "char", ch: c });
 const enter: Key = { name: "enter" };
@@ -297,5 +299,36 @@ describe("a failed effect reaches the active tab", () => {
     expect(mcpScreenKind(state)).toBe("wizard");
     const failed = failActiveTab(state, "boom", data);
     expect(mcpScreenKind(failed)).toBe("list");
+  });
+});
+
+describe("async result routing", () => {
+  it("routes results to the tab that started them", () => {
+    const requestTabs = new Map<number, TabId>([[1, "mcp"]]);
+    const probeTabs = new Map<string, TabId>([["brave", "mcp"]]);
+    expect(routeResult({ type: "models", id: 1, result: { ok: true, models: [] } }, requestTabs, probeTabs)).toBe("mcp");
+    expect(routeResult({ type: "test", id: 1, result: { steps: [] } }, requestTabs, probeTabs)).toBe("mcp");
+    expect(routeResult({ type: "probe", name: "brave", result: { ok: true, tools: [], ms: 5 } }, requestTabs, probeTabs)).toBe("mcp");
+    // movePlan/moved always go to the models tab; unregistered ids fall back to their consumer.
+    expect(routeResult({ type: "movePlan", plan: { models: [], envKeys: [] } }, requestTabs, probeTabs)).toBe("models");
+    expect(routeResult({ type: "moved", report: [] }, requestTabs, probeTabs)).toBe("models");
+    expect(routeResult({ type: "models", id: 99, result: { ok: false, message: "x" } }, requestTabs, probeTabs)).toBe("models");
+    expect(routeResult({ type: "probe", name: "ghost", result: { ok: true, tools: [], ms: 1 } }, requestTabs, probeTabs)).toBe("mcp");
+  });
+
+  it("delivers a probe result to the MCP tab while another tab is active", () => {
+    const data = makeData();
+    let state = initialShell(data, "mcp");
+    state = reduceShell(state, ch("t"), data).state; // the running test screen for brave
+    expect(mcpScreenKind(state)).toBe("test");
+    // Another tab becomes active; the result still reaches the MCP tab that started the probe.
+    const hidden: ShellState = { ...state, active: "keys" };
+    const result: AsyncResult = { type: "probe", name: "brave", result: { ok: true, tools: [], ms: 5 } };
+    const routed = routeResult(result, new Map<number, TabId>(), new Map<string, TabId>([["brave", "mcp"]]));
+    expect(routed).toBe("mcp");
+    const delivered = deliverToShell(hidden, routed, result, data);
+    const mcpState = delivered.tabStates.mcp as { console: { screen: { kind: string; phase?: string } } };
+    expect(mcpState.console.screen.kind).toBe("test");
+    expect(mcpState.console.screen.phase).toBe("result");
   });
 });

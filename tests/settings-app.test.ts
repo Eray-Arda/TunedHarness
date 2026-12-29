@@ -16,13 +16,7 @@ import type { ConfigEdit } from "../src/settings/types.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-mcp-server.mjs");
-const ENV_KEYS = [
-  "HARNESS_HOME",
-  "FAKE_PROBE_LEAK_SECRET",
-  "FAKE_MCP_FAIL_LIST_ONCE",
-  "FAKE_MCP_START_DELAY_MS",
-  "BRAVE_API_KEY",
-];
+const ENV_KEYS = ["HARNESS_HOME", "FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE", "BRAVE_API_KEY"];
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -725,6 +719,71 @@ describe("concurrent change of an MCP server", () => {
     active.pop();
   });
 
+  it("a rename whose old entry changed on disk writes nothing at all", async () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    old:\n      command: npx\n`);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    // Edit old, rename it to new: name -> command -> env -> roles.
+    input.emitData("e");
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData("new");
+    input.emitData(K.enter); // name -> command
+    input.emitData(K.enter); // command -> env
+    input.emitData(K.enter); // env -> roles
+    // The old entry changes on disk behind the app's back while the wizard is open.
+    const external = `${BASE_CONFIG}helper:\n  mcpServers:\n    old:\n      command: EXTERNAL-CMD\n`;
+    writeConfig(external);
+    input.emitData(K.enter); // roles -> confirm
+    input.emitData(K.enter); // confirm -> save + remove
+    await waitFor(() => visible(output.chunks.join("")).includes("changed outside"));
+    // The pre-check caught the changed entry before the first write: the file is untouched.
+    expect(readFileSync(configFile(), "utf8")).toBe(external);
+    const text = visible(output.chunks.join(""));
+    expect(text).toContain("The file was changed outside; nothing was written.");
+    expect(text).not.toContain("Saved:");
+    // The tab is back on its list, showing the reloaded old entry.
+    const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
+    expect(lastFrame).not.toContain("Save server");
+    expect(lastFrame).toContain("EXTERNAL-CMD");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("a normal rename saves the new name and removes the old one", async () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    old:\n      command: npx\n`);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    input.emitData("e");
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData("new");
+    input.emitData(K.enter); // name -> command
+    input.emitData(K.enter); // command -> env
+    input.emitData(K.enter); // env -> roles
+    input.emitData(K.enter); // roles -> confirm
+    input.emitData(K.enter); // confirm -> save + remove + reload
+    await waitFor(() => {
+      const parsed = parseYaml(readFileSync(configFile(), "utf8"));
+      return parsed?.helper?.mcpServers?.new !== undefined && parsed?.helper?.mcpServers?.old === undefined;
+    });
+    const parsed = parseYaml(readFileSync(configFile(), "utf8"));
+    expect(parsed.helper.mcpServers.new).toEqual({ command: "npx" });
+    expect(parsed.helper.mcpServers.old).toBeUndefined();
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
   it("upsertServer/removeServer/setServerRoles check expect and throw CHANGED inside the lock", () => {
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
     const loaded = { command: "npx" };
@@ -732,11 +791,14 @@ describe("concurrent change of an MCP server", () => {
     upsertServer(repo, "brave", { command: "npx", args: ["-y", "x"] }, { replace: true, expect: { value: loaded } });
     expect(listServers(repo).find((s) => s.name === "brave")!.entry).toEqual({ command: "npx", args: ["-y", "x"] });
     // The expect differs from disk: CHANGED, and nothing is written.
-    expect(errorCodes(() => upsertServer(repo, "brave", { command: "other" }, { replace: true, expect: { value: loaded } })).toBe("CHANGED");
-    expect(errorCodes(() => removeServer(repo, "brave", { value: { command: "wrong" } })).toBe("CHANGED");
-    expect(errorCodes(() => setServerRoles(repo, "brave", ["coder"], { value: { command: "wrong" } })).toBe("CHANGED");
+    expect(errorCodes(() => upsertServer(repo, "brave", { command: "other" }, { replace: true, expect: { value: loaded } })).toBe("CHANGED"));
+    expect(errorCodes(() => removeServer(repo, "brave", { value: { command: "wrong" } })).toBe("CHANGED"));
+    expect(errorCodes(() => setServerRoles(repo, "brave", ["coder"], { value: { command: "wrong" } })).toBe("CHANGED"));
     // Absent expected but present on disk: CHANGED.
-    expect(errorCodes(() => upsertServer(repo, "brave", { command: "npx" }, { replace: true, expect: { value: undefined } })).toBe("CHANGED");
+    expect(errorCodes(() => upsertServer(repo, "brave", { command: "npx" }, { replace: true, expect: { value: undefined } })).toBe("CHANGED"));
+    // Callers that pass no expect behave exactly as before.
+    upsertServer(repo, "plain", { command: "npx" });
+    expect(listServers(repo).map((s) => s.name)).toContain("plain");
     // The refusals left the entry untouched.
     expect(listServers(repo).find((s) => s.name === "brave")!.entry).toEqual({ command: "npx", args: ["-y", "x"] });
     // Absent expected and absent on disk: the add lands.
@@ -785,6 +847,50 @@ describe("concurrent change of an MCP server", () => {
     };
     runEffectSync({ type: "mcp", effect: { type: "remove", name: "brave" } }, ctx3);
     expect(listServers(repo)).toEqual([]);
+  });
+
+  it("save followed by roles for the same server in one list works", () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    const loaded = loadSettingsData({ cwd: repo, env: process.env });
+    const written = new Set<string>();
+    // The app reloads the data between effects; this holder mirrors that.
+    let raw = loaded.rawRepo;
+    const ctx: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return raw;
+      },
+      serverSnapshot: loaded.rawRepo,
+      get serversWritten(): ReadonlySet<string> {
+        return written;
+      },
+    };
+    // The save expects the snapshot entry; it lands.
+    expect(
+      runEffectSync(
+        { type: "mcp", effect: { type: "save", name: "brave", entry: { command: "npx", args: ["-y", "z"] }, replace: true } },
+        ctx,
+      ),
+    ).toBe("Saved MCP server 'brave'");
+    written.add("brave");
+    raw = loadSettingsData({ cwd: repo, env: process.env }).rawRepo; // the reload between effects
+    // The roles change expects the reloaded entry (the list's own write), not the stale snapshot.
+    expect(runEffectSync({ type: "mcp", effect: { type: "setRoles", name: "brave", roles: ["coder"] } }, ctx)).toBe(
+      "Updated roles for brave",
+    );
+    const entry = listServers(repo).find((s) => s.name === "brave")!.entry;
+    expect(entry.args).toEqual(["-y", "z"]);
+    expect(entry.roles).toEqual(["coder"]);
+    // Without the list's own write tracked, the roles change would fail as changed on the
+    // snapshot the save already replaced.
+    const stale: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return loaded.rawRepo;
+      },
+      serverSnapshot: loaded.rawRepo,
+    };
+    expect(errorCodes(() => runEffectSync({ type: "mcp", effect: { type: "setRoles", name: "brave", roles: ["coder"] } }, stale)).toBe("CHANGED"));
   });
 });
 
@@ -988,32 +1094,6 @@ helper:
     await waitFor(() => existsSync(marker), 5000);
     const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
     expect(lastFrame).not.toContain("Testing hang");
-    input.emitData(K.ctrlC);
-    await promise;
-    active.pop();
-  });
-});
-
-describe("async results reach the tab that started them", () => {
-  it("delivers a probe result to the MCP tab while another tab is active", async () => {
-    process.env.FAKE_MCP_START_DELAY_MS = "2500";
-    writeServerConfig("slow", ["FAKE_MCP_START_DELAY_MS"]);
-    const input = new FakeInput();
-    const output = makeOutput();
-    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
-    active.push({ input, promise });
-    await sleep(20);
-    input.emitData("t"); // the probe starts; it takes a moment
-    writeConfig("maxParallel: 3\nroles: [unclosed\n"); // invalidate behind the app's back
-    await waitFor(() => visible(output.chunks.join("")).includes("Invalid config"));
-    // The blocked tab still allows navigation: move to another tab while the probe runs.
-    input.emitData(K.tab);
-    await sleep(50);
-    expect(visible(output.chunks.join("")).includes("[Models]")).toBe(true);
-    // The probe finishes while its tab is hidden; the result must still reach it.
-    await sleep(3500);
-    input.emitData(K.tab); // back to the MCP tab
-    await waitFor(() => visible(output.chunks.join("")).includes("ok in"));
     input.emitData(K.ctrlC);
     await promise;
     active.pop();

@@ -25,6 +25,18 @@ export interface EffectContext {
   config?: HarnessConfig;
   /** The repo config's raw plain data, as the UI loaded it; MCP server writes check `expect` against it. */
   rawRepo?: unknown;
+  /**
+   * The raw repo data the UI loaded when the current effect list started. A server effect's
+   * `expect` comes from it, so a change on disk meanwhile is caught even after this list's own
+   * writes reload the data. The app sets it per list; when absent, `rawRepo` is used.
+   */
+  serverSnapshot?: unknown;
+  /**
+   * Server names the current effect list has already written. Their `expect` comes from the live
+   * `rawRepo` instead of the snapshot, so a later effect of the same list does not fail on the
+   * list's own write (roles after a save).
+   */
+  serversWritten?: ReadonlySet<string>;
   /** Injected fetch for model list/test (tests inject one); defaults to the global fetch. */
   fetch?: typeof fetch;
   /** Hand an asynchronous result back to the shell, which routes it to the tab that started the work. */
@@ -84,6 +96,16 @@ function scrubKeyValue(text: string, key: string | undefined): string {
 function checkErrorMessage(e: unknown, key: string | undefined): string {
   const text = safeText(errorText(e)).replace(/\s+/g, " ").trim();
   return truncate(scrubKeyValue(text, key), CHECK_MESSAGE_CHARS);
+}
+
+/**
+ * The `expect` for a server effect: the raw entry the UI loaded when the effect list started (the
+ * snapshot), or — for a server an earlier effect of the same list wrote — its reloaded value, so
+ * the list's own write does not make a later effect fail as changed.
+ */
+function serverExpect(ctx: EffectContext, name: string): { value: unknown } {
+  const raw = ctx.serversWritten?.has(name) === true ? ctx.rawRepo : ctx.serverSnapshot ?? ctx.rawRepo;
+  return { value: rawServerEntry(raw, name) };
 }
 
 /**
@@ -281,20 +303,18 @@ function runMcpEffect(
       const repoRoot = requireRepo(ctx.repoRoot);
       // The raw entry the UI loaded (undefined value = it must be absent); adding a server expects
       // absence. A difference from disk throws CHANGED inside the lock: nothing is written.
-      const expect = effect.replace
-        ? { value: rawServerEntry(ctx.rawRepo, effect.name) }
-        : { value: undefined };
+      const expect = effect.replace ? serverExpect(ctx, effect.name) : { value: undefined };
       upsertServer(repoRoot, effect.name, effect.entry, { replace: effect.replace, expect });
       return `Saved MCP server '${effect.name}'`;
     }
     case "remove": {
       const repoRoot = requireRepo(ctx.repoRoot);
-      removeServer(repoRoot, effect.name, { value: rawServerEntry(ctx.rawRepo, effect.name) });
+      removeServer(repoRoot, effect.name, serverExpect(ctx, effect.name));
       return `Removed MCP server '${effect.name}'`;
     }
     case "setRoles": {
       const repoRoot = requireRepo(ctx.repoRoot);
-      setServerRoles(repoRoot, effect.name, effect.roles, { value: rawServerEntry(ctx.rawRepo, effect.name) });
+      setServerRoles(repoRoot, effect.name, effect.roles, serverExpect(ctx, effect.name));
       return `Updated roles for ${effect.name}`;
     }
     case "setKey":

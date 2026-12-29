@@ -88,6 +88,37 @@ function assertEntryUnchanged(
   }
 }
 
+/**
+ * Pre-check for one settings effect list: every server the list will touch must still hold the
+ * entry the UI loaded (`snapshot`). Reads the config file and throws CHANGED naming the first
+ * entry that changed on disk, before the list writes anything, so a rename whose old entry
+ * changed writes nothing at all — not even the new one. Entries the snapshot does not hold, or
+ * that are gone from disk, are left to the in-lock `expect` checks (a removal that already
+ * happened still reports NOT_FOUND from the remove itself). The in-lock checks stay authoritative.
+ */
+export function assertServersUnchanged(
+  repoRoot: string,
+  snapshot: unknown,
+  names: readonly string[],
+): void {
+  if (names.length === 0) return;
+  const { file, text } = readConfigText(repoRoot);
+  const doc = parseYamlDoc(text, file);
+  const raw = docRaw(doc);
+  for (const name of names) {
+    const expected = ownServerEntry(rawServers(snapshot), name);
+    if (expected === undefined) continue;
+    const current = ownServerEntry(rawServers(raw), name);
+    if (current === undefined) continue;
+    if (!deepEqual(expected, current)) {
+      throw new HarnessError(
+        "CHANGED",
+        `Value at 'helper.mcpServers.${name}' changed on disk; reload the config and try again.`,
+      );
+    }
+  }
+}
+
 function lockFile(repoRoot: string): string {
   return lockFileFor(configFile(repoRoot));
 }

@@ -137,11 +137,6 @@ export function tickShell(state: ShellState): ShellState {
   return { ...state, tabStates: { ...state.tabStates, [state.active]: next } };
 }
 
-/** Route an asynchronous result to the active tab's `receive`, which drops outdated ids itself. */
-export function deliverShell(state: ShellState, result: AsyncResult, data: SettingsData): ShellState {
-  return deliverToShell(state, state.active, result, data);
-}
-
 /**
  * Deliver an asynchronous result to `tabId`'s `receive`, which drops outdated ids itself. The
  * result travels to the tab that started the work, even when another tab is active.
