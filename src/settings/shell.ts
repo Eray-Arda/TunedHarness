@@ -417,6 +417,11 @@ export function viewShell(
 }
 
 function footerLine(state: ShellState, data: SettingsData, width: number): Line {
+  // A blocked repo tab uses only navigation keys; the tab's own hints would offer actions it
+  // cannot run.
+  if (activeTabBlocked(state, data)) {
+    return fitLine([span("tab next tab  esc quit", "dim")], width);
+  }
   // Error statuses render as the banner above the bottom; the footer keeps the info status.
   if (state.status !== undefined && state.status.kind === "info") {
     return [span(safeText(state.status.text), "ok")];

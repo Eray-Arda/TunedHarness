@@ -129,6 +129,8 @@ afterEach(async () => {
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const visible = (s: string): string => s.replace(ANSI_RE, "");
+const lastFrame = (output: { chunks: string[] }): string =>
+  visible(output.chunks[output.chunks.length - 1] ?? "");
 const configFile = (): string => join(repo, ".harness", "config.yaml");
 const writeConfig = (text: string): void => writeFileSync(configFile(), text);
 
@@ -648,30 +650,15 @@ helper:
   });
 });
 
-/** A config with one MCP server whose command is the fake server (optionally delayed via env). */
-function writeServerConfig(name: string, envNames: string[] = []): void {
-  const quotedArgs = JSON.stringify([FAKE]);
-  writeConfig(
-    `roles:
-  coder: { profile: p }
-profiles:
-  p: { backend: anthropic, model: m }
-helper:
-  mcpServers:
-    ${name}:
-      command: ${JSON.stringify(process.execPath)}
-      args: ${quotedArgs}
-${envNames.length > 0 ? `      env: [${envNames.join(", ")}]\n` : ""}`,
-  );
-}
-
 /** A script that never answers an MCP initialize and records its own death in `marker`. */
 function writeHangScript(dir: string, marker: string): string {
   const script = join(dir, "hang.mjs");
+  const started = join(dir, "started");
   writeFileSync(
     script,
     `import { writeFileSync } from "node:fs";\n` +
-      `process.on("exit", () => writeFileSync(${JSON.stringify(marker)}, "gone"));\n` +
+      `writeFileSync(${JSON.stringify(started)}, "started");\n` +
+      `process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(marker)}, "gone"); process.exit(0); });\n` +
       `setInterval(() => {}, 1000);\n`,
   );
   return script;
@@ -791,11 +778,11 @@ describe("concurrent change of an MCP server", () => {
     upsertServer(repo, "brave", { command: "npx", args: ["-y", "x"] }, { replace: true, expect: { value: loaded } });
     expect(listServers(repo).find((s) => s.name === "brave")!.entry).toEqual({ command: "npx", args: ["-y", "x"] });
     // The expect differs from disk: CHANGED, and nothing is written.
-    expect(errorCodes(() => upsertServer(repo, "brave", { command: "other" }, { replace: true, expect: { value: loaded } })).toBe("CHANGED"));
-    expect(errorCodes(() => removeServer(repo, "brave", { value: { command: "wrong" } })).toBe("CHANGED"));
-    expect(errorCodes(() => setServerRoles(repo, "brave", ["coder"], { value: { command: "wrong" } })).toBe("CHANGED"));
+    expect(errorCodes(() => upsertServer(repo, "brave", { command: "other" }, { replace: true, expect: { value: loaded } }))).toBe("CHANGED");
+    expect(errorCodes(() => removeServer(repo, "brave", { value: { command: "wrong" } }))).toBe("CHANGED");
+    expect(errorCodes(() => setServerRoles(repo, "brave", ["coder"], { value: { command: "wrong" } }))).toBe("CHANGED");
     // Absent expected but present on disk: CHANGED.
-    expect(errorCodes(() => upsertServer(repo, "brave", { command: "npx" }, { replace: true, expect: { value: undefined } })).toBe("CHANGED"));
+    expect(errorCodes(() => upsertServer(repo, "brave", { command: "npx" }, { replace: true, expect: { value: undefined } }))).toBe("CHANGED");
     // Callers that pass no expect behave exactly as before.
     upsertServer(repo, "plain", { command: "npx" });
     expect(listServers(repo).map((s) => s.name)).toContain("plain");
@@ -890,7 +877,7 @@ describe("concurrent change of an MCP server", () => {
       },
       serverSnapshot: loaded.rawRepo,
     };
-    expect(errorCodes(() => runEffectSync({ type: "mcp", effect: { type: "setRoles", name: "brave", roles: ["coder"] } }, stale)).toBe("CHANGED"));
+    expect(errorCodes(() => runEffectSync({ type: "mcp", effect: { type: "setRoles", name: "brave", roles: ["coder"] } }, stale))).toBe("CHANGED");
   });
 });
 
@@ -902,12 +889,12 @@ describe("a blocked repo tab recovers", () => {
     const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
     active.push({ input, promise });
     await sleep(20);
-    expect(visible(output.chunks.join("")).includes("Invalid config")).toBe(true);
+    expect(lastFrame(output).includes("Invalid config")).toBe(true);
     // Fix the file in another terminal; the next key press reloads and the tab works.
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
     input.emitData("a"); // the MCP tab is usable again: the add wizard opens
     await sleep(20);
-    const text = visible(output.chunks.join(""));
+    const text = lastFrame(output);
     expect(text.includes("Invalid config")).toBe(false);
     expect(text).toContain("Choose a preset");
     input.emitData(K.ctrlC);
@@ -922,14 +909,14 @@ describe("a blocked repo tab recovers", () => {
     const promise = runSettings({ cwd: repo, tab: "roles", input: input as unknown as NodeJS.ReadStream, output: output.stream });
     active.push({ input, promise });
     await sleep(20);
-    expect(visible(output.chunks.join("")).includes("Invalid config")).toBe(true);
+    expect(lastFrame(output).includes("Invalid config")).toBe(true);
     // Fix the file; without any key press the tick reload shows the tab within a couple of seconds.
     writeConfig(BASE_CONFIG);
-    await waitFor(() => !visible(output.chunks.join("")).includes("Invalid config"), 6000);
+    await waitFor(() => !lastFrame(output).includes("Invalid config"), 6000);
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
-  });
+  }, 10000);
 
   it("does not poll while nothing is blocked", async () => {
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
@@ -941,7 +928,7 @@ describe("a blocked repo tab recovers", () => {
     expect(visible(output.chunks.join("")).includes("brave")).toBe(true);
     // Add a server on disk: nothing is blocked, so nothing reloads and the list stays.
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n    ghost:\n      command: npx\n`);
-    await sleep(3000);
+    await sleep(2300);
     expect(visible(output.chunks.join("")).includes("ghost")).toBe(false);
     input.emitData(K.ctrlC);
     await promise;
@@ -955,41 +942,15 @@ describe("a blocked repo tab recovers", () => {
     const promise = runSettings({ cwd: repo, tab: "roles", input: input as unknown as NodeJS.ReadStream, output: output.stream });
     active.push({ input, promise });
     await sleep(20);
-    expect(visible(output.chunks.join("")).includes("harness init")).toBe(true);
+    expect(lastFrame(output).includes("harness init")).toBe(true);
     // Another terminal runs `harness init`: the config file appears.
     mkdirSync(join(repo, ".harness"), { recursive: true });
     writeConfig(BASE_CONFIG);
-    await waitFor(() => !visible(output.chunks.join("")).includes("harness init"), 6000);
+    await waitFor(() => !lastFrame(output).includes("harness init"), 6000);
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
-  });
-});
-
-describe("a probe for a server that is gone", () => {
-  it("returns the MCP tab to its list with the message", async () => {
-    writeServerConfig("brave");
-    const input = new FakeInput();
-    const output = makeOutput();
-    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
-    active.push({ input, promise });
-    input.emitData("t"); // test brave
-    await waitFor(() => visible(output.chunks.join("")).includes("ok in"));
-    // Remove brave on disk and invalidate the config, so the app reloads to an empty server list.
-    writeConfig("maxParallel: 3\nroles: [unclosed\n");
-    await waitFor(() => visible(output.chunks.join("")).includes("Invalid config"));
-    // Fix the config without brave: the next key press reloads to the empty list, and retesting
-    // brave now names a server that is gone.
-    writeConfig(BASE_CONFIG);
-    input.emitData("r"); // retest from the result screen
-    await waitFor(() => visible(output.chunks.join("")).includes("not found"));
-    const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
-    expect(lastFrame).toContain("No MCP servers configured");
-    expect(lastFrame).not.toContain("Testing brave");
-    input.emitData(K.ctrlC);
-    await promise;
-    active.pop();
-  });
+  }, 10000);
 });
 
 describe("setMode completion after quit", () => {
@@ -1024,16 +985,18 @@ describe("probe abort", () => {
     const marker = join(dir, "gone");
     const script = writeHangScript(dir, marker);
     const ctrl = new AbortController();
-    setTimeout(() => ctrl.abort(), 150);
     const started = Date.now();
-    const result = await probeServer({ command: process.execPath, args: [script] }, process.env, { signal: ctrl.signal });
+    const pending = probeServer({ command: process.execPath, args: [script] }, process.env, { signal: ctrl.signal });
+    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    ctrl.abort();
+    const result = await pending;
     const elapsed = Date.now() - started;
     expect(result.ok).toBe(false);
     // Without the signal support the probe would run to its 60 s timeout.
     expect(elapsed).toBeLessThan(5000);
-    // The child process died (its exit handler wrote the marker), not just the probe returned.
+    // The child process died (its SIGTERM handler wrote the marker), not just the probe returned.
     await waitFor(() => existsSync(marker), 3000);
-  });
+  }, 10000);
 
   it("quitting ends a running probe: the child process dies with the app", async () => {
     const dir = mkdtempSync(join(tmpdir(), "th-probe-quit-"));
@@ -1058,13 +1021,13 @@ helper:
     active.push({ input, promise });
     await sleep(20);
     input.emitData("t"); // the probe starts and never completes
-    await sleep(300); // let the child spawn and sit in initialize
+    await waitFor(() => existsSync(join(dir, "started")), 3000);
     input.emitData(K.ctrlC); // quit
     await promise;
     active.pop();
     // The child was terminated with the app, not left alive until the probe timeout.
-    await waitFor(() => existsSync(marker), 5000);
-  });
+    await waitFor(() => existsSync(marker), 3000);
+  }, 10000);
 
   it("leaving the test screen ends the running probe", async () => {
     const dir = mkdtempSync(join(tmpdir(), "th-probe-leave-"));
@@ -1089,15 +1052,15 @@ helper:
     active.push({ input, promise });
     await sleep(20);
     input.emitData("t"); // the probe starts and never completes
-    await sleep(300);
+    await waitFor(() => existsSync(join(dir, "started")), 3000);
     input.emitData(K.escape); // leave the running test screen
-    await waitFor(() => existsSync(marker), 5000);
+    await waitFor(() => existsSync(marker), 3000);
     const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
     expect(lastFrame).not.toContain("Testing hang");
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
-  });
+  }, 10000);
 });
 
 describe("the render-fallback line", () => {

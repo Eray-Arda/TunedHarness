@@ -197,6 +197,24 @@ describe("outside a harness repo and with an invalid config", () => {
     expect(reduceShell(blockedRoles, tab, invalid).state.active).toBe("mcp");
     expect(reduceShell(blockedRoles, escape, invalid).effects).toEqual([{ type: "quit" }]);
   });
+
+  it("shows only the navigation hint in the footer while a repo tab is blocked", () => {
+    const invalid = makeData({
+      config: undefined,
+      error: "/repo/.harness/config.yaml: invalid YAML at line 2: bad indent",
+    });
+    const mcpText = frame(initialShell(invalid, "mcp"), invalid, 100, 20);
+    expect(mcpText).toContain("tab next tab  esc quit");
+    // The MCP list's own hints would offer actions the blocked tab cannot run.
+    expect(mcpText).not.toContain("a add");
+    expect(mcpText).not.toContain("t test");
+    expect(mcpText).not.toContain("e edit");
+
+    // Outside a harness repo the init screen is blocked the same way.
+    const outside = makeData({ repoRoot: undefined, repoName: undefined, config: undefined });
+    const rolesText = frame(initialShell(outside, "roles"), outside, 100, 20);
+    expect(rolesText).toContain("tab next tab  esc quit");
+  });
 });
 
 describe("a damaged key store with a working config", () => {
@@ -299,6 +317,16 @@ describe("a failed effect reaches the active tab", () => {
     expect(mcpScreenKind(state)).toBe("wizard");
     const failed = failActiveTab(state, "boom", data);
     expect(mcpScreenKind(failed)).toBe("list");
+  });
+
+  it("returns the MCP tab to its list when the tested server is gone", () => {
+    const data = makeData();
+    const running = reduceShell(initialShell(data, "mcp"), ch("t"), data).state;
+    expect(mcpScreenKind(running)).toBe("test");
+    const gone = makeData({ servers: [] });
+    const failed = failActiveTab(running, "MCP server 'brave' not found.", gone);
+    expect(mcpScreenKind(failed)).toBe("list");
+    expect(frame(failed, gone, 100, 20)).not.toContain("Testing brave");
   });
 });
 
