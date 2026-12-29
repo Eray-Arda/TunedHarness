@@ -32,7 +32,7 @@ import {
   mcpTestCmd,
 } from "./helper-mcp/cli-commands.js";
 import { PRESETS } from "./helper-mcp/presets.js";
-import { runMcpConsole } from "./mcp-console-app.js";
+import { runSettings } from "./settings/app.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -577,10 +577,10 @@ export async function cacheClearCmd(expiredOnly: boolean, out: Out = console.log
   out(skippedLocked > 0 ? `${removedText}; kept ${skippedLocked} in use` : removedText);
 }
 
-/** Bare `harness mcp`: the interactive console in a terminal, otherwise the plain list. */
+/** Bare `harness mcp`: the settings screen on the MCP servers tab in a terminal, otherwise the plain list. */
 export async function mcpConsoleOrList(): Promise<void> {
   if (process.stdin.isTTY && process.stdout.isTTY) {
-    await runMcpConsole({ repoRoot: repoRootOf(process.cwd()) });
+    await runSettings({ cwd: process.cwd(), tab: "mcp" });
     return;
   }
   await mcpListCmd(process.cwd(), {}, console.log);
@@ -622,6 +622,8 @@ export function buildProgram(): Command {
       const r = doctorCmd(process.cwd(), console.log);
       if (r.failures > 0) process.exitCode = 1;
     }));
+  p.command("settings").description("change models, keys, roles, MCP servers and limits (interactive in a terminal)")
+    .action(() => run(() => runSettings({ cwd: process.cwd() })));
   const cache = p.command("cache").description("inspect or clear the shared helper MCP search cache");
   cache.command("stats").description("show hits and misses per day (last 30 days), entries and size")
     .action(() => run(() => cacheStatsCmd(console.log)));
