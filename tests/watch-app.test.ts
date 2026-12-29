@@ -867,7 +867,10 @@ describe("runWatchApp", () => {
     const job = makeJob(repo, "a9e4");
     writeJob(repo, job);
     const app = startApp(repo, new JobManager(repo));
-    app.input.emitData("unsent"); // type a draft while the job is still selected
+    app.input.emitData("\r"); // open the selected helper
+    app.input.emitData("unsent"); // typing in the open helper stores a draft
+    app.input.emitData("\x1b"); // back to the list; the draft stays
+    app.resize(100, 24);
 
     job.state = "done";
     job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
