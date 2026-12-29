@@ -51,6 +51,24 @@ export interface Profile {
   effort?: Effort;
   /** Native deepseek-harness runtime only; rejected on the claude-code runtime. */
   native?: NativeConfig;
+  /** Max context tokens for this model. claude-code: sets CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: folded into native.contextWindow when parsed. */
+  contextWindow?: number;
+  /** Max output tokens, must not exceed contextWindow. claude-code: sets CLAUDE_CODE_MAX_OUTPUT_TOKENS; deepseek-harness: folded into native.maxOutputTokens when parsed. */
+  maxOutputTokens?: number;
+}
+
+/** Placeholder token sent to a custom server that declares no credential (no `tokenEnv`). */
+export const NO_KEY_TOKEN = "no-key";
+
+/**
+ * The environment variable carrying this profile's credential, or undefined when the backend needs no
+ * key: `OPENCODE_API_KEY` for opencode-go, undefined for anthropic and for custom without tokenEnv,
+ * else the profile's tokenEnv.
+ */
+export function credentialName(profile: Profile): string | undefined {
+  if (profile.backend === "opencode-go") return "OPENCODE_API_KEY";
+  if (profile.backend === "anthropic") return undefined;
+  return profile.tokenEnv || undefined;
 }
 
 export interface McpCacheConfig {
@@ -213,14 +231,16 @@ const profileSchema = z
     baseUrl: z.string().optional(),
     tokenEnv: z.string().optional(),
     effort: z.enum(EFFORT_LEVELS).optional(),
+    contextWindow: z.number().int().positive().optional(),
+    maxOutputTokens: z.number().int().positive().optional(),
     native: nativeConfigSchema,
   })
   .superRefine((p, ctx) => {
-    if (p.backend === "custom" && (!p.baseUrl || !p.tokenEnv)) {
+    if (p.backend === "custom" && !p.baseUrl) {
       ctx.addIssue({
         code: "custom",
         path: ["backend"],
-        message: "backend 'custom' requires both baseUrl and tokenEnv",
+        message: "backend 'custom' requires baseUrl",
       });
     }
     if (p.backend === "deepseek" && !(p.tokenEnv && p.tokenEnv.trim() !== "")) {
@@ -245,6 +265,13 @@ const profileSchema = z
           message: "native config is only supported with runtime 'deepseek-harness' (not 'claude-code')",
         });
       }
+      if (p.contextWindow !== undefined && p.maxOutputTokens !== undefined && p.maxOutputTokens > p.contextWindow) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["maxOutputTokens"],
+          message: `maxOutputTokens must be <= contextWindow (${p.maxOutputTokens} > ${p.contextWindow})`,
+        });
+      }
     } else {
       if (p.backend === "anthropic") {
         ctx.addIssue({
@@ -260,8 +287,22 @@ const profileSchema = z
           message: `thinkingFormat is only supported with backend 'custom' (not '${p.backend}')`,
         });
       }
-      const contextWindow = p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-      const maxOutputTokens = p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+      if (p.contextWindow !== undefined && p.native?.contextWindow !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["contextWindow"],
+          message: "contextWindow is set at the top level and under native; keep only one",
+        });
+      }
+      if (p.maxOutputTokens !== undefined && p.native?.maxOutputTokens !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["maxOutputTokens"],
+          message: "maxOutputTokens is set at the top level and under native; keep only one",
+        });
+      }
+      const contextWindow = p.contextWindow ?? p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const maxOutputTokens = p.maxOutputTokens ?? p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
       if (maxOutputTokens > contextWindow) {
         ctx.addIssue({
           code: "custom",
@@ -276,11 +317,13 @@ const profileSchema = z
       const { native: _native, ...legacy } = p;
       return legacy;
     }
+    // Top-level limits mean the same as the native ones on this runtime; fold them in and drop them.
+    const { contextWindow: topContextWindow, maxOutputTokens: topMaxOutputTokens, ...rest } = p;
     return {
-      ...p,
+      ...rest,
       native: {
-        contextWindow: p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-        maxOutputTokens: p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        contextWindow: topContextWindow ?? p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        maxOutputTokens: topMaxOutputTokens ?? p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
         ...(p.native?.thinkingFormat ? { thinkingFormat: p.native.thinkingFormat } : {}),
       },
     };

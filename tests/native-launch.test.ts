@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildNativeLaunch, nativeBaseUrl, NATIVE_VERSION, type NativeLaunchInput } from "../src/runtime/native-launch.js";
 import { buildHelperLaunch, removeHelperLaunchConfig } from "../src/profiles.js";
 import { assertRuntimeBinding, bindRuntime } from "../src/runtime/binding.js";
+import { resolveRuntime, type Profile } from "../src/config.js";
+import { HarnessError } from "../src/errors.js";
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(): NativeLaunchInput {
@@ -158,5 +161,55 @@ describe("native launches", () => {
     expect(() => assertRuntimeBinding(binding, input.profileName, { ...input.profile, effort: "max" }, false)).not.toThrow();
     expect(() => assertRuntimeBinding(binding, input.profileName, { ...input.profile, model: "different" }, false)).toThrow("saved runtime");
     expect(() => assertRuntimeBinding({}, input.profileName, input.profile, false)).toThrow("saved runtime");
+  });
+  it("sends no-key to a custom server without tokenEnv on deepseek-harness", () => {
+    const input = fixture();
+    input.profile = { runtime: "deepseek-harness", backend: "custom", model: "local-model", baseUrl: "http://host:1",
+      native: { contextWindow: 262144, maxOutputTokens: 32768 } };
+    const launch = buildNativeLaunch(input);
+    expect(launch.env.HARNESS_NATIVE_TOKEN).toBe("no-key");
+    const config = JSON.parse(readFileSync(launch.args[2], "utf8"));
+    expect(config.credentialNames).toContain("HARNESS_NATIVE_TOKEN");
+    removeHelperLaunchConfig(launch);
+  });
+  it("still resumes a native job after its limits change", () => {
+    const { profileName, profile } = customFixture();
+    const binding = bindRuntime(profileName, profile, false);
+    const changed = { ...profile, native: { ...profile.native!, contextWindow: 524288, maxOutputTokens: 65536 } };
+    expect(() => assertRuntimeBinding(binding, profileName, changed, false)).not.toThrow();
+    // The thinking format stays in the route: changing it still refuses a resume.
+    expect(() => assertRuntimeBinding(binding, profileName, { ...profile, native: { ...profile.native!, thinkingFormat: "openai" } }, false)).toThrow("saved runtime");
+  });
+  it("still resumes a job recorded with the old fingerprint", () => {
+    const { profileName, profile } = customFixture();
+    // The pre-change bindRuntime hashed the full native config; such jobs must stay resumable.
+    const old = createHash("sha256").update(JSON.stringify({
+      profileName, runtime: resolveRuntime(profile), backend: profile.backend, model: profile.model,
+      baseUrl: profile.baseUrl ?? null, tokenEnv: profile.tokenEnv ?? null, native: profile.native ?? null, readOnly: false,
+    })).digest("hex");
+    expect(() => assertRuntimeBinding({ runtime: resolveRuntime(profile), routeFingerprint: old, readOnly: false }, profileName, profile, false)).not.toThrow();
+  });
+  it("refuses a resume after the address or key name changes", () => {
+    const { profileName, profile } = customFixture();
+    const binding = bindRuntime(profileName, profile, false);
+    const code = (fn: () => unknown): string => {
+      try {
+        fn();
+      } catch (e) {
+        expect(e).toBeInstanceOf(HarnessError);
+        return (e as HarnessError).code;
+      }
+      throw new Error("expected throw");
+    };
+    expect(code(() => assertRuntimeBinding(binding, profileName, { ...profile, baseUrl: "http://other:1" }, false))).toBe("RUNTIME_BINDING_MISMATCH");
+    expect(code(() => assertRuntimeBinding(binding, profileName, { ...profile, tokenEnv: "OTHER_TOKEN" }, false))).toBe("RUNTIME_BINDING_MISMATCH");
+  });
+  it("keeps today's fingerprint for claude-code profiles", () => {
+    // Literal sha256 of the pre-change bindRuntime payload for this profile (same JSON field order).
+    const literal = "690e0d96b5679681c6faa689ca5789b3e82c24f8ac7351562cd9a4213f1f6954";
+    const profile: Profile = { backend: "opencode-go", model: "glm-5.3" };
+    expect(bindRuntime("p1", profile, false).routeFingerprint).toBe(literal);
+    // The per-model limits are not part of the route.
+    expect(bindRuntime("p1", { ...profile, contextWindow: 524288, maxOutputTokens: 65536 }, false).routeFingerprint).toBe(literal);
   });
 });
