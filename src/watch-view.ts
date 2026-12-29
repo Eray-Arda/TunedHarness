@@ -19,6 +19,8 @@ export interface HelperRow {
   filesRead: number;
   /** Running usage, which may include estimates from streamed model output. */
   liveTokens?: { total: number; estimated: boolean };
+  /** Generation speed in tokens per second for a running helper; undefined until measured. */
+  tokensPerSecond?: number;
   changes?: Changes;
   /** Ids of unmet dependencies for a queued job. */
   blocked?: string[];
@@ -177,6 +179,14 @@ function formatTokens(n: number): string {
   return String(Math.round(n));
 }
 
+/** Speed as "52 tok/s" (whole from ten up, one decimal below), or "" when unusable or rounding to zero. */
+function formatSpeed(n: number | undefined): string {
+  if (n === undefined || !Number.isFinite(n) || n <= 0) return "";
+  const text = n >= 10 ? String(Math.round(n)) : n.toFixed(1);
+  if (Number(text) <= 0) return "";
+  return `${text} tok/s`;
+}
+
 function tokenUsage(row: HelperRow): { total: number; estimated: boolean } | undefined {
   if (row.liveTokens) return row.liveTokens;
   const t = row.job.tokens;
@@ -259,10 +269,12 @@ function buildRow(
     job.state === "merged" || job.state === "failed" || job.state === "cancelled" ? job.state : "";
   const usage = tokenUsage(row);
   const tokens = usage ? `${usage.estimated ? "~" : ""}${formatTokens(usage.total)} tok` : "";
+  const speed = job.state === "running" ? formatSpeed(row.tokensPerSecond) : "";
 
-  const right = (includeFacts: boolean, includeTokens: boolean): Line => {
+  const right = (includeFacts: boolean, includeTokens: boolean, includeSpeed: boolean): Line => {
     const parts: Line = [];
-    const factsText = [includeFacts ? statusWord : "", includeTokens ? tokens : "", includeFacts ? facts : ""].filter(Boolean).join(" · ");
+    const tokenText = [includeTokens ? tokens : "", includeSpeed ? speed : ""].filter(Boolean).join(" · ");
+    const factsText = [includeFacts ? statusWord : "", tokenText, includeFacts ? facts : ""].filter(Boolean).join(" · ");
     if (factsText) parts.push(span(factsText, "dim"));
     if (o.pos) {
       if (parts.length > 0) parts.push(span("  "));
@@ -288,11 +300,12 @@ function buildRow(
     return rw > 0 ? [...l, span(" ".repeat(width - widthOf(l) - rw)), ...r] : l;
   };
 
-  return tryFit(true, right(true, true))
-    ?? tryFit(true, right(false, true))
-    ?? tryFit(false, right(false, true))
-    ?? tryFit(true, right(false, false))
-    ?? tryFit(false, right(false, false))
+  return tryFit(true, right(true, true, true))
+    ?? tryFit(true, right(true, true, false))
+    ?? tryFit(true, right(false, true, false))
+    ?? tryFit(false, right(false, true, false))
+    ?? tryFit(true, right(false, false, false))
+    ?? tryFit(false, right(false, false, false))
     ?? left(false, whole);
 }
 

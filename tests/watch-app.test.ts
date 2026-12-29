@@ -277,6 +277,26 @@ describe("runWatchApp", () => {
     await app.quit();
   });
 
+  it("shows the generation speed in tok/s for a running job whose stream grows", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "spd0");
+    const dir = writeJob(repo, job);
+    const file = join(dir, "stream.jsonl");
+    const append = (event: object) => appendFileSync(file, JSON.stringify(event) + "\n");
+    const stream = (event: object) => append({ type: "stream_event", event });
+    // The first output sample starts the speed clock; no rate is shown until the stream grows.
+    stream({ type: "message_start", message: { id: "m1", usage: { input_tokens: 10, output_tokens: 0 } } });
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "abcd" } });
+    const app = startApp(repo, new JobManager(repo), { intervalMs: 20 });
+    expect(app.lastFrameText()).not.toContain("tok/s");
+    await sleep(1200);
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "b".repeat(400) } });
+    await waitFor(() => app.lastFrameText().includes("tok/s"), 3000);
+    const line = app.lastFrameText().split("\n").find(l => l.includes("● spd0"));
+    expect(line).toContain("tok/s");
+    await app.quit();
+  });
+
   it("opens a helper by clicking its row or goal, including after scrolling the list", async () => {
     const repo = makeRepo();
     for (let i = 0; i < 6; i++) {
@@ -790,6 +810,95 @@ describe("runWatchApp", () => {
     rmSync(join(jobsDir(repo), job.id), { recursive: true, force: true });
     app.resize(100, 24);
     expect(app.lastFrameText()).toContain("Waiting for jobs");
+    await app.quit();
+  });
+
+  it("drops the last aged-out job from the list once nothing keeps it", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a9e0");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("▌● a9e0");
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("Waiting for jobs");
+    expect(app.lastFrameText()).not.toContain("a9e0");
+    await app.quit();
+  });
+
+  it("keeps the last aged-out job while its helper is open, and drops it after esc", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a9e1");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
+    expect(app.lastFrameText()).toContain("esc back");
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("a9e1");
+    expect(app.lastFrameText()).toContain("esc back");
+
+    app.input.emitData("\x1b"); // back to the list
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("Waiting for jobs");
+    expect(app.lastFrameText()).not.toContain("a9e1");
+    await app.quit();
+  });
+
+  it("moves the selection to the next row when a selected visible job ages out", async () => {
+    const repo = makeRepo();
+    const old = makeJob(repo, "0ld0");
+    old.state = "done";
+    old.endedAt = new Date(Date.now() - 20 * 60_000).toISOString();
+    old.startedAt = new Date(Date.now() - 21 * 60_000).toISOString();
+    const a = makeJob(repo, "aaaa");
+    const b = makeJob(repo, "bbbb");
+    const c = makeJob(repo, "cccc");
+    writeJob(repo, old); // hidden: finished long before the 10 minute window
+    writeJob(repo, a);
+    writeJob(repo, b);
+    writeJob(repo, c);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+    expect(app.lastFrameText()).not.toContain("0ld0");
+    app.input.emitData("\x1b[B"); // select the middle visible row
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+
+    b.state = "done";
+    b.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    b.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), b.id, "job.json"), JSON.stringify(b, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("▌● cccc");
+    expect(app.lastFrameText()).not.toContain("✓ bbbb");
+    await app.quit();
+  });
+
+  it("keeps an aged-out finished job that still holds an unsent draft", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a9e4");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
+    app.input.emitData("unsent"); // typing in the open helper stores a draft
+    app.input.emitData("\x1b"); // back to the list; the draft stays
+    app.resize(100, 24);
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("▌✓ a9e4");
+    expect(app.lastFrameText()).not.toContain("Waiting for jobs");
     await app.quit();
   });
 

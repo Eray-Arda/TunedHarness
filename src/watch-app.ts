@@ -87,7 +87,6 @@ export async function runWatchApp(
   let state: WatchState = initialState();
   let lastJobs: Job[] = [];
   let lastNow = Date.now();
-  let lastAllIds: string[] = [];
   let lastRowIds: string[] = [];
   let rowsData: HelperRow[] = [];
   let selectedEntries: Entry[] = [];
@@ -231,19 +230,22 @@ export async function runWatchApp(
 
     const visible = visibleJobs(jobs, lastNow, all);
     const visibleSet = new Set(visible.map((j) => j.id));
-    const allIds = jobs.map((j) => j.id);
     const firstRunning = visible.find((j) => j.state === "running");
+    // A job stays in the list while it is visible, holds an unsent draft, or is the opened job.
+    const keep = (j: Job): boolean =>
+      visibleSet.has(j.id)
+      || (state.drafts[j.id] ?? "").trim().length > 0
+      || (state.open === true && j.id === state.selected);
     state = syncSelection(
       state,
       visible.map((j) => j.id),
-      lastAllIds,
-      allIds,
+      lastRowIds,
+      jobs.filter(keep).map((j) => j.id),
       firstRunning?.id,
     );
-    lastAllIds = allIds;
 
-    // Rows keep the job list order; the selected job stays shown even after it ages out.
-    const rowJobs = jobs.filter((j) => visibleSet.has(j.id) || j.id === state.selected);
+    // Rows keep the job list order; a finished job is kept only while it is open or holds a draft.
+    const rowJobs = jobs.filter(keep);
     lastRowIds = rowJobs.map((j) => j.id);
     const listed = new Set(lastRowIds);
     for (const id of transcripts.keys()) {
@@ -275,7 +277,10 @@ export async function runWatchApp(
       };
       if (job.state === "running") {
         const reported = job.tokens ? job.tokens.input + job.tokens.output : undefined;
-        row.liveTokens = transcripts.get(job.id)?.usage.value(reported);
+        const usage = transcripts.get(job.id)?.usage;
+        usage?.sample(lastNow);
+        row.liveTokens = usage?.value(reported);
+        row.tokensPerSecond = usage?.speed();
       }
       if (job.state === "queued") {
         const blocked = unmetDependencies(job, jobs);
