@@ -930,9 +930,9 @@ function rowText(
   return { text: `${label}  ${safeText(form.texts[id] ?? "")}`, style: focused ? "bold" : undefined, endCut: true };
 }
 
-/** A rendered form row: pre-built spans (an editing row or a dimmed note), or text cut at its end or start. */
+/** A rendered form row: one pre-built line (an editing row or a dimmed note), or text cut at its end or start. */
 type RenderedRow =
-  | { kind: "lines"; lines: Line[] }
+  | { kind: "spans"; line: Line }
   | { kind: "text"; text: string; style?: Style; endCut: boolean };
 
 /**
@@ -967,18 +967,23 @@ export function formView(
     const marker = focused ? "▸ " : "  ";
     const fieldId = fieldIdOf(rowId);
     if (fieldId !== undefined && form.editing === fieldId && (fieldKind(fieldId) === "text" || fieldKind(fieldId) === "number")) {
-      // While editing, the shared text line: the END of a long text and the insertion mark.
+      // While editing, the shared text line: the END of a long text and the insertion mark. The
+      // padded label plus one space keeps the value in its column, as in the rest of the table.
       rowLines.push({
-        kind: "lines",
-        lines: [span(marker), ...textLine(fieldLabel(fieldId), form.texts[fieldId] ?? "", Math.max(1, width - 2))],
+        kind: "spans",
+        line: [
+          span(marker),
+          ...textLine(padRight(fieldLabel(fieldId), labelWidth(form)) + " ", form.texts[fieldId] ?? "", Math.max(1, width - 2)),
+        ],
       });
     } else if (fieldId !== undefined && fieldKind(fieldId) === "number" && (form.texts[fieldId] ?? "") === "") {
-      // An unset number field, not editing: "Empty = default", dimmed.
+      // An unset number field, not editing: "Empty = default", dimmed, cut at a narrow width.
+      const labelPart = `${marker}${padRight(fieldLabel(fieldId), labelWidth(form))}  `;
       rowLines.push({
-        kind: "lines",
-        lines: [
-          span(`${marker}${padRight(fieldLabel(fieldId), labelWidth(form))}  `, focused ? "bold" : undefined),
-          span("Empty = default", "dim"),
+        kind: "spans",
+        line: [
+          span(labelPart, focused ? "bold" : undefined),
+          span(truncate("Empty = default", Math.max(1, width - displayWidth(labelPart))), "dim"),
         ],
       });
     } else {
@@ -1003,8 +1008,8 @@ export function formView(
   }
   const lines: Line[] = [...header, ...messages];
   for (const row of rowLines.slice(start, start + budget)) {
-    if (row.kind === "lines") {
-      lines.push(...row.lines);
+    if (row.kind === "spans") {
+      lines.push(row.line);
       continue;
     }
     const shown = row.endCut ? cutEnd(row.text, width) : truncate(row.text, width);
