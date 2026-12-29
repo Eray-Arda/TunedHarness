@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listModels, testModel, SseReader, type SseEvent } from "../src/model-check.js";
@@ -227,6 +227,22 @@ describe("listModels", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reports a damaged key store instead of rejecting", async () => {
+    const home = tmpHome();
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "model-keys.json"), "{ not valid json");
+    const env = { HARNESS_HOME: home };
+    // A custom profile with tokenEnv makes resolveModelKey read the store, which throws BAD_KEYS.
+    const profile: Profile = { backend: "custom", model: "m", baseUrl: "https://example.invalid", tokenEnv: "LOCAL_TOKEN" };
+    const list = await listModels({ profile }, { env, fetch: neverFetch });
+    expect(list.ok).toBe(false);
+    if (!list.ok) expect(list.message).toContain("model-keys.json");
+    const test = await testModel({ profile }, { env, fetch: neverFetch });
+    expect(test.steps.at(-1)?.step).toBe("key");
+    expect(test.steps.at(-1)?.ok).toBe(false);
+    expect(test.steps.at(-1)?.detail).toContain("model-keys.json");
+  });
 });
 
 describe("testModel", () => {
@@ -391,6 +407,108 @@ describe("testModel", () => {
     expect(missing.steps[0]?.ok).toBe(false);
     expect(missing.steps[0]?.detail).toContain(bin);
     expect(fetched).toBe(0);
+  });
+
+  it("passes the caller's env to the claude login check", async () => {
+    const dir = tmpHome();
+    // The fake claude exits 0 only when it can see FAKE_CLAUDE_SEEN, so the step is true only if
+    // the caller's env really reaches the child process.
+    const bin = join(dir, "fake-claude");
+    writeFileSync(bin, '#!/bin/sh\nif [ -n "$FAKE_CLAUDE_SEEN" ]; then exit 0; fi\nexit 1\n');
+    chmodSync(bin, 0o755);
+    const profile: Profile = { backend: "anthropic", model: "claude-x" };
+    const seen = await testModel({ profile }, {
+      env: { HARNESS_HOME: tmpHome(), HARNESS_CLAUDE_BIN: bin, FAKE_CLAUDE_SEEN: "1" },
+      fetch: neverFetch,
+    });
+    expect(seen.steps[0]?.ok).toBe(true);
+    const unseen = await testModel({ profile }, {
+      env: { HARNESS_HOME: tmpHome(), HARNESS_CLAUDE_BIN: bin },
+      fetch: neverFetch,
+    });
+    expect(unseen.steps[0]?.ok).toBe(false);
+  });
+
+  it("says the address can be wrong on 404, appending the body message when present", async () => {
+    const env = homeEnv();
+    const draft = { profile: customProfile("https://example.invalid"), key: "sk-t-404" };
+    const withMsg = await testModel(draft, {
+      env,
+      fetch: async () => new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404 }),
+    });
+    expect(withMsg.steps[2]?.step).toBe("model");
+    expect(withMsg.steps[2]?.detail).toContain("or the address is wrong");
+    expect(withMsg.steps[2]?.detail).toContain("model not found");
+    const noMsg = await testModel(draft, { env, fetch: async () => new Response("", { status: 404 }) });
+    expect(noMsg.steps[2]?.detail).toBe(`HTTP 404: the server has no model 'test-model', or the address is wrong`);
+  });
+
+  it("shows the body's error message instead of raw JSON on non-2xx", async () => {
+    const env = homeEnv();
+    const draft = { profile: customProfile("https://example.invalid"), key: "sk-t-4" };
+    const r = await testModel(draft, {
+      env,
+      fetch: async () => new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), { status: 429 }),
+    });
+    expect(r.steps[2]?.step).toBe("model");
+    expect(r.steps[2]?.detail).toContain("rate limit exceeded");
+    expect(r.steps[2]?.detail).not.toContain('"error"');
+    const list = await listModels({ profile: customProfile("https://example.invalid"), key: "sk-t-4" }, {
+      env,
+      fetch: async () => new Response(JSON.stringify({ error: { message: "unauthorized provider" } }), { status: 403 }),
+    });
+    expect(list.ok).toBe(false);
+    if (!list.ok) {
+      expect(list.message).toContain("unauthorized provider");
+      expect(list.message).not.toContain('"error"');
+    }
+  });
+
+  it("drops a key cut at the snippet edge before showing the body", async () => {
+    const env = homeEnv();
+    // 1950 chars starting at byte 100, so the key straddles the 2000-byte snippet edge and its
+    // visible fragment would show without the tail drop.
+    const key = "sk-leak-" + "x".repeat(1942);
+    const body = "A".repeat(100) + key + "B".repeat(3000);
+    const r = await testModel({ profile: customProfile("https://example.invalid"), key }, {
+      env,
+      fetch: async () => new Response(body, { status: 400 }),
+    });
+    expect(r.steps[2]?.step).toBe("model");
+    expect(JSON.stringify(r)).not.toContain("sk-leak-");
+    expect(JSON.stringify(r)).not.toContain(key.slice(0, 50));
+  });
+
+  it("measures time to first output at the first output event", async () => {
+    const stream = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu","name":"report_ready","input":{}}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join("");
+    const r = await testModel({ profile: customProfile("https://example.invalid"), key: "sk-t-6" }, {
+      env: homeEnv(),
+      fetch: async () => new Response(stream, { status: 200 }),
+    });
+    // message_start is not output; the tool_use content_block_start is, so firstOutputMs is set there.
+    expect(r.steps.every((s) => s.ok)).toBe(true);
+    expect(typeof r.firstOutputMs).toBe("number");
+    expect(r.firstOutputMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("fails the stream when it ends without output", async () => {
+    const stream = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"m"}}\n\n',
+      'data: [DONE]\n\n',
+    ].join("");
+    const r = await testModel({ profile: customProfile("https://example.invalid"), key: "sk-t-7" }, {
+      env: homeEnv(),
+      fetch: async () => new Response(stream, { status: 200 }),
+    });
+    expect(r.steps.map((s) => [s.step, s.ok])).toEqual([
+      ["reachable", true], ["key", true], ["model", true], ["stream", false],
+    ]);
+    expect(r.steps[3]?.detail).toContain("stream ended without output");
+    expect(r.firstOutputMs).toBeUndefined();
   });
 });
 

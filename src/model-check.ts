@@ -107,6 +107,21 @@ function message(text: string, key?: string): string {
   return truncate(redactKey(oneLine(text), key), MESSAGE_CHARS);
 }
 
+/**
+ * Resolve the draft's key: the typed key when present, else the saved store or environment. A
+ * damaged model-keys.json (BAD_KEYS) is reported as `error`, never thrown, so neither listModels
+ * nor testModel rejects because of it.
+ */
+function resolveDraftKey(draft: ModelDraft, env: NodeJS.ProcessEnv): { key?: string; error?: string } {
+  if (draft.key !== undefined) return { key: draft.key };
+  try {
+    return { key: resolveModelKey(draft.profile, env) };
+  } catch (e) {
+    // The store error names the file only; it never carries a key value, so no redaction is needed.
+    return { error: message(e instanceof Error ? e.message : String(e)) };
+  }
+}
+
 function networkText(e: unknown): string {
   const err = e as { message?: string; code?: string | number; cause?: { code?: string | number } } | undefined;
   const code = err?.cause?.code ?? err?.code;
@@ -117,7 +132,7 @@ function networkText(e: unknown): string {
   return `Could not reach the server: ${text}`;
 }
 
-function errorText(obj: Record<string, unknown> | undefined): string {
+function findErrorMessage(obj: Record<string, unknown> | undefined): string | undefined {
   const err = obj?.error;
   if (typeof err === "object" && err !== null) {
     const record = err as Record<string, unknown>;
@@ -128,7 +143,39 @@ function errorText(obj: Record<string, unknown> | undefined): string {
   }
   const m = obj?.message;
   if (typeof m === "string" && m !== "") return m;
-  return "the server reported an error";
+  return undefined;
+}
+
+function errorText(obj: Record<string, unknown> | undefined): string {
+  return findErrorMessage(obj) ?? "the server reported an error";
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonBody(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The error message a JSON body carries; undefined when it is empty, not JSON, or has none. */
+function bodyErrorMessage(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  const parsed = parseJsonBody(trimmed);
+  return isPlainObject(parsed) ? findErrorMessage(parsed) : undefined;
+}
+
+/** What a non-2xx body shows: its JSON error message when it parses, else the cleaned text. */
+function bodyShown(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed === "") return "";
+  const parsed = parseJsonBody(trimmed);
+  return isPlainObject(parsed) ? errorText(parsed) : trimmed;
 }
 
 /** A server's model list entry, checked: id required, limits positive integers only. */
@@ -175,46 +222,55 @@ function parseModelList(raw: unknown, key: string | undefined): ListedModel[] | 
   return models;
 }
 
-/** Read a response body, refusing anything past `limit` bytes. */
-async function readBodyLimited(res: Response, limit: number): Promise<{ text: string; tooLarge: boolean }> {
+/**
+ * Read a response body up to `limit` bytes. `cut` is true when the body is larger than the limit;
+ * the bytes read so far (up to the limit) are still returned, so a caller can show their first
+ * part instead of nothing.
+ */
+async function readBodyLimited(res: Response, limit: number): Promise<{ text: string; cut: boolean }> {
   if (!res.body) {
     const text = await res.text();
-    return { text, tooLarge: Buffer.byteLength(text) > limit };
+    return { text, cut: Buffer.byteLength(text) > limit };
   }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
-  let total = 0;
+  let kept = 0;
+  let cut = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       const chunk = value as Uint8Array;
-      total += chunk.byteLength;
-      if (total > limit) {
+      if (kept + chunk.byteLength > limit) {
+        // Keep the part of this chunk that fits, then stop: the body is larger than the limit.
+        const room = limit - kept;
+        if (room > 0) chunks.push(chunk.slice(0, room));
+        kept += room;
+        cut = true;
         await reader.cancel().catch(() => undefined);
-        return { text: "", tooLarge: true };
+        break;
       }
       chunks.push(chunk);
+      kept += chunk.byteLength;
     }
   } finally {
     reader.releaseLock();
   }
-  const merged = new Uint8Array(total);
+  const merged = new Uint8Array(kept);
   let at = 0;
   for (const chunk of chunks) {
     merged.set(chunk, at);
     at += chunk.byteLength;
   }
-  return { text: new TextDecoder("utf-8").decode(merged), tooLarge: false };
+  return { text: new TextDecoder("utf-8").decode(merged), cut };
 }
 
-/** A short cleaned body snippet for error messages. */
-async function readSnippet(res: Response): Promise<string> {
+/** The first part of an error body for a message, with `cut` when it was truncated. */
+async function readSnippet(res: Response): Promise<{ text: string; cut: boolean }> {
   try {
-    const body = await readBodyLimited(res, SNIPPET_BYTES);
-    return body.tooLarge ? "" : body.text;
+    return await readBodyLimited(res, SNIPPET_BYTES);
   } catch {
-    return "";
+    return { text: "", cut: false };
   }
 }
 
@@ -384,9 +440,21 @@ export class SseReader {
   }
 }
 
-interface EventInfo { toolCall?: boolean; error?: string }
+interface EventInfo { toolCall?: boolean; error?: string; output?: boolean }
 
-/** Classify one SSE event: an Anthropic `error` event, an OpenAI `error` chunk, or a tool call. */
+/** True when an OpenAI delta field carries model output (non-empty string or array). */
+function nonEmptyOutput(value: unknown): boolean {
+  if (typeof value === "string") return value !== "";
+  if (Array.isArray(value)) return value.length > 0;
+  return value !== undefined && value !== null;
+}
+
+/**
+ * Classify one SSE event: an Anthropic `error` event, an OpenAI `error` chunk, a tool call, or
+ * model output. Output is a Anthropic `content_block_start`/`content_block_delta`, or an OpenAI
+ * chunk whose delta has non-empty content, reasoning_content, reasoning or tool_calls. A
+ * `message_start`, a ping or `[DONE]` is not output.
+ */
 function eventInfo(ev: SseEvent): EventInfo {
   let parsed: unknown;
   try {
@@ -394,20 +462,17 @@ function eventInfo(ev: SseEvent): EventInfo {
   } catch {
     parsed = undefined;
   }
-  const obj =
-    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : undefined;
+  const obj = isPlainObject(parsed) ? parsed : undefined;
   if (ev.event === "error" || obj?.type === "error" || obj?.error !== undefined) {
     return { error: errorText(obj) };
   }
   if (obj?.type === "content_block_start") {
-    const block = obj.content_block;
-    if (typeof block === "object" && block !== null && (block as Record<string, unknown>).type === "tool_use") {
-      return { toolCall: true };
-    }
-    return {};
+    const block = obj?.content_block;
+    const toolUse =
+      typeof block === "object" && block !== null && (block as Record<string, unknown>).type === "tool_use";
+    return toolUse ? { toolCall: true, output: true } : { output: true };
   }
+  if (obj?.type === "content_block_delta") return { output: true };
   const choices = obj?.choices;
   if (Array.isArray(choices)) {
     for (const choice of choices) {
@@ -415,8 +480,15 @@ function eventInfo(ev: SseEvent): EventInfo {
       const delta = (choice as Record<string, unknown>).delta;
       if (typeof delta !== "object" || delta === null) continue;
       const calls = (delta as Record<string, unknown>).tool_calls;
-      if (Array.isArray(calls) && calls.length > 0) return { toolCall: true };
-      if ((delta as Record<string, unknown>).tool_call !== undefined) return { toolCall: true };
+      if (Array.isArray(calls) && calls.length > 0) return { toolCall: true, output: true };
+      if ((delta as Record<string, unknown>).tool_call !== undefined) return { toolCall: true, output: true };
+      if (
+        nonEmptyOutput((delta as Record<string, unknown>).content) ||
+        nonEmptyOutput((delta as Record<string, unknown>).reasoning_content) ||
+        nonEmptyOutput((delta as Record<string, unknown>).reasoning)
+      ) {
+        return { output: true };
+      }
     }
   }
   return {};
@@ -428,7 +500,7 @@ function defaultClaudeStatus(env: NodeJS.ProcessEnv): () => Promise<boolean> {
   return async () => {
     try {
       await new Promise<void>((resolve, reject) => {
-        execFile(bin, ["auth", "status"], { timeout: CLAUDE_STATUS_TIMEOUT_MS, shell: false }, (error) => {
+        execFile(bin, ["auth", "status"], { timeout: CLAUDE_STATUS_TIMEOUT_MS, shell: false, env }, (error) => {
           if (error) reject(error);
           else resolve();
         });
@@ -480,11 +552,16 @@ async function withLimits<T>(
     }, ms);
   });
   const racers: Promise<Limited<T>>[] = [wrapped, timeout];
+  let onAbort: (() => void) | undefined;
   if (callerSignal !== undefined) {
     racers.push(
       new Promise<Limited<T>>((resolve) => {
-        if (callerSignal.aborted) resolve({ kind: "cancelled" });
-        else callerSignal.addEventListener("abort", () => resolve({ kind: "cancelled" }), { once: true });
+        if (callerSignal.aborted) {
+          resolve({ kind: "cancelled" });
+          return;
+        }
+        onAbort = () => resolve({ kind: "cancelled" });
+        callerSignal.addEventListener("abort", onAbort, { once: true });
       }),
     );
   }
@@ -492,6 +569,10 @@ async function withLimits<T>(
     return await Promise.race(racers);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    // Never leave the abort listener attached to the caller's signal.
+    if (callerSignal !== undefined && onAbort !== undefined) {
+      callerSignal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
@@ -503,7 +584,9 @@ export async function listModels(draft: ModelDraft, o: CheckOptions = {}): Promi
   if (profile.backend === "anthropic") return { ok: false, message: "type a model name" };
   const url = listUrl(profile);
   if (url === undefined) return { ok: false, message: "This profile has no server address." };
-  const key = draft.key ?? resolveModelKey(profile, env);
+  const resolved = resolveDraftKey(draft, env);
+  if (resolved.error !== undefined) return { ok: false, message: resolved.error };
+  const key = resolved.key;
   const cred = credentialName(profile);
   if (cred !== undefined && !key) {
     return { ok: false, message: message(`No key for this server: save one or set ${cred}.`, key) };
@@ -522,10 +605,13 @@ export async function listModels(draft: ModelDraft, o: CheckOptions = {}): Promi
     });
     const body = await readBodyLimited(res, MAX_BODY_BYTES);
     if (!res.ok) {
-      const where = body.tooLarge ? "a body larger than 2 MB" : body.text;
-      return { ok: false, message: message(`The server responded with HTTP ${res.status}${where ? `: ${where}` : ""}.`, sendKey) };
+      if (body.cut) {
+        return { ok: false, message: message(`The server responded with HTTP ${res.status} and a body larger than 2 MB.`, sendKey) };
+      }
+      const shown = bodyShown(body.text);
+      return { ok: false, message: message(`The server responded with HTTP ${res.status}${shown ? `: ${shown}` : ""}.`, sendKey) };
     }
-    if (body.tooLarge) return { ok: false, message: "The server sent a response larger than 2 MB." };
+    if (body.cut) return { ok: false, message: "The server sent a response larger than 2 MB." };
     let raw: unknown;
     try {
       raw = JSON.parse(body.text);
@@ -591,13 +677,20 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
     return { steps };
   }
 
-  const key = draft.key ?? resolveModelKey(profile, env);
+  const resolved = resolveDraftKey(draft, env);
+  if (resolved.error !== undefined) {
+    steps.push({ step: "key", ok: false, detail: resolved.error });
+    return { steps };
+  }
+  const key = resolved.key;
   const cred = credentialName(profile);
   if (cred !== undefined && !key) {
     steps.push({ step: "key", ok: false, detail: message(`No key for this server: save one or set ${cred}.`, key) });
     return { steps };
   }
   const sendKey = key ?? NO_KEY_TOKEN;
+  // Length of the real secret (not the NO_KEY_TOKEN placeholder), for dropping a cut snippet tail.
+  const secretLen = key !== undefined && key !== NO_KEY_TOKEN ? key.length : 0;
 
   const ctrl = new AbortController();
   const state = { timedOut: false };
@@ -616,20 +709,25 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
     });
     if (!res.ok) {
       const snippet = await readSnippet(res);
-      const where = snippet ? `: ${snippet}` : "";
+      let snippetText = snippet.text;
+      // A key cut at the snippet edge would show part of it: drop the tail before redacting.
+      if (snippet.cut && secretLen > 0) {
+        snippetText = snippetText.slice(0, Math.max(0, snippetText.length - secretLen));
+      }
+      const shown = bodyShown(snippetText);
       steps.push({ step: "reachable", ok: true });
       if (res.status === 401 || res.status === 403) {
-        steps.push({ step: "key", ok: false, detail: message(`The server rejected the key (HTTP ${res.status})${where}`, sendKey) });
+        steps.push({ step: "key", ok: false, detail: message(`The server rejected the key (HTTP ${res.status})${shown ? `: ${shown}` : ""}`, sendKey) });
         return { steps };
       }
       steps.push({ step: "key", ok: true });
-      steps.push({
-        step: "model",
-        ok: false,
-        detail: res.status === 404
-          ? message(`The server has no model '${profile.model}' (HTTP 404)`, sendKey)
-          : message(`The server responded with HTTP ${res.status}${where}`, sendKey),
-      });
+      if (res.status === 404) {
+        const base = `HTTP 404: the server has no model '${profile.model}', or the address is wrong`;
+        const found = bodyErrorMessage(snippetText);
+        steps.push({ step: "model", ok: false, detail: message(found ? `${base}: ${found}` : base, sendKey) });
+      } else {
+        steps.push({ step: "model", ok: false, detail: message(`HTTP ${res.status}${shown ? `: ${shown}` : ""}`, sendKey) });
+      }
       return { steps };
     }
     steps.push({ step: "reachable", ok: true }, { step: "key", ok: true }, { step: "model", ok: true });
@@ -642,15 +740,19 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
     const sse = new SseReader();
     let toolCall = false;
     let streamError: string | undefined;
-    let events = 0;
+    let sawOutput = false;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (firstOutputMs === undefined) firstOutputMs = Date.now() - startedAt;
         for (const ev of sse.push(value as Uint8Array)) {
-          events += 1;
           const info = eventInfo(ev);
+          if (info.output) {
+            sawOutput = true;
+            // Time to first output is measured at the first event that carries output, not at the
+            // first bytes (which may be a message_start or a ping).
+            if (firstOutputMs === undefined) firstOutputMs = Date.now() - startedAt;
+          }
           if (info.error !== undefined) {
             streamError = info.error;
             break;
@@ -660,8 +762,11 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
         if (streamError !== undefined || sse.overLimit) break;
       }
       for (const ev of sse.finish()) {
-        events += 1;
         const info = eventInfo(ev);
+        if (info.output) {
+          sawOutput = true;
+          if (firstOutputMs === undefined) firstOutputMs = Date.now() - startedAt;
+        }
         if (info.error !== undefined && streamError === undefined) streamError = info.error;
         if (info.toolCall) toolCall = true;
       }
@@ -676,8 +781,8 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
       steps.push({ step: "stream", ok: false, detail: message(`The stream reported an error: ${streamError}`, sendKey) });
       return { steps };
     }
-    if (events === 0) {
-      steps.push({ step: "stream", ok: false, detail: "The server answered without streaming events." });
+    if (!sawOutput) {
+      steps.push({ step: "stream", ok: false, detail: "The stream ended without output." });
       return { steps };
     }
     steps.push({ step: "stream", ok: true });
