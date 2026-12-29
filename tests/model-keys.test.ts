@@ -20,6 +20,7 @@ import { buildNotifyEnv } from "../src/notify.js";
 import { NATIVE_VERSION } from "../src/runtime/native-launch.js";
 import { runConfiguredVerification, runVerification } from "../src/verify.js";
 import { removeTree } from "./remove-tree.js";
+import { sandboxed } from "./sandboxed.js";
 
 // Every test gets its own temp harness home; the store file lives beside the other harness state.
 const dirs: string[] = [];
@@ -311,7 +312,8 @@ describe("dispatch, verify and notify with saved keys", () => {
     expect(notifyEnv).not.toHaveProperty("LOCAL_TOKEN");
   });
 
-  it("the verify sandbox profile denies reading model-keys.json", async () => {
+  // macOS cannot nest a sandbox (sandbox_apply: EPERM), so skip only when already inside one.
+  it.skipIf(sandboxed)("the verify sandbox profile denies reading model-keys.json", async () => {
     saveModelKey({ name: "LOCAL_TOKEN", destination: "https://h.test" }, "VERIFY-SECRET-VALUE", envAt());
     const file = modelKeysFile(envAt());
     expect(file).toBe(join(home, "model-keys.json")); // lies under the denied harness home
