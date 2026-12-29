@@ -17,7 +17,7 @@ import {
   type ThinkingFormat,
 } from "../config.js";
 import type { ConfigEdit, EditTarget } from "../config-editor.js";
-import { cleanSecret, editText, editSecret, maskedLine } from "./fields.js";
+import { cleanSecret, editText, editSecret, maskedLine, textLine } from "./fields.js";
 import { destinationOf, type ModelKeySource } from "../model-keys.js";
 import type { ModelDraft } from "../model-check.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
@@ -185,81 +185,117 @@ function rawEntryOfRow(data: SettingsData, row: ModelRow): Record<string, unknow
   return profileRawEntry(data.rawRepo, row.name);
 }
 
-/**
- * The raw record the typed values produce: only the keys the schema keeps and the file may hold.
- * Limits go under `native` when the raw entry has a `native` section (the deepseek-harness form)
- * and at the top level otherwise; `runtime` and `effort` are written only when the entry already
- * has them or the value differs from the default, so untouched entries stay untouched.
- */
-export function rawEntryFor(before: unknown, after: Profile): Record<string, unknown> {
-  const raw = isRecord(before) ? before : undefined;
-  const runtime = after.runtime ?? DEFAULT_RUNTIME;
-  const record: Record<string, unknown> = { backend: after.backend, model: after.model };
-  if (after.baseUrl !== undefined) record.baseUrl = after.baseUrl;
-  if (after.tokenEnv !== undefined) record.tokenEnv = after.tokenEnv;
-  if (raw?.runtime !== undefined || runtime !== DEFAULT_RUNTIME) record.runtime = runtime;
-  if (after.effort !== undefined && (raw?.effort !== undefined || after.effort !== DEFAULT_EFFORT)) {
-    record.effort = after.effort;
+/** A deep copy of a raw record, so a save never mutates the entry it read from disk. */
+function cloneRecord(value: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, inner] of Object.entries(value)) {
+    out[key] = isRecord(inner) ? cloneRecord(inner) : inner;
   }
-  const ctx = after.contextWindow;
-  const out = after.maxOutputTokens;
-  const thinking = after.native?.thinkingFormat;
-  const rawNative = isRecord(raw?.native) ? raw.native : undefined;
-  if (runtime === "deepseek-harness" && rawNative !== undefined) {
-    const nat: Record<string, unknown> = {};
-    if (ctx !== undefined || rawNative.contextWindow !== undefined) nat.contextWindow = ctx;
-    if (out !== undefined || rawNative.maxOutputTokens !== undefined) nat.maxOutputTokens = out;
-    if (thinking !== undefined || rawNative.thinkingFormat !== undefined) nat.thinkingFormat = thinking;
-    if (Object.keys(nat).length > 0) record.native = nat;
-  } else {
-    if (ctx !== undefined) record.contextWindow = ctx;
-    if (out !== undefined) record.maxOutputTokens = out;
-    if (thinking !== undefined) record.native = { thinkingFormat: thinking };
-  }
-  return record;
+  return out;
 }
 
 /**
- * The config edits that turn the raw entry `before` (in the file being edited, never the merged
- * profile) into `after`: only the changed keys, each with the value it held on disk as `expect`.
- * A brand-new entry in the repo ("only this repo" on a shared model) is written whole in one edit.
+ * The config edits that write `record` as `profiles.<name>` in the file being edited: when the
+ * entry is brand new (`before` absent on disk) one structural edit writes it whole — the add
+ * wizard produces a brand-new entry the same way — and otherwise only the keys that differ, each
+ * with the value it holds on disk as `expect`.
  */
-export function toEdits(name: string, before: unknown, after: Profile, target: EditTarget): ConfigEdit[] {
+export function toEdits(name: string, before: unknown, record: Record<string, unknown>): ConfigEdit[] {
   const raw = isRecord(before) ? before : undefined;
-  const base = ["profiles", name];
-  const record = rawEntryFor(before, after);
-  if (target === "repo" && raw === undefined) {
-    // A new repo entry: one structural edit writes the full entry under profiles.<name>.
-    return [{ path: [...base], value: record, expect: { value: undefined } }];
+  if (raw === undefined) {
+    return [{ path: ["profiles", name], value: record, expect: { value: undefined } }];
   }
   const edits: ConfigEdit[] = [];
-  const set = (path: string[], value: unknown, current: unknown): void => {
-    if (value === current) return;
-    edits.push({ path: [...base, ...path], value, expect: { value: current } });
-  };
-  set(["backend"], record.backend, raw?.backend);
-  set(["model"], record.model, raw?.model);
-  set(["baseUrl"], record.baseUrl, raw?.baseUrl);
-  set(["tokenEnv"], record.tokenEnv, raw?.tokenEnv);
-  set(["runtime"], record.runtime, raw?.runtime);
-  set(["effort"], record.effort, raw?.effort);
-  const runtime = after.runtime ?? DEFAULT_RUNTIME;
-  const rawNative = isRecord(raw?.native) ? raw.native : undefined;
-  if (runtime === "deepseek-harness" && rawNative !== undefined) {
-    const nat = isRecord(record.native) ? record.native : undefined;
-    set(["native", "contextWindow"], nat?.contextWindow, rawNative.contextWindow);
-    set(["native", "maxOutputTokens"], nat?.maxOutputTokens, rawNative.maxOutputTokens);
-    set(["native", "thinkingFormat"], nat?.thinkingFormat, rawNative.thinkingFormat);
-  } else if (runtime === "deepseek-harness") {
-    set(["contextWindow"], record.contextWindow, raw?.contextWindow);
-    set(["maxOutputTokens"], record.maxOutputTokens, raw?.maxOutputTokens);
-    if (record.native !== undefined) set(["native"], record.native, raw?.native);
-  } else {
-    if (rawNative !== undefined) set(["native"], undefined, rawNative);
-    set(["contextWindow"], record.contextWindow, raw?.contextWindow);
-    set(["maxOutputTokens"], record.maxOutputTokens, raw?.maxOutputTokens);
-  }
+  diffRecord(["profiles", name], record, raw, edits);
   return edits;
+}
+
+function diffRecord(base: string[], next: Record<string, unknown>, before: Record<string, unknown>, edits: ConfigEdit[]): void {
+  const keys = new Set([...Object.keys(next), ...Object.keys(before)]);
+  for (const key of keys) {
+    const path = [...base, key];
+    const nextValue = next[key];
+    const beforeValue = before[key];
+    if (isRecord(nextValue) && isRecord(beforeValue)) {
+      diffRecord(path, nextValue, beforeValue, edits);
+      continue;
+    }
+    if (nextValue === beforeValue) continue;
+    edits.push({ path, value: nextValue, expect: { value: beforeValue } });
+  }
+}
+
+/**
+ * Apply ONLY the fields the user changed against the form's snapshot to a clone of the raw entry
+ * on disk, so a save never writes untouched fields back: after a failed save the file was reloaded
+ * but the draft still holds the old text of every field, and writing them back would silently
+ * revert what someone else changed. A limit stays where the entry has it (top level or `native`)
+ * and a new one goes to the top level; switching away from deepseek-harness removes `native` and
+ * moves its limits to the top level when they are not there; the thinking format lives under
+ * `native` while it applies and "(default)" removes it; keys the form does not know stay untouched.
+ */
+function applyChangedFields(clone: Record<string, unknown>, form: ModelFormState, data: SettingsData): void {
+  const textChanged = (id: FieldId): boolean => (form.texts[id] ?? "") !== (form.snapshotTexts[id] ?? "");
+  const pickChanged = (id: FieldId): boolean => (form.picks[id] ?? "") !== (form.snapshotPicks[id] ?? "");
+
+  // The runtime first: switching away from deepseek-harness removes native and moves its limits up.
+  if (pickChanged("runtime") && form.picks.runtime !== undefined) {
+    clone.runtime = form.picks.runtime;
+    if (form.picks.runtime !== "deepseek-harness" && isRecord(clone.native)) {
+      const native = clone.native;
+      if (native.contextWindow !== undefined && clone.contextWindow === undefined) clone.contextWindow = native.contextWindow;
+      if (native.maxOutputTokens !== undefined && clone.maxOutputTokens === undefined) clone.maxOutputTokens = native.maxOutputTokens;
+      delete clone.native;
+    }
+  }
+
+  if (textChanged("model")) {
+    const model = (form.texts.model ?? "").trim();
+    if (model === "") delete clone.model;
+    else clone.model = model;
+  }
+  if (form.visible.includes("address") && textChanged("address")) {
+    const address = (form.texts.address ?? "").trim();
+    if (address === "") delete clone.baseUrl;
+    else clone.baseUrl = address;
+  }
+  // The key: "no key" deletes the credential variable; a typed key on an entry without one adds a
+  // generated name. An opencode-go key lives under OPENCODE_API_KEY, so its entry gains no tokenEnv.
+  if (form.noKey) {
+    delete clone.tokenEnv;
+  } else if (form.typedKey !== undefined && form.backend !== "opencode-go" && form.origTokenEnv === undefined) {
+    clone.tokenEnv = generateKeyName(form.rowName, takenNames(data, form.rowName));
+  }
+  if (textChanged("contextWindow")) setLimit(clone, "contextWindow", form.texts.contextWindow);
+  if (textChanged("maxOutputTokens")) setLimit(clone, "maxOutputTokens", form.texts.maxOutputTokens);
+  if (pickChanged("effort") && form.picks.effort !== undefined) {
+    clone.effort = form.picks.effort;
+  }
+  if (form.visible.includes("thinkingFormat") && pickChanged("thinkingFormat")) {
+    const thinking = form.picks.thinkingFormat;
+    if (thinking !== undefined && thinking !== THINKING_DEFAULT) {
+      const native = isRecord(clone.native) ? clone.native : {};
+      native.thinkingFormat = thinking;
+      clone.native = native;
+    } else if (isRecord(clone.native)) {
+      delete clone.native.thinkingFormat;
+    }
+  }
+  // A native section left empty carries nothing: drop it.
+  if (isRecord(clone.native) && Object.keys(clone.native).length === 0) delete clone.native;
+}
+
+/** A limit value goes where the entry already has it; a new one goes to the top level; empty deletes it. */
+function setLimit(clone: Record<string, unknown>, key: "contextWindow" | "maxOutputTokens", text: string | undefined): void {
+  const parsed = parseLimitText(text);
+  const native = isRecord(clone.native) ? clone.native : undefined;
+  if (parsed.value === undefined) {
+    if (native !== undefined) delete native[key];
+    delete clone[key];
+    return;
+  }
+  if (native !== undefined && native[key] !== undefined) native[key] = parsed.value;
+  else clone[key] = parsed.value;
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +363,13 @@ export type FormAction =
   | { kind: "test"; draft: ModelDraft }
   | { kind: "removeOverride" }
   | { kind: "submitted" };
+
+/** The form's answer to a key: the next form state, any effects to run, and the screen decision. */
+export interface FormReduceResult {
+  state: ModelFormState;
+  effects: Effect[];
+  action?: FormAction;
+}
 
 /** The blockers a save or test must show instead of running: the key re-entry rule and the limit fields. */
 function saveBlockers(form: ModelFormState, data: SettingsData): {
@@ -403,7 +446,8 @@ export function buildProfile(form: ModelFormState, data: SettingsData): Profile 
   }
   if (!form.noKey) {
     let tokenEnv = form.origTokenEnv;
-    if (tokenEnv === undefined && form.typedKey !== undefined) {
+    // An opencode-go key lives under OPENCODE_API_KEY; its entry never gains a tokenEnv.
+    if (tokenEnv === undefined && form.typedKey !== undefined && form.backend !== "opencode-go") {
       tokenEnv = generateKeyName(form.rowName, takenNames(data, form.rowName));
     }
     if (tokenEnv !== undefined) profile.tokenEnv = tokenEnv;
@@ -688,10 +732,14 @@ function attemptSave(form: ModelFormState, data: SettingsData): FormReduceResult
   const rawBefore = target === "shared"
     ? profileRawEntry(data.rawShared, form.rowName)
     : profileRawEntry(data.rawRepo, form.rowName);
-  const after = buildProfile(form, data);
-  const record = rawEntryFor(rawBefore, after);
+  // The clone starts from the entry on disk; a new repo entry of a shared model starts from the
+  // shared entry and is written whole into this repo. Only the fields the user changed against the
+  // snapshot are applied, so a save never writes untouched fields back.
+  const base = rawBefore !== undefined ? rawBefore : profileRawEntry(data.rawShared, form.rowName);
+  const clone = base !== undefined ? cloneRecord(base) : {};
+  applyChangedFields(clone, form, data);
   try {
-    parseProfiles({ profiles: { [form.rowName]: record } }, "model");
+    parseProfiles({ profiles: { [form.rowName]: clone } }, "model");
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     const detail = message.startsWith("model: ") ? message.slice("model: ".length) : message;
@@ -701,13 +749,11 @@ function attemptSave(form: ModelFormState, data: SettingsData): FormReduceResult
       effects: [],
     };
   }
-  const edits = toEdits(form.rowName, rawBefore, after, target);
-  if (edits.length === 0) {
-    return { state: { ...form, error: "Nothing changed." }, effects: [] };
-  }
-  const effects: Effect[] = [];
+  const edits = toEdits(form.rowName, rawBefore, clone);
+  const after = buildProfile(form, data);
   const cred = credentialName(after);
   const dest = destinationOf(after);
+  const effects: Effect[] = [];
   if (form.typedKey !== undefined && cred !== undefined && dest !== undefined) {
     // The key is saved first, bound to the new destination; then the model edit.
     effects.push({
@@ -719,7 +765,17 @@ function attemptSave(form: ModelFormState, data: SettingsData): FormReduceResult
       done: `saved key ${cred}`,
     });
   }
-  effects.push({ type: "edit", target, edits, done: `saved model '${form.rowName}'` });
+  if (edits.length > 0) {
+    effects.push({ type: "edit", target, edits, done: `saved model '${form.rowName}'` });
+  }
+  if (effects.length === 0) {
+    // Nothing changed and no key to save: not an error; the form goes back to the list.
+    return {
+      state: { ...form, editing: null, keyInput: null, pickInput: null, askLeave: false },
+      effects: [],
+      action: { kind: "leave" },
+    };
+  }
   // The save is on its way: the form closes to the list and stays as a draft; the tab restores
   // it when an effect fails. The typed secret stays in the draft; failed()/clearSecrets drop it.
   return {
@@ -829,9 +885,9 @@ function keyValueText(form: ModelFormState, data: SettingsData): string {
   return `${keyStateWord(state)}${where}`;
 }
 
-/** The widest field label, so the form reads as a "label  value" table. */
+/** The widest label ("Save to" included), so the form reads as a "label  value" table. */
 function labelWidth(form: ModelFormState): number {
-  let widest = 0;
+  let widest = displayWidth("Save to");
   for (const id of form.visible) {
     widest = Math.max(widest, displayWidth(fieldLabel(id)));
   }
@@ -850,7 +906,7 @@ function rowText(
     const where = form.saveTo === "shared"
       ? "shared (all repos)"
       : form.source === "shared" ? "only this repo" : "this repo";
-    return { text: `Save to: ${where}`, style: focused ? "bold" : undefined, endCut: false };
+    return { text: `${padRight("Save to", pad)}  ${where}`, style: focused ? "bold" : undefined, endCut: false };
   }
   if (rowId === "save") return { text: "Save", style: focused ? "accent" : "bold", endCut: false };
   if (rowId === "test") return { text: "Test", style: focused ? "bold" : undefined, endCut: false };
@@ -860,22 +916,24 @@ function rowText(
   const id = fieldIdOf(rowId)!;
   const label = padRight(fieldLabel(id), pad);
   if (id === "key") {
-    return { text: `${label}: ${keyValueText(form, data)}`, style: focused ? "bold" : undefined, endCut: false };
+    return { text: `${label}  ${keyValueText(form, data)}`, style: focused ? "bold" : undefined, endCut: false };
   }
   const kind = fieldKind(id);
   if (kind === "pick") {
     return {
-      text: `${label}: ${safeText(form.picks[id] ?? "")}`,
+      text: `${label}  ${safeText(form.picks[id] ?? "")}`,
       style: focused ? "bold" : undefined,
       endCut: false,
     };
   }
-  const text = form.texts[id] ?? "";
-  const shown = kind === "number" && text === "" ? "Empty = default" : safeText(text);
-  const pencil = form.editing === id ? "✎ " : "";
   // A text field longer than the terminal shows its end, with a leading "…".
-  return { text: `${label}: ${pencil}${shown}`, style: focused ? "bold" : undefined, endCut: true };
+  return { text: `${label}  ${safeText(form.texts[id] ?? "")}`, style: focused ? "bold" : undefined, endCut: true };
 }
+
+/** A rendered form row: pre-built spans (an editing row or a dimmed note), or text cut at its end or start. */
+type RenderedRow =
+  | { kind: "lines"; lines: Line[] }
+  | { kind: "text"; text: string; style?: Style; endCut: boolean };
 
 /**
  * The form: the name and backend (shown, not edited), the visible fields as a "label  value"
@@ -902,21 +960,36 @@ export function formView(
   if (form.askLeave) {
     messages.push([span("Unsaved changes. y leave, n stay.", "warn")]);
   }
-  const rowLines: { text: string; style?: Style; endCut: boolean }[] = [];
+  const rowLines: RenderedRow[] = [];
   let cursorLine = 0;
   rows.forEach((rowId, i) => {
-    const row = rowText(form, rowId, i === form.cursor, data);
-    rowLines.push({
-      text: (i === form.cursor ? "▸ " : "  ") + row.text,
-      style: row.style,
-      endCut: row.endCut,
-    });
-    if (i === form.cursor) cursorLine = rowLines.length - 1;
+    const focused = i === form.cursor;
+    const marker = focused ? "▸ " : "  ";
     const fieldId = fieldIdOf(rowId);
+    if (fieldId !== undefined && form.editing === fieldId && (fieldKind(fieldId) === "text" || fieldKind(fieldId) === "number")) {
+      // While editing, the shared text line: the END of a long text and the insertion mark.
+      rowLines.push({
+        kind: "lines",
+        lines: [span(marker), ...textLine(fieldLabel(fieldId), form.texts[fieldId] ?? "", Math.max(1, width - 2))],
+      });
+    } else if (fieldId !== undefined && fieldKind(fieldId) === "number" && (form.texts[fieldId] ?? "") === "") {
+      // An unset number field, not editing: "Empty = default", dimmed.
+      rowLines.push({
+        kind: "lines",
+        lines: [
+          span(`${marker}${padRight(fieldLabel(fieldId), labelWidth(form))}  `, focused ? "bold" : undefined),
+          span("Empty = default", "dim"),
+        ],
+      });
+    } else {
+      const row = rowText(form, rowId, focused, data);
+      rowLines.push({ kind: "text", text: marker + row.text, style: row.style, endCut: row.endCut });
+    }
+    if (focused) cursorLine = rowLines.length - 1;
     const error = fieldId !== undefined ? form.fieldErrors[fieldId] : undefined;
     if (error !== undefined) {
       for (const part of wrap(safeText(error), width).slice(0, 2)) {
-        rowLines.push({ text: `  ${part}`, style: "err", endCut: false });
+        rowLines.push({ kind: "text", text: `  ${part}`, style: "err", endCut: false });
       }
     }
   });
@@ -930,6 +1003,10 @@ export function formView(
   }
   const lines: Line[] = [...header, ...messages];
   for (const row of rowLines.slice(start, start + budget)) {
+    if (row.kind === "lines") {
+      lines.push(...row.lines);
+      continue;
+    }
     const shown = row.endCut ? cutEnd(row.text, width) : truncate(row.text, width);
     lines.push([span(shown, row.style)]);
   }

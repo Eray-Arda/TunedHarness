@@ -71,6 +71,24 @@ const RAW_DS = {
   native: { contextWindow: 100000, maxOutputTokens: 1000, thinkingFormat: "openai" },
 };
 
+// A common shape: the context limit at the top level and only the thinking format under native.
+const DS_TOP: Profile = {
+  backend: "custom",
+  baseUrl: "http://ds:9090",
+  model: "ds-model",
+  runtime: "deepseek-harness",
+  native: { contextWindow: 524288, maxOutputTokens: 49152, thinkingFormat: "openai" },
+};
+const ROW_DS_TOP: ModelRow = { name: "ds-top", profile: DS_TOP, source: "shared", key: "not-needed", roles: [] };
+const RAW_DS_TOP = {
+  backend: "custom",
+  baseUrl: "http://ds:9090",
+  model: "ds-model",
+  runtime: "deepseek-harness",
+  contextWindow: 524288,
+  native: { thinkingFormat: "openai" },
+};
+
 const RAW_REPO = {
   profiles: {
     "repo-claude": { backend: "anthropic", model: "claude-opus-4-5" },
@@ -308,11 +326,11 @@ describe("the edit form", () => {
     expect(text).toContain("Edit model 'local-qwen'");
     expect(text).toContain("name: local-qwen");
     expect(text).toContain("backend: custom");
-    // The labels are padded to the widest one ("context limit"), so the values align.
-    expect(text).toContain(`model${" ".repeat(8)}: qwen4-35b-a3b`);
-    expect(text).toContain(`address${" ".repeat(6)}: http://192.168.3.43:8080`);
-    expect(text).toContain("context limit: 128000");
-    expect(text).toContain("Save to: shared (all repos)");
+    // The labels are padded to the widest one ("context limit"), then two spaces; no colon.
+    expect(text).toContain(`model${" ".repeat(10)}qwen4-35b-a3b`);
+    expect(text).toContain(`address${" ".repeat(8)}http://192.168.3.43:8080`);
+    expect(text).toContain("context limit  128000");
+    expect(text).toContain(`Save to${" ".repeat(8)}shared (all repos)`);
     expect(text).toContain("Save");
     expect(text).toContain("Test");
   });
@@ -322,8 +340,8 @@ describe("the edit form", () => {
     const state = press(modelsTab.init(data), data, enter);
     const text = renderView(state, data, 100, 24);
     // "thinking format" is the widest label; every field value starts at the same column.
-    expect(text).toContain(`model${" ".repeat(10)}: ds-model`);
-    expect(text).toContain("thinking format: openai");
+    expect(text).toContain(`model${" ".repeat(12)}ds-model`);
+    expect(text).toContain("thinking format  openai");
   });
 
   it("asks for the key again when the origin changes, and not when only the path does", () => {
@@ -391,6 +409,44 @@ describe("the edit form", () => {
       expect(tokenEnvEdit).toBeDefined();
       expect(tokenEnvEdit!.value).toBeUndefined();
       expect(tokenEnvEdit!.expect).toEqual({ value: "LOCAL_API_KEY" });
+    }
+  });
+
+  it("saves a typed key alone when no field changed", () => {
+    const data = makeData();
+    // custom: replacing the key of a model that already has one changes no field at all.
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    state = moveCursor(state, data, 2); // the key row
+    state = press(state, data, enter); // the masked input opens
+    for (const c of "new-secret") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit the typed key
+    state = moveCursor(state, data, 6); // the Save row
+    const saved = modelsTab.reduce(state, enter, data);
+    expect(saved.state.screen.kind).toBe("list");
+    expect(saved.effects.map((e) => e.type)).toEqual(["saveKey"]);
+    const keyEffect = saved.effects[0]!;
+    if (keyEffect.type === "saveKey") {
+      expect(keyEffect.name).toBe("LOCAL_API_KEY");
+      expect(keyEffect.destination).toBe("http://192.168.3.43:8080");
+      expect(keyEffect.value).toBe("new-secret");
+    }
+    // opencode-go: the key lives under OPENCODE_API_KEY and the entry gains no tokenEnv.
+    let go = modelsTab.init(data);
+    go = press(go, data, down); // go-deepseek
+    go = press(go, data, enter); // form
+    go = moveCursor(go, data, 1); // the key row
+    go = press(go, data, enter); // the masked input opens
+    for (const c of "go-secret") go = press(go, data, ch(c));
+    go = press(go, data, enter); // commit the typed key
+    go = moveCursor(go, data, 6); // the Save row
+    const goSaved = modelsTab.reduce(go, enter, data);
+    expect(goSaved.state.screen.kind).toBe("list");
+    expect(goSaved.effects.map((e) => e.type)).toEqual(["saveKey"]);
+    const goKey = goSaved.effects[0]!;
+    if (goKey.type === "saveKey") {
+      expect(goKey.name).toBe("OPENCODE_API_KEY");
+      expect(goKey.destination).toBe("opencode-go");
+      expect(goKey.value).toBe("go-secret");
     }
   });
 
@@ -495,6 +551,29 @@ describe("the edit form", () => {
     expect(openForm(bad.state).editing).toBe("contextWindow");
     expect(openForm(bad.state).fieldErrors.contextWindow).toBe("must be a positive whole number");
     expect(bad.effects).toEqual([]);
+  });
+
+  it("keeps limits where the entry has them and writes only the changed fields", () => {
+    // A common shape: the context limit at the top level, only the thinking format under native.
+    const data = makeData({ models: [ROW_DS_TOP], rawShared: { profiles: { "ds-top": RAW_DS_TOP } } });
+    // rows: model(0) address(1) key(2) ctx(3) out(4) effort(5) runtime(6) thinking(7) saveTo(8) save(9) test(10)
+    let state = press(modelsTab.init(data), data, enter);
+    state = moveCursor(state, data, 5); // the effort row
+    state = press(state, data, enter); // the picker opens on high
+    state = press(state, data, down); // max
+    state = press(state, data, enter); // choose it
+    state = moveCursor(state, data, 4); // the Save row
+    const saved = modelsTab.reduce(state, enter, data);
+    expect(saved.state.screen.kind).toBe("list");
+    const edit = saved.effects[0]!;
+    expect(edit.type).toBe("edit");
+    if (edit.type === "edit") {
+      // Only the effort is written: the top-level limit is not duplicated under native (which the
+      // schema refuses), and the untouched keys keep their place.
+      expect(edit.edits.map((e) => e.path.join("."))).toEqual(["profiles.ds-top.effort"]);
+      expect(edit.edits[0]!.value).toBe("max");
+      expect(edit.edits[0]!.expect).toEqual({ value: undefined });
+    }
   });
 
   it("refuses a limit of zero or too large to be exact, on enter and on save", () => {
@@ -657,6 +736,33 @@ describe("the edit form", () => {
     expect(openForm(asked.state).askLeave).toBe(true);
   });
 
+  it("does not write back fields the user did not change after the file moved on", () => {
+    const data = makeData(); // local-qwen with contextWindow 128000
+    let state = press(modelsTab.init(data), data, enter); // the form opens with the old text
+    state = press(state, data, enter); // edit the model
+    state = press(state, data, ch("X"));
+    state = press(state, data, enter); // commit, cursor at the address row
+    // Meanwhile someone else changed the context limit in the file; the data reloaded.
+    const movedOn = makeData({
+      rawShared: {
+        profiles: {
+          "local-qwen": { ...RAW_SHARED.profiles["local-qwen"], contextWindow: 256000 },
+          "go-deepseek": RAW_SHARED.profiles["go-deepseek"],
+        },
+      },
+    });
+    state = moveCursor(state, data, 7); // the Save row
+    const saved = modelsTab.reduce(state, enter, movedOn);
+    expect(saved.state.screen.kind).toBe("list");
+    const edit = saved.effects[0]!;
+    expect(edit.type).toBe("edit");
+    if (edit.type === "edit") {
+      // Only the model change is written; the other person's limit stays as it is on disk.
+      expect(edit.edits.map((e) => e.path.join("."))).toEqual(["profiles.local-qwen.model"]);
+      expect(edit.edits.some((e) => e.path.includes("contextWindow"))).toBe(false);
+    }
+  });
+
   it("keeps the cursor row visible when field errors shift the row lines", () => {
     const data = makeData();
     const state = press(modelsTab.init(data), data, enter); // form on local-qwen
@@ -690,7 +796,7 @@ describe("the edit form", () => {
     let state = press(modelsTab.init(data), data, enter);
     state = moveCursor(state, data, 5); // the effort row
     state = press(state, data, enter); // open the picker on "high"
-    expect(renderView(state, data, 100, 24)).toContain(`effort${" ".repeat(7)}: high`);
+    expect(renderView(state, data, 100, 24)).toContain(`effort${" ".repeat(9)}high`);
     const same = modelsTab.reduce(state, enter, data);
     expect(same.effects).toEqual([]);
     expect(openForm(same.state).picks.effort).toBe("high");
@@ -706,20 +812,29 @@ describe("the edit form", () => {
     expect(openForm(saveToSame.state).saveTo).toBe("shared");
   });
 
-  it("opens unset number fields empty, marked Empty = default, and emits no edit unchanged", () => {
+  it("opens unset number fields empty, marked Empty = default, and saves nothing unchanged", () => {
     const data = makeData();
-    // go-deepseek has no limits in its raw entry: the fields open empty.
+    // go-deepseek has no limits in its raw entry: the fields open empty, the note dimmed.
     let state = modelsTab.init(data);
     state = press(state, data, down);
     state = press(state, data, enter); // form on go-deepseek
     const text = renderView(state, data, 100, 24);
-    expect(text).toContain("context limit: Empty = default");
-    expect(text).toContain(`output limit${" ".repeat(1)}: Empty = default`);
-    // Saving without a change lists nothing: no effects, one note.
+    expect(text).toContain("context limit  Empty = default");
+    expect(text).toContain(`output limit${" ".repeat(3)}Empty = default`);
+    const note = modelsTab.view(state, data, { width: 100, height: 24 })
+      .flatMap((line) => line)
+      .find((s) => s.text === "Empty = default");
+    expect(note?.style).toBe("dim");
+    // While editing the empty field, its row shows the insertion mark instead of the note.
+    const editing = press(moveCursor(state, data, 2), data, enter); // the context limit row
+    const editingRow = renderView(editing, data, 100, 24).split("\n").find((l) => l.includes("▏"));
+    expect(editingRow).toBeDefined();
+    expect(editingRow).not.toContain("Empty = default");
+    // Saving without a change is not an error: the form goes back to the list.
     state = moveCursor(state, data, 7); // the Save row
     const unchanged = modelsTab.reduce(state, enter, data);
     expect(unchanged.effects).toEqual([]);
-    expect(openForm(unchanged.state).error).toBe("Nothing changed.");
+    expect(unchanged.state.screen.kind).toBe("list");
   });
 
   it("shows the end of a text field longer than the terminal", () => {
@@ -735,6 +850,19 @@ describe("the edit form", () => {
     }
   });
 
+  it("while editing a long text shows its end with the insertion mark, and no pencil", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    state = press(state, data, enter); // edit the model row
+    const text = renderView(state, data, 20, 24);
+    expect(text).not.toContain("✎");
+    expect(text).toContain("▏");
+    // The row with the mark stays inside the terminal and shows the end of the value.
+    const row = text.split("\n").find((l) => l.includes("▏"));
+    expect(row).toBeDefined();
+    expect(row!.length).toBeLessThanOrEqual(20);
+  });
+
   it("shows hints for what is open and keeps hint lines out of the bodies", () => {
     const data = makeData();
     // The rows: the generic form hints.
@@ -745,12 +873,14 @@ describe("the edit form", () => {
     expect(modelsTab.hints(state, data)[0]).toBe("enter done  esc cancel");
     expect(renderView(state, data, 100, 20)).not.toContain("enter done");
     state = press(state, data, escape); // cancel the edit
-    // The key input.
+    // The key input: the key is saved only with the model, so it finishes like a field edit.
     state = moveCursor(state, data, 2); // the key row
     state = press(state, data, enter); // the masked input opens
-    expect(modelsTab.hints(state, data)[0]).toBe("enter save  esc cancel");
-    expect(renderView(state, data, 100, 20)).not.toContain("enter save");
+    expect(modelsTab.hints(state, data)[0]).toBe("enter done  esc cancel");
+    expect(renderView(state, data, 100, 20)).not.toContain("enter done");
     state = press(state, data, escape); // close the key input
+    // On the key row of a custom server the row hints add "n no key".
+    expect(modelsTab.hints(state, data)[0]).toBe("up/down move  enter edit  n no key  esc back");
     // The picker.
     state = moveCursor(state, data, 3); // the effort row
     state = press(state, data, enter); // the picker opens
@@ -771,62 +901,51 @@ describe("the edit form", () => {
     let del = modelsTab.init(data);
     del = press(del, data, down); // go-deepseek: no roles use it
     del = press(del, data, ch("d"));
-    expect(renderView(del.state, data, 100, 20)).not.toContain("enter delete");
-    expect(modelsTab.hints(del.state, data)[0]).toBe("y delete  n or esc back");
+    expect(renderView(del, data, 100, 20)).not.toContain("enter delete");
+    expect(modelsTab.hints(del, data)[0]).toBe("y delete  n or esc back");
+    // On the key row of a server that needs a key (opencode-go), "n" does not apply.
+    let go = modelsTab.init(data);
+    go = press(go, data, down);
+    go = press(go, data, enter); // form on go-deepseek
+    go = moveCursor(go, data, 1); // its key row
+    expect(modelsTab.hints(go, data)[0]).toBe("up/down move  enter edit  esc back");
   });
 });
 
 describe("toEdits", () => {
-  it("writes only the changed keys, each with expect", () => {
+  it("writes a brand-new entry whole in one edit, with nothing expected on disk", () => {
+    const record = { backend: "custom", model: "m", baseUrl: "http://h:8080", tokenEnv: "M_KEY" };
+    expect(toEdits("x", undefined, record)).toEqual([
+      { path: ["profiles", "x"], value: record, expect: { value: undefined } },
+    ]);
+  });
+
+  it("edits only the keys that differ from the entry on disk, each with expect", () => {
     const before = { backend: "custom", baseUrl: "http://h:8080", model: "m", contextWindow: 128000 };
-    const after: Profile = { backend: "custom", baseUrl: "http://h:8080", model: "m2", contextWindow: 256000 };
-    const edits = toEdits("x", before, after, "shared");
+    const record = { backend: "custom", baseUrl: "http://h:8080", model: "m2", contextWindow: 256000 };
+    const edits = toEdits("x", before, record);
     expect(edits.map((e) => e.path.join("."))).toEqual(["profiles.x.model", "profiles.x.contextWindow"]);
     expect(edits[0]!.expect).toEqual({ value: "m" });
     expect(edits[1]!.value).toBe(256000);
     expect(edits[1]!.expect).toEqual({ value: 128000 });
-    // An unchanged profile produces no edits at all.
-    expect(toEdits("x", before, { backend: "custom", baseUrl: "http://h:8080", model: "m", contextWindow: 128000 }, "shared")).toEqual([]);
+    // An identical entry produces no edits; a removed key is an edit to undefined.
+    expect(toEdits("x", before, { ...before })).toEqual([]);
+    expect(toEdits("x", before, { backend: "custom", baseUrl: "http://h:8080", model: "m" })).toEqual([
+      { path: ["profiles", "x", "contextWindow"], value: undefined, expect: { value: 128000 } },
+    ]);
   });
 
-  it("edits native.contextWindow when the entry uses native, contextWindow otherwise", () => {
-    const nativeBefore = {
+  it("diffs nested records key by key", () => {
+    const before = {
       backend: "custom",
-      baseUrl: "http://h:8080",
       model: "m",
-      runtime: "deepseek-harness",
-      native: { contextWindow: 100000, maxOutputTokens: 1000 },
+      native: { contextWindow: 100000, maxOutputTokens: 1000, thinkingFormat: "openai" },
     };
-    const nativeAfter: Profile = {
-      backend: "custom",
-      baseUrl: "http://h:8080",
-      model: "m",
-      runtime: "deepseek-harness",
-      contextWindow: 200000,
-      maxOutputTokens: 1000,
-    };
-    const nativeEdits = toEdits("x", nativeBefore, nativeAfter, "shared");
-    expect(nativeEdits.map((e) => e.path.join("."))).toEqual(["profiles.x.native.contextWindow"]);
-    expect(nativeEdits[0]!.value).toBe(200000);
-    expect(nativeEdits[0]!.expect).toEqual({ value: 100000 });
-    // The top-level form of the same change.
-    const plainBefore = { backend: "custom", baseUrl: "http://h:8080", model: "m", contextWindow: 100000 };
-    const plainAfter: Profile = { backend: "custom", baseUrl: "http://h:8080", model: "m", contextWindow: 200000 };
-    const plainEdits = toEdits("x", plainBefore, plainAfter, "shared");
-    expect(plainEdits.map((e) => e.path.join("."))).toEqual(["profiles.x.contextWindow"]);
-  });
-
-  it("writes a brand-new repo entry whole, with nothing expected on disk", () => {
-    const edits = toEdits("x", undefined, QWEN, "repo");
-    expect(edits.length).toBe(1);
-    expect(edits[0]!.path).toEqual(["profiles", "x"]);
-    expect(edits[0]!.expect).toEqual({ value: undefined });
-    expect(edits[0]!.value).toMatchObject({
-      backend: "custom",
-      model: "qwen4-35b-a3b",
-      baseUrl: "http://192.168.3.43:8080",
-      tokenEnv: "LOCAL_API_KEY",
-    });
+    const record = { backend: "custom", model: "m", native: { contextWindow: 200000, maxOutputTokens: 1000 } };
+    expect(toEdits("x", before, record)).toEqual([
+      { path: ["profiles", "x", "native", "contextWindow"], value: 200000, expect: { value: 100000 } },
+      { path: ["profiles", "x", "native", "thinkingFormat"], value: undefined, expect: { value: "openai" } },
+    ]);
   });
 });
 
@@ -837,12 +956,12 @@ describe("the save destination", () => {
     // whole entry into the repo config.
     let state = press(modelsTab.init(data), data, enter); // form on local-qwen, cursor at model
     state = moveCursor(state, data, 7); // the Save-to row
-    expect(renderView(state, data, 120, 24)).toContain("Save to: shared (all repos)");
+    expect(renderView(state, data, 120, 24)).toContain(`Save to${" ".repeat(8)}shared (all repos)`);
     state = press(state, data, enter); // the picker opens on the current value
     expect(renderView(state, data, 120, 24)).toContain("shared (all repos)");
     state = press(state, data, down); // move to "only this repo"
     state = press(state, data, enter); // choose it
-    expect(renderView(state, data, 120, 24)).toContain("Save to: only this repo");
+    expect(renderView(state, data, 120, 24)).toContain(`Save to${" ".repeat(8)}only this repo`);
     state = moveCursor(state, data, 1); // the Save row
     const saved = modelsTab.reduce(state, enter, data);
     expect(saved.effects.map((e) => e.type)).toEqual(["edit"]);

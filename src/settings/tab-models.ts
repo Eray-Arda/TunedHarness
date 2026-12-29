@@ -7,6 +7,7 @@ import type { Key } from "../watch-state.js";
 import type { AsyncResult, Effect, ModelRow, SettingsData, Tab } from "./types.js";
 import {
   createForm,
+  formRows,
   formView,
   formatModelAddress,
   keyStateWord,
@@ -536,10 +537,15 @@ export const modelsTab: Tab<ModelsState> = {
     }
     if (state.screen.kind === "form") {
       const form = state.screen.form;
-      if (form.keyInput !== null) return ["enter save  esc cancel", "esc cancel"];
+      // The typed key is saved only with the model, so the key input finishes like a field edit.
+      if (form.keyInput !== null) return ["enter done  esc cancel", "esc cancel"];
       if (form.pickInput !== null) return ["up/down choose  enter choose  esc cancel", "esc cancel"];
       if (form.editing !== null) return ["enter done  esc cancel", "esc cancel"];
       if (form.askLeave) return ["y leave  n stay", "n stay"];
+      // On the key row of a custom server, "n" chooses "no key".
+      if (form.backend === "custom" && formRows(form)[form.cursor] === "key") {
+        return ["up/down move  enter edit  n no key  esc back", "esc back"];
+      }
       return ["up/down move  enter edit  esc back", "esc back"];
     }
     if (state.screen.kind === "test") {
