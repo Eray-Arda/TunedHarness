@@ -607,7 +607,11 @@ export function applyEdits(
         pruneEmptySections(doc, edit.path);
       } else {
         prepareForAdd(doc, edit.path);
-        doc.setIn(resolvePath(doc, edit.path), edit.value);
+        // Objects and arrays must become real YAML nodes: doc.setIn would otherwise store the raw
+        // JS value, which a later edit of the same save cannot descend into. Scalars are set as they are.
+        const value =
+          typeof edit.value === "object" && edit.value !== null ? doc.createNode(edit.value) : edit.value;
+        doc.setIn(resolvePath(doc, edit.path), value);
       }
     }
     const n1 = doc.toString({ lineWidth: 0 });

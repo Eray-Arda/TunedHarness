@@ -968,7 +968,7 @@ helper:
     writeFileSync(realFile, BASE);
     chmodSync(realFile, 0o640);
     const repo = join(parent, "repo");
-    mkdirSync(join(repo, ".harness"));
+    mkdirSync(join(repo, ".harness"), { recursive: true });
     const link = join(repo, ".harness", "config.yaml");
     symlinkSync(realFile, link);
     const { env } = makeHome();
@@ -1030,6 +1030,67 @@ helper:
     expect(text.startsWith("\nmaxParallel: 2\n\nroles:")).toBe(true);
     expect(text.endsWith("  timeoutMinutes: 30\n  maxTurns: 60\n\n")).toBe(true);
     expect(loadConfig(repo, env).helper.maxTurns).toBe(60);
+  });
+
+  it("keeps two trailing blank lines when a new last section is added", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+
+
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["notify"], value: { command: "echo done" } }], env);
+
+    // The new section is appended after the last content line; the file's two trailing blank
+    // lines stay exactly once, not doubled by the edited printing's own blank lines.
+    expect(readText(configPath(repo))).toBe(
+      `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+notify:
+  command: echo done
+
+
+`,
+    );
+    expect(loadConfig(repo, env).notify!.command).toBe("echo done");
+  });
+
+  it("keeps two trailing blank lines when the last section is deleted", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+notify:
+  command: echo done
+
+
+`;
+    const repo = makeRepo(config);
+    const { env } = makeHome();
+
+    applyEdits("repo", repo, [{ path: ["notify"], value: undefined }], env);
+
+    // The deleted section is gone and pruned; the two trailing blank lines stay exactly once.
+    expect(readText(configPath(repo))).toBe(
+      `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+
+
+`,
+    );
+    expect(loadConfig(repo, env).notify).toBeUndefined();
   });
 
   it("keeps anchors, aliases and a merge key exactly when an unrelated scalar is edited", () => {
