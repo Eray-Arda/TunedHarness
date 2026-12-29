@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,9 @@ import { buildNotifyEnv } from "../src/notify.js";
 import { buildHelperLaunch } from "../src/profiles.js";
 import { linuxSandboxArgs, runVerification } from "../src/verify.js";
 import { removeTree } from "./remove-tree.js";
+
+// True inside the macOS verify sandbox, where spawning ps fails with EPERM.
+const sandboxed = process.platform === "darwin" && spawnSync("ps", ["-p", String(process.pid)]).error !== undefined;
 
 const dirs: string[] = [];
 const savedPath = process.env.PATH;
@@ -79,7 +82,7 @@ describe("helper environment", () => {
 });
 
 describe("verify", () => {
-  it("scrubs the OAuth token", async () => {
+  it.skipIf(sandboxed)("scrubs the OAuth token", async () => {
     if (process.platform !== "darwin" && process.platform !== "linux") return;
     const cwd = tmp();
     const r = await runVerification({
@@ -129,7 +132,7 @@ describe("process identity without a usable ps", () => {
     expect(helperProcessStart(42, "linux", root)).toBe("proc:9876");
   });
 
-  it("falls back to ps elsewhere or when /proc has no entry", () => {
+  it.skipIf(sandboxed)("falls back to ps elsewhere or when /proc has no entry", () => {
     const own = execFileSync("ps", ["-o", "command=", "-p", String(process.pid)], { encoding: "utf8" });
     expect(processCommand(process.pid, "linux", tmp())).toBe(own);
     expect(processCommand(process.pid, "darwin", fakeProc())).toBe(own);
