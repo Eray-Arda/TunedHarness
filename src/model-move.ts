@@ -9,7 +9,6 @@ import {
   lockFileFor,
   parseYamlDoc,
   readConfigText,
-  sectionHasOwnComment,
   writeAtomic,
   type ParsedDoc,
 } from "./config-editor.js";
@@ -91,6 +90,15 @@ function errorText(e: unknown): string {
 function redact(text: string, value: string | undefined): string {
   if (value === undefined || value === "") return text;
   return text.split(value).join("***");
+}
+
+/** The mapping pair for `key` in a YAML mapping node (keys compared as text), or undefined. */
+function pairOf(mapNode: unknown, key: string): Pair<unknown, unknown> | undefined {
+  if (!isMap(mapNode)) return undefined;
+  for (const pair of mapNode.items) {
+    if (isScalar(pair.key) && String(pair.key.value) === key) return pair;
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -214,23 +222,28 @@ function collectAliases(node: unknown, out: Set<string>): void {
   }
 }
 
+function anchorOf(node: unknown): string | undefined {
+  if (typeof node !== "object" || node === null) return undefined;
+  const anchor = (node as { anchor?: unknown }).anchor;
+  return typeof anchor === "string" ? anchor : undefined;
+}
+
 function collectAnchorsAndAliases(node: unknown, anchors: Set<string>, aliases: Set<string>): void {
   if (isAlias(node)) {
     aliases.add(node.source);
     return;
   }
-  if (isScalar(node)) {
-    if (node.anchor !== undefined) anchors.add(node.anchor);
-    return;
-  }
+  const anchor = anchorOf(node);
+  if (anchor !== undefined) anchors.add(anchor);
+  if (isScalar(node)) return;
   if (isMap(node)) {
-    if (node.anchor !== undefined) anchors.add(node.anchor);
-    for (const pair of node.items) collectAnchorsAndAliases(pair.key, anchors, aliases);
-    for (const pair of node.items) collectAnchorsAndAliases(pair.value, anchors, aliases);
+    for (const pair of node.items) {
+      collectAnchorsAndAliases(pair.key, anchors, aliases);
+      collectAnchorsAndAliases(pair.value, anchors, aliases);
+    }
     return;
   }
   if (isSeq(node)) {
-    if (node.anchor !== undefined) anchors.add(node.anchor);
     for (const item of node.items) collectAnchorsAndAliases(item, anchors, aliases);
   }
 }
@@ -245,9 +258,10 @@ function refuseAnchorsOrAliases(
   removedNames: Set<string>,
   repoFile: string,
 ): void {
+  if (removedNames.size === 0) return;
   const aliasesAnywhere = new Set<string>();
   collectAliases(repoDoc.contents, aliasesAnywhere);
-  const profiles = repoDoc.contents;
+  const profiles = pairOf(repoDoc.contents, "profiles")?.value;
   if (!isMap(profiles)) return;
   for (const pair of profiles.items) {
     if (!isScalar(pair.key)) continue;
@@ -260,7 +274,7 @@ function refuseAnchorsOrAliases(
     if (aliases.size > 0) {
       throw new HarnessError(
         "BAD_CONFIG",
-        `${repoFile}: model '${name}' uses a YAML alias or merge key, which cannot be moved to the shared ` +
+        `${repoFile}: model '${name}' uses a YAML alias or merge key, so it cannot be moved to the shared ` +
           `models file. Write its value out in full and try again.`,
       );
     }
@@ -268,8 +282,8 @@ function refuseAnchorsOrAliases(
       if (aliasesAnywhere.has(anchor)) {
         throw new HarnessError(
           "BAD_CONFIG",
-          `${repoFile}: model '${name}' defines the anchor '${anchor}', which another part of the repo config ` +
-            `uses, so it cannot be moved to the shared models file. Remove the anchor and try again.`,
+          `${repoFile}: model '${name}' defines the YAML anchor '${anchor}', which another part of the repo ` +
+            `config uses, so it cannot be moved to the shared models file. Remove the anchor and try again.`,
         );
       }
     }
@@ -280,44 +294,64 @@ function refuseAnchorsOrAliases(
 // Node copying
 // ---------------------------------------------------------------------------
 
+/** Node properties worth carrying with a moved model (anchors and source ranges deliberately not). */
+const NODE_META_KEYS = ["comment", "commentBefore", "spaceBefore", "type", "format", "flow"] as const;
+const COMMENT_META_KEYS = ["comment", "commentBefore", "spaceBefore"] as const;
+
 /**
- * A deep copy of a YAML node carrying its comments (before and inline) and style, so a moved model
- * prints in the shared file exactly as commented in the repo. Anchors are not copied: a move only
- * happens when no anchor or alias points into or out of the model, so the copy needs none.
+ * Copy comment and style properties from one YAML AST node (or pair) to another. Done by property
+ * name so it works whether a comment is attached to a scalar, a collection or a pair.
+ */
+function copyNodeMeta(
+  from: unknown,
+  to: unknown,
+  keys: readonly string[] = NODE_META_KEYS,
+): void {
+  if (typeof from !== "object" || from === null || typeof to !== "object" || to === null) return;
+  const src = from as unknown as Record<string, unknown>;
+  const dst = to as unknown as Record<string, unknown>;
+  for (const key of keys) {
+    const value = src[key];
+    if (value !== undefined) dst[key] = value;
+  }
+}
+
+/**
+ * A deep copy of a YAML node carrying its comments (before and inline), quoting style and flow
+ * style, so a moved model prints in the shared file as commented in the repo. Anchors are not
+ * copied: a move only happens when no anchor or alias points into or out of the model.
  */
 function cloneNode(node: unknown): unknown {
   if (isScalar(node)) {
     const copy = new Scalar(node.value);
-    copy.comment = node.comment ?? null;
-    copy.commentBefore = node.commentBefore ?? null;
+    copyNodeMeta(node, copy);
     return copy;
   }
   if (isMap(node)) {
     const copy = new YAMLMap();
-    copy.flow = node.flow;
-    copy.comment = node.comment ?? null;
-    copy.commentBefore = node.commentBefore ?? null;
-    for (const pair of node.items) {
-      copy.items.push(new Pair(cloneNode(pair.key), cloneNode(pair.value)));
-    }
+    copyNodeMeta(node, copy);
+    for (const pair of node.items) copy.items.push(clonePair(pair));
     return copy;
   }
   if (isSeq(node)) {
     const copy = new YAMLSeq();
-    copy.flow = node.flow;
-    copy.comment = node.comment ?? null;
-    copy.commentBefore = node.commentBefore ?? null;
+    copyNodeMeta(node, copy);
     for (const item of node.items) copy.items.push(cloneNode(item));
     return copy;
   }
   if (isAlias(node)) {
     // Unreachable for a move (aliases are refused); kept so a copy never crashes on one.
     const copy = new Alias(node.source);
-    copy.comment = node.comment ?? null;
-    copy.commentBefore = node.commentBefore ?? null;
+    copyNodeMeta(node, copy);
     return copy;
   }
   throw new HarnessError("BAD_CONFIG", "Unexpected YAML node inside a model; the move was refused.");
+}
+
+function clonePair(pair: Pair<unknown, unknown>): Pair<unknown, unknown> {
+  const copy = new Pair<unknown, unknown>(cloneNode(pair.key), cloneNode(pair.value));
+  copyNodeMeta(pair, copy);
+  return copy;
 }
 
 // ---------------------------------------------------------------------------
@@ -357,10 +391,12 @@ function addLimitPairs(
     throw new HarnessError("BAD_CONFIG", "A moved model is not a mapping; its limits could not be stored.");
   }
   if (add.contextWindow !== undefined) {
-    valueNode.items.push(new Pair(new Scalar("contextWindow"), new Scalar(add.contextWindow)));
+    valueNode.items.push(new Pair<unknown, unknown>(new Scalar("contextWindow"), new Scalar(add.contextWindow)));
   }
   if (add.maxOutputTokens !== undefined) {
-    valueNode.items.push(new Pair(new Scalar("maxOutputTokens"), new Scalar(add.maxOutputTokens)));
+    valueNode.items.push(
+      new Pair<unknown, unknown>(new Scalar("maxOutputTokens"), new Scalar(add.maxOutputTokens)),
+    );
   }
 }
 
@@ -430,8 +466,7 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
   }
 
   const moved = plan.models.filter((m) => m.action === "move");
-  const dropped = plan.models.filter((m) => m.action === "drop-duplicate");
-  const removed = new Set([...moved.map((m) => m.name), ...dropped.map((m) => m.name)]);
+  const removed = new Set(plan.models.filter((m) => m.action !== "keep-override").map((m) => m.name));
   refuseAnchorsOrAliases(repoDoc, removed, repoFile);
 
   const limitLines: string[] = [];
@@ -443,24 +478,32 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
   let newSharedProfiles = sharedProfiles;
   if (moved.length > 0) {
     const untouchedShared = sharedDoc.toString({ lineWidth: 0 });
-    let profilesMap = sharedDoc.getIn(["profiles"], true);
+    let profilesMap: unknown = pairOf(sharedDoc.contents, "profiles")?.value;
     if (!isMap(profilesMap)) {
       // A missing or value-less `profiles:` starts a block mapping; any other shared file is invalid.
+      const previous: unknown = profilesMap;
       sharedDoc.setIn(["profiles"], sharedDoc.createNode({}));
-      profilesMap = sharedDoc.getIn(["profiles"], true);
+      profilesMap = pairOf(sharedDoc.contents, "profiles")?.value;
+      if (isMap(profilesMap) && previous !== undefined && previous !== null) {
+        copyNodeMeta(previous, profilesMap, COMMENT_META_KEYS);
+      }
     }
     if (!isMap(profilesMap)) {
-      throw new HarnessError("BAD_CONFIG", `${sharedFile}: could not add the moved models; \`profiles\` is not a mapping.`);
+      throw new HarnessError(
+        "BAD_CONFIG",
+        `${sharedFile}: could not add the moved models; \`profiles\` is not a mapping.`,
+      );
     }
     // An empty flow `profiles: {}` becomes a block map when the first model joins it, as edits do.
-    if (profilesMap.flow === true && profilesMap.items.length === 0) profilesMap.flow = false;
-    const repoProfilesMap = repoDoc.getIn(["profiles"], true);
+    const targetProfiles = profilesMap;
+    if (targetProfiles.flow === true && targetProfiles.items.length === 0) targetProfiles.flow = false;
+    const repoProfilesMap = pairOf(repoDoc.contents, "profiles")?.value;
     if (!isMap(repoProfilesMap)) {
       throw new HarnessError("BAD_CONFIG", `${repoFile}: the repo profiles section is not a mapping.`);
     }
     const limits = o.storeLimits ? plan.limits : undefined;
     for (const { name } of moved) {
-      const pair = repoProfilesMap.items.find((p) => isScalar(p.key) && String(p.key.value) === name);
+      const pair = pairOf(repoProfilesMap, name);
       if (!pair) {
         throw new HarnessError("BAD_CONFIG", `${repoFile}: model '${name}' vanished from the repo config.`);
       }
@@ -484,30 +527,34 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
           limitLines.push(`Stored limits on model '${name}': ${stored.join(", ")}.`);
         }
       }
-      profilesMap.items.push(new Pair(cloneNode(pair.key), valueNode));
+      const movedPair = new Pair<unknown, unknown>(cloneNode(pair.key), valueNode);
+      copyNodeMeta(pair, movedPair);
+      targetProfiles.items.push(movedPair);
     }
     sharedNewText = documentText(sharedFile, sharedText, untouchedShared, sharedDoc);
     // The shared file by itself must validate before anything is written.
     newSharedProfiles = parseProfiles(docRaw(parseYamlDoc(sharedNewText, sharedFile)), sharedFile);
   }
 
-  // The repo config: the moved and dropped models leave it; an emptied `profiles:` key goes too,
-  // unless it holds a comment of its own (the config editor's pruner keeps such sections).
+  // The repo config: the moved and dropped models leave it; an emptied `profiles:` key goes too.
   let repoNewText: string | undefined;
   if (removed.size > 0) {
     const untouchedRepo = repoDoc.toString({ lineWidth: 0 });
-    const profiles = repoDoc.getIn(["profiles"], true);
-    if (isMap(profiles)) {
-      for (const name of removed) {
-        for (let i = profiles.items.length - 1; i >= 0; i--) {
-          const pair = profiles.items[i];
-          if (isScalar(pair.key) && String(pair.key.value) === name) profiles.items.splice(i, 1);
-        }
-      }
-      if (profiles.items.length === 0 && !profiles.flow && !sectionHasOwnComment(repoDoc, ["profiles"])) {
-        repoDoc.deleteIn(["profiles"]);
-      }
+    const profiles = pairOf(repoDoc.contents, "profiles")?.value;
+    if (!isMap(profiles)) {
+      throw new HarnessError("BAD_CONFIG", `${repoFile}: the repo profiles section is not a mapping.`);
     }
+    for (const name of removed) {
+      const at = profiles.items.findIndex((pair) => isScalar(pair.key) && String(pair.key.value) === name);
+      if (at === -1) {
+        throw new HarnessError(
+          "BAD_CONFIG",
+          `${repoFile}: model '${name}' could not be removed from the repo config.`,
+        );
+      }
+      profiles.items.splice(at, 1);
+    }
+    if (profiles.items.length === 0) repoDoc.deleteIn(["profiles"]);
     repoNewText = documentText(repoFile, repoText, untouchedRepo, repoDoc);
     // The repo config against the new shared models must validate before anything is written.
     parseConfig(docRaw(parseYamlDoc(repoNewText, repoFile)) ?? {}, repoFile, newSharedProfiles);
@@ -533,15 +580,17 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
   // Import the keys after both files are written; a save failure does not undo the move and never
   // carries the value, only the variable name.
   const keyLines: string[] = [];
-  const savedKeyNames: string[] = [];
+  const savedKeyNames = new Set<string>();
+  const failedKeyNames = new Set<string>();
   if (o.importKeys) {
     for (const { name, destination } of plan.envKeys) {
       const value = env[name];
       try {
         saveModelKey({ name, destination }, value ?? "", env);
-        savedKeyNames.push(name);
+        savedKeyNames.add(name);
         keyLines.push(`Saved key ${name} for ${destination}.`);
       } catch (e) {
+        failedKeyNames.add(name);
         keyLines.push(
           `Could not save key ${name} (${redact(errorText(e), value)}). The models were still moved; ` +
             `save the key later with \`harness settings\`.`,
@@ -555,9 +604,12 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
     if (action === "drop-duplicate") return `Removed the identical duplicate '${name}' from the repo config.`;
     return `Kept '${name}' in the repo config as an override; it differs from the shared model.`;
   });
-  const hintLines: string[] = savedKeyNames.map(
-    (name) => `You can now remove ${name} from your shell profile or LaunchAgent if nothing else uses it.`,
-  );
+  const hintLines: string[] = [];
+  for (const name of savedKeyNames) {
+    if (!failedKeyNames.has(name)) {
+      hintLines.push(`You can now remove ${name} from your shell profile or LaunchAgent if nothing else uses it.`);
+    }
+  }
   // The inherited limit variables may only go when no moved claude-code model was left behind.
   if (!limitsSkipped) {
     if (storedLimitVars.has("contextWindow")) {

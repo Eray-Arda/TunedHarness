@@ -86,6 +86,7 @@ maxParallel: 2
 roles:
   coder: { profile: go-deepseek }
 profiles:
+  # the local model
   go-deepseek:
     # why this model exists
     backend: opencode-go   # the server it runs on
@@ -96,10 +97,12 @@ helper:
     const report = applyMove(repo, { importKeys: false, storeLimits: false }, env);
     // The model arrives in the shared file with its comments.
     const sharedText = readText(modelsFile(env));
+    expect(sharedText).toContain("# the local model");
     expect(sharedText).toContain("# why this model exists");
     expect(sharedText).toContain("the server it runs on");
     expect(sharedText).toContain("backend: opencode-go");
     expect(sharedText).toContain("model: deepseek-v4.1-flash");
+    expect(readText(configFile(repo))).not.toContain("# the local model");
     // The repo config stays valid, loses the model, and keeps everything else.
     const repoText = readText(configFile(repo));
     expect(repoText).not.toContain("go-deepseek:");
@@ -233,6 +236,15 @@ profiles:
     ]);
     expect(report.some((line) => line.includes("Saved key OPENCODE_API_KEY for opencode-go."))).toBe(true);
     expect(report.some((line) => line.includes("Saved key LOCAL_TOKEN for http://localhost:9090."))).toBe(true);
+    // Two models sharing one key name and destination report one save and one removal hint.
+    expect(report.filter((line) => line.startsWith("Saved key OPENCODE_API_KEY")).length).toBe(1);
+    expect(
+      report.filter(
+        (line) =>
+          line ===
+          "You can now remove OPENCODE_API_KEY from your shell profile or LaunchAgent if nothing else uses it.",
+      ).length,
+    ).toBe(1);
   });
 
   it("does not offer a key that is already saved", () => {
@@ -295,6 +307,37 @@ profiles:
     expect(report.every((line) => !line.includes("You can now remove CLAUDE_CODE_MAX_CONTEXT_TOKENS"))).toBe(true);
   });
 
+  it("offers inherited limits only when a moved claude-code model lacks one", () => {
+    const { env } = makeHome(`profiles:
+  override:
+    backend: opencode-go
+    model: shared-m
+`);
+    const envLimits = {
+      ...env,
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
+    };
+    const repo = makeRepo(`roles:
+  coder: { profile: full }
+profiles:
+  full: { backend: opencode-go, model: m1, contextWindow: 100000, maxOutputTokens: 4000 }
+  override: { backend: opencode-go, model: repo-m }
+  dh: { backend: deepseek, runtime: deepseek-harness, model: m3, tokenEnv: DS_KEY }
+`);
+    // The only moved claude-code model already has both limits, and the deepseek-harness model
+    // takes none; the override is not moved either. So no inherited limits are offered.
+    expect(planMove(repo, envLimits).limits).toBeUndefined();
+    const report = applyMove(repo, { importKeys: false, storeLimits: true }, envLimits);
+    const shared = readSharedProfiles(envLimits);
+    expect(shared.full).toMatchObject({ contextWindow: 100000, maxOutputTokens: 4000 });
+    expect(shared.override!.model).toBe("shared-m");
+    expect(shared.dh!.contextWindow).toBeUndefined();
+    expect(report.every((line) => !line.includes("Stored limits"))).toBe(true);
+    expect(report.every((line) => !line.includes("Skipped the inherited limits"))).toBe(true);
+    expect(report.every((line) => !line.includes("You can now remove CLAUDE_CODE_MAX"))).toBe(true);
+  });
+
   it("takes inherited limits only as positive whole numbers", () => {
     const { env } = makeHome();
     const repo = makeRepo(ONE_MODEL);
@@ -352,18 +395,44 @@ profiles:
     expect(readText(modelsFile(env))).not.toContain(secret);
     expect(readText(modelKeysFile(env))).toContain(secret);
 
-    // A failing store save becomes a report line with the name, never the value; the move stands.
+    // A value saveModelKey rejects (a line break) fails after the move is written: the report
+    // names the variable only, never the value, and the move stands.
     const { env: env2 } = makeHome();
-    mkdirSync(modelKeysFile({ HARNESS_HOME: env2.HARNESS_HOME })); // the store path is a directory
     const repo2 = makeRepo(ONE_MODEL);
-    const report2 = applyMove(repo2, { importKeys: true, storeLimits: false }, { ...env2, OPENCODE_API_KEY: secret });
+    const badValue = "line-one\nline-two";
+    const report2 = applyMove(repo2, { importKeys: true, storeLimits: false }, { ...env2, OPENCODE_API_KEY: badValue });
     expect(report2.some((line) => line.startsWith("Could not save key OPENCODE_API_KEY"))).toBe(true);
-    for (const line of report2) expect(line).not.toContain(secret);
+    expect(report2.some((line) => line.includes("The models were still moved"))).toBe(true);
+    expect(report2.every((line) => !line.includes("You can now remove OPENCODE_API_KEY"))).toBe(true);
+    for (const line of report2) {
+      expect(line).not.toContain("line-one");
+      expect(line).not.toContain("line-two");
+    }
     expect(readSharedProfiles(env2).go!.model).toBe("m1");
+    expect(readText(configFile(repo2))).not.toContain("go:");
+    expect(readText(configFile(repo2))).not.toContain("line-one");
+    expect(readText(modelsFile(env2))).not.toContain("line-one");
+    expect(existsSync(modelKeysFile(env2))).toBe(false);
+  });
+
+  it("refuses a broken key store without writing", () => {
+    const { env } = makeHome();
+    mkdirSync(modelKeysFile(env)); // the store path is a directory, so reading it fails
+    const repo = makeRepo(ONE_MODEL);
+    const before = readText(configFile(repo));
+    expect(codeOf(() => planMove(repo, env)).code).toBe("BAD_KEYS");
+    expect(codeOf(() => applyMove(repo, { importKeys: false, storeLimits: false }, env)).code).toBe("BAD_KEYS");
+    expect(readText(configFile(repo))).toBe(before);
+    expect(existsSync(modelsFile(env))).toBe(false);
   });
 
   it("refuses anchors and aliases with both files unchanged", () => {
-    const { env } = makeHome();
+    const sharedFixture = `profiles:
+  existing:
+    backend: opencode-go
+    model: x
+`;
+    const { env } = makeHome(sharedFixture);
     // An alias inside a moved model would dangle in the shared file.
     const repo = makeRepo(`roles:
   coder: { profile: go }
@@ -378,7 +447,7 @@ profiles:
     expect(e.code).toBe("BAD_CONFIG");
     expect(e.message).toContain("alias");
     expect(readText(configFile(repo))).toBe(before);
-    expect(existsSync(modelsFile(env))).toBe(false);
+    expect(readText(modelsFile(env))).toBe(sharedFixture);
 
     // An anchor defined in a moved model and used elsewhere would dangle in the repo.
     const repo2 = makeRepo(`roles:
@@ -394,30 +463,23 @@ elsewhere: *anchor
     expect(e2.code).toBe("BAD_CONFIG");
     expect(e2.message).toContain("anchor");
     expect(readText(configFile(repo2))).toBe(before2);
+    expect(readText(modelsFile(env))).toBe(sharedFixture);
   });
 
-  it("removes the profiles key when it becomes empty, and keeps one that holds a comment", () => {
+  it("removes the profiles key when it becomes empty", () => {
     const { env } = makeHome();
-    const repo = makeRepo(`roles:
+    const repo = makeRepo(`# repo comment stays
+roles:
   coder: { profile: go }
-profiles:
+profiles: # the repo's own models
   go: { backend: opencode-go, model: m1 }
 `);
     applyMove(repo, { importKeys: false, storeLimits: false }, env);
     const repoText = readText(configFile(repo));
     expect(repoText).not.toContain("profiles");
+    expect(repoText).toContain("# repo comment stays");
     expect(repoText).toContain("coder: { profile: go }");
     expect(loadConfig(repo, env).profiles.go!.model).toBe("m1");
-
-    // A profiles key holding a comment of its own stays (the config editor's pruner keeps such sections).
-    const { env: env2 } = makeHome();
-    const repo2 = makeRepo(`roles:
-  coder: { profile: go }
-profiles: # the repo's own models
-  go: { backend: opencode-go, model: m1 }
-`);
-    applyMove(repo2, { importKeys: false, storeLimits: false }, env2);
-    expect(readText(configFile(repo2))).toContain("profiles:");
   });
 
   it("roles in the repo still resolve after the move", () => {
@@ -459,6 +521,12 @@ profiles:
     expect(readText(modelsFile(envComment))).toContain("# only a comment");
     expect(readSharedProfiles(envComment).go!.model).toBe("m1");
     expect(statSync(modelsFile(envComment)).mode & 0o777).toBe(0o600);
+
+    // `profiles:` with no value yet also accepts the moved model.
+    const { env: envNull } = makeHome("profiles:\n");
+    const repoNull = makeRepo(ONE_MODEL);
+    applyMove(repoNull, { importKeys: false, storeLimits: false }, envNull);
+    expect(readSharedProfiles(envNull).go!.model).toBe("m1");
   });
 
   it("moves a model whose name is not a plain mapping key", () => {
@@ -501,7 +569,7 @@ profiles:
 
   it("keeps the comments of both files and moves the model's own comments with it", () => {
     const sharedFixture = `# shared models live here
-profiles:
+profiles: # shared models
   # a shared model
   shared-go:
     backend: opencode-go
@@ -534,6 +602,25 @@ profiles:
     expect(repoText).not.toContain("# why this model exists");
     expect(repoText).not.toContain("inline note");
     expect(repoText).not.toContain("profiles");
+  });
+
+  it("refuses an invalid repo config or shared file without writing", () => {
+    const { env } = makeHome();
+    const badRepo = makeRepo("profiles: [\n");
+    const beforeBad = readText(configFile(badRepo));
+    expect(codeOf(() => planMove(badRepo, env)).code).toBe("BAD_CONFIG");
+    expect(codeOf(() => applyMove(badRepo, { importKeys: false, storeLimits: false }, env)).code).toBe("BAD_CONFIG");
+    expect(readText(configFile(badRepo))).toBe(beforeBad);
+    expect(existsSync(modelsFile(env))).toBe(false);
+
+    const { env: env2 } = makeHome("keys:\n  a: 1\n");
+    const sharedBefore = readText(modelsFile(env2));
+    const repo = makeRepo(ONE_MODEL);
+    const repoBefore = readText(configFile(repo));
+    expect(codeOf(() => planMove(repo, env2)).code).toBe("BAD_CONFIG");
+    expect(codeOf(() => applyMove(repo, { importKeys: false, storeLimits: false }, env2)).code).toBe("BAD_CONFIG");
+    expect(readText(modelsFile(env2))).toBe(sharedBefore);
+    expect(readText(configFile(repo))).toBe(repoBefore);
   });
 
   it("refuses a repo without a config", () => {
