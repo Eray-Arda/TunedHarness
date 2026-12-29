@@ -279,7 +279,7 @@ describe("runWatchApp", () => {
 
   it("shows the generation speed in tok/s for a running job whose stream grows", async () => {
     const repo = makeRepo();
-    const job = makeJob(repo, "spd");
+    const job = makeJob(repo, "spd0");
     const dir = writeJob(repo, job);
     const file = join(dir, "stream.jsonl");
     const append = (event: object) => appendFileSync(file, JSON.stringify(event) + "\n");
@@ -292,7 +292,7 @@ describe("runWatchApp", () => {
     await sleep(1200);
     stream({ type: "content_block_delta", delta: { type: "text_delta", text: "b".repeat(400) } });
     await waitFor(() => app.lastFrameText().includes("tok/s"), 3000);
-    const line = app.lastFrameText().split("\n").find(l => l.includes("● spd"));
+    const line = app.lastFrameText().split("\n").find(l => l.includes("● spd0"));
     expect(line).toContain("tok/s");
     await app.quit();
   });
