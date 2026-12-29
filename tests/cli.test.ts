@@ -6,7 +6,13 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
+import { parse as parseYaml } from "yaml";
 import { ALWAYS_ALLOWED, getMode, HARNESS_TOOLS, repoKey } from "../src/state.js";
+import { DEFAULT_CONFIG_YAML } from "../src/config.js";
+import { modelsFile } from "../src/shared-models.js";
+import { modelKeysFile, saveModelKey } from "../src/model-keys.js";
+import { buildHelperLaunch } from "../src/profiles.js";
+import { buildNativeLaunch } from "../src/runtime/native-launch.js";
 import {
   initCmd, modeCmd, statusCmd, logsCmd, cleanCmd, doctorCmd, revertCmd, buildProgram, renderEvent,
 } from "../src/cli.js";
@@ -145,6 +151,111 @@ describe("init", () => {
     await initCmd(r, out);
     expect(text()).toContain("OPENCODE_API_KEY");
   });
+
+  it("init writes no profiles when shared models exist", async () => {
+    writeFileSync(modelsFile(), `profiles:
+  local-qwen:
+    backend: custom
+    baseUrl: http://localhost:8081
+    model: qwen4
+  go-deepseek:
+    backend: opencode-go
+    model: deepseek-v4.1-flash
+`);
+    const r = makeRepo();
+    await initCmd(r, out);
+    const parsed = parseYaml(readFileSync(join(r, ".harness/config.yaml"), "utf8"));
+    expect(parsed.profiles).toBeUndefined();
+    expect(parsed.roles.coder.profile).toBe("local-qwen");
+    expect(parsed.roles.explorer.profile).toBe("local-qwen");
+    expect(text()).toContain("local-qwen");
+    expect(text()).toContain("harness settings");
+  });
+
+  it("init without shared models writes today's default byte for byte", async () => {
+    const r = makeRepo();
+    await initCmd(r, out);
+    const written = readFileSync(join(r, ".harness/config.yaml"), "utf8");
+    expect(written).toBe(DEFAULT_CONFIG_YAML);
+    // Pin today's shape so the defaultConfigYaml refactor cannot silently change the default.
+    expect(written).toContain("profiles:");
+    expect(written).toContain("backend: opencode-go");
+    expect(written).toContain("model: deepseek-v4.1-flash");
+  });
+
+  it("quotes a shared model name YAML would misread", async () => {
+    for (const name of ["weird: name", "0x1F", "123", "a ", "a, b", "true"]) {
+      writeFileSync(modelsFile(), `profiles:\n  ${JSON.stringify(name)}:\n    backend: custom\n    baseUrl: http://localhost:8081\n    model: m\n`);
+      const r = makeRepo();
+      await initCmd(r, out);
+      const parsed = parseYaml(readFileSync(join(r, ".harness/config.yaml"), "utf8"));
+      expect(parsed.roles.coder.profile).toBe(name);
+    }
+  });
+
+  it("init uses the saved OpenCode Go key for its model probe", async () => {
+    const r = makeRepo();
+    saveModelKey({ name: "OPENCODE_API_KEY", destination: "opencode-go" }, "sk-saved-probe-value");
+    delete process.env.HARNESS_SKIP_MODEL_PROBE;
+    const realFetch = globalThis.fetch;
+    let auth = "";
+    globalThis.fetch = (async (_u: any, init: any) => {
+      auth = String(init?.headers?.Authorization ?? "");
+      return new Response(JSON.stringify({ data: [{ id: "glm-5.3" }] }), { status: 200 });
+    }) as any;
+    try {
+      await initCmd(r, out);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(auth).toContain("sk-saved-probe-value");
+    expect(text()).toContain("glm-5.3");
+    expect(text()).not.toContain("sk-saved-probe-value");
+  });
+
+  it("init survives a damaged model key store", async () => {
+    const r = makeRepo();
+    writeFileSync(modelKeysFile(), "{ not json");
+    await initCmd(r, out);
+    expect(text()).toContain("model-keys.json");
+  });
+
+  it("stops init before writing anything when models.yaml is invalid", async () => {
+    writeFileSync(modelsFile(), "profiles: 42\n");
+    const r = makeRepo();
+    await expect(initCmd(r, out)).rejects.toThrow(/models\.yaml/);
+    expect(existsSync(join(r, ".harness", "config.yaml"))).toBe(false);
+    expect(existsSync(join(r, ".gitignore"))).toBe(false);
+    expect(existsSync(join(r, ".mcp.json"))).toBe(false);
+  });
+
+  it("init does not read shared models when a config already exists", async () => {
+    writeFileSync(modelsFile(), "profiles: 42\n");
+    const r = makeRepo();
+    mkdirSync(join(r, ".harness"), { recursive: true });
+    writeFileSync(
+      join(r, ".harness", "config.yaml"),
+      "roles:\n  coder: { profile: c }\nprofiles:\n  c: { backend: opencode-go, model: m }\n",
+    );
+    await initCmd(r, out);
+    expect(readFileSync(join(r, ".harness/config.yaml"), "utf8")).toContain("backend: opencode-go");
+  });
+});
+
+describe("missing key messages", () => {
+  it("MISSING_TOKEN mentions harness settings", () => {
+    expect(() => buildHelperLaunch({
+      profileName: "go", profile: { backend: "opencode-go", model: "m" },
+      role: "coder", worktree: "/wt", prompt: "t", env: {}, effort: "high", validateOnly: true,
+    })).toThrow(/harness settings/);
+    expect(() => buildNativeLaunch({
+      profileName: "d",
+      profile: { backend: "deepseek", runtime: "deepseek-harness", model: "m", tokenEnv: "DEEPSEEK_API_KEY" },
+      role: "coder", worktree: "/wt", prompt: "t", systemPrompt: "", env: {},
+      helper: { timeoutMinutes: 30, stallMinutes: 15, allowedDomains: [], web: true, allowLocalBinding: false, mcpServers: {} },
+      effort: "high", validateOnly: true,
+    })).toThrow(/harness settings/);
+  });
 });
 
 describe("init: codex server entry", () => {
@@ -196,6 +307,20 @@ profiles:
     const raw = readFileSync(join(r, ".codex/config.toml"), "utf8");
     expect(raw).not.toContain("sk-secret-VALUE");
     expect(h.env).toBeUndefined();
+  });
+  it("forwards shared models' token names when the repo config has no profiles of its own", async () => {
+    writeFileSync(modelsFile(), `profiles:
+  shared-one:
+    backend: custom
+    baseUrl: http://localhost:8081
+    model: m
+    tokenEnv: SHARED_TOKEN
+`);
+    const r = makeRepo();
+    await initCmd(r, out);
+    const h = codexCfg(r).mcp_servers.harness;
+    const names = h.env_vars.map((e: any) => (typeof e === "string" ? e : e.name));
+    expect(names).toContain("SHARED_TOKEN");
   });
 });
 

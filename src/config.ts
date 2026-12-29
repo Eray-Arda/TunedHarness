@@ -550,20 +550,43 @@ export function resolveRole(
   return { profileName: entry.profile, profile: cfg.profiles[entry.profile] };
 }
 
-export const DEFAULT_CONFIG_YAML = `maxParallel: 3
-roles:                      # what the orchestrator asks for
-  coder:    { profile: go-deepseek }
-  explorer: { profile: go-deepseek, readOnly: true }
-  reviewer: { profile: go-deepseek, readOnly: true }
-# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
-#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
-#   and effort: high|max (overrides the profile's effort)
-profiles:                   # how a helper is run
+/**
+ * Quote a value for YAML when it is not a safe plain scalar: plain scalars start with a letter
+ * and contain only letters, digits, '.', '_', '/' and '-'; anything else (a trailing space, ',',
+ * ':', '#', hex/octal or decimal numbers, ...) would be misread or trimmed, so it is quoted.
+ * Reserved words stay quoted whatever their shape.
+ */
+function yamlScalar(value: string): string {
+  const plain = /^[A-Za-z][A-Za-z0-9._\/-]*$/.test(value)
+    && !/^(?:true|false|yes|no|on|off|null|y|n)$/i.test(value);
+  return plain ? value : JSON.stringify(value);
+}
+
+/**
+ * The config text `harness init` writes. Without `sharedModel` it is today's default, byte for byte;
+ * with one, the config has no `profiles` section (models are shared and managed with `harness
+ * settings`) and its three roles use the given shared model name.
+ */
+export function defaultConfigYaml(sharedModel?: string): string {
+  const model = sharedModel === undefined ? "go-deepseek" : yamlScalar(sharedModel);
+  const profiles = sharedModel === undefined
+    ? `profiles:                   # how a helper is run
   go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
     model: deepseek-v4.1-flash
     # effort: high           # --effort high|max; role.effort and dispatch effort override; default high
-# helper:
+`
+    : `# Models are shared: they live in $HARNESS_HOME/models.yaml and are managed with \`harness settings\`.
+`;
+  return `maxParallel: 3
+roles:                      # what the orchestrator asks for
+  coder:    { profile: ${model} }
+  explorer: { profile: ${model}, readOnly: true }
+  reviewer: { profile: ${model}, readOnly: true }
+# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
+#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
+#   and effort: high|max (overrides the profile's effort)
+${profiles}# helper:
 #   timeoutMinutes: 30      # kill a helper that runs longer
 #   stallMinutes: 15        # kill a helper that prints nothing for this long (hung process); long silent tool calls count
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
@@ -598,3 +621,6 @@ profiles:                   # how a helper is run
 #   link: [node_modules]    # paths symlinked from the main tree
 #   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;
+}
+
+export const DEFAULT_CONFIG_YAML = defaultConfigYaml();

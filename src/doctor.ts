@@ -1,14 +1,34 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, mcpEnvNames, resolveRuntime, roleFindings } from "./config.js";
+import {
+  credentialName, loadConfigWithSources, mcpEnvNames, resolveRuntime, roleFindings,
+  type HarnessConfig, type Profile, type ProfileSource,
+} from "./config.js";
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
-import { keyStatus } from "./helper-mcp/keys.js";
+import { keyStatus, launchEnv } from "./helper-mcp/keys.js";
+import { modelKeySource, type ModelKeySource } from "./model-keys.js";
 import { getMode } from "./state.js";
 import { harnessHome } from "./paths.js";
 import { verifySandboxAvailable } from "./verify.js";
 import { NATIVE_VERSION, resolveNativeInstallation } from "./runtime/native-launch.js";
+
+/** How doctor names each modelKeySource state on its per-model line. */
+const KEY_STATE_TEXT: Record<ModelKeySource, string> = {
+  saved: "key saved",
+  env: "key from environment",
+  "not-needed": "key not needed",
+  login: "uses your Claude login",
+  missing: "key missing (run `harness settings`)",
+};
+
+/** How doctor names where a model is defined. */
+function sourceText(source: ProfileSource): string {
+  if (source === "repo-override") return "this repo, overrides shared";
+  if (source === "repo") return "this repo";
+  return "shared";
+}
 
 export type DoctorOut = (line: string) => void;
 export interface DoctorOptions {
@@ -38,9 +58,12 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
   }
   ok("repo", root);
 
-  let cfg: ReturnType<typeof loadConfig> | undefined;
+  let cfg: HarnessConfig | undefined;
+  let sources: Record<string, ProfileSource> = {};
   try {
-    cfg = loadConfig(root);
+    const loaded = loadConfigWithSources(root, env);
+    cfg = loaded.config;
+    sources = loaded.sources;
     ok("config", `.harness/config.yaml (${Object.keys(cfg.roles).length} roles, ${Object.keys(cfg.profiles).length} profiles)`);
   } catch (e) {
     fail("config", e instanceof Error ? e.message : String(e));
@@ -53,12 +76,30 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     const missing = new Set<string>();
     const mcpNames = mcpEnvNames(cfg.helper);
     const mcpStatus = new Map(keyStatus(mcpNames, env).map((s) => [s.name, s] as const));
+    // Launch environment: process env plus stored MCP keys, so a stored key of the same name counts.
+    const launch = launchEnv(cfg.helper, env);
+    // A damaged model key store is reported once and never crashes doctor; key state stays unknown.
+    let keysBroken = false;
+    // Resolve against the launch environment so the tokens line and the model line agree, even
+    // when only the MCP key store holds the variable.
+    const keyState = (profile: Profile): ModelKeySource | undefined => {
+      try {
+        return modelKeySource(profile, launch);
+      } catch (e) {
+        if (!keysBroken) {
+          keysBroken = true;
+          fail("model keys", e instanceof HarnessError ? e.message : String(e));
+        }
+        return undefined;
+      }
+    };
     for (const profile of Object.values(cfg.profiles)) {
-      const name = profile.backend === "opencode-go" ? "OPENCODE_API_KEY"
-        : profile.backend === "custom" || profile.backend === "deepseek" ? profile.tokenEnv : undefined;
+      const name = credentialName(profile);
       if (!name) continue;
       required.add(name);
-      if (!env[name]) missing.add(name);
+      const state = keyState(profile);
+      // A damaged store leaves the state unknown; fall back to the launch environment.
+      if (state === undefined ? !launch[name] : state === "missing") missing.add(name);
     }
     for (const name of mcpNames) {
       required.add(name);
@@ -71,6 +112,13 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       ok("tokens", `${[...required].join(", ")} set (values not shown)`);
     } else {
       ok("tokens", "no token variables required by configured profiles");
+    }
+    for (const [name, profile] of Object.entries(cfg.profiles)) {
+      const state = keyState(profile);
+      const source = sourceText(sources[name] ?? "repo");
+      out(state === undefined
+        ? `     model ${name}: ${source}`
+        : `     model ${name}: ${source}, ${KEY_STATE_TEXT[state]}`);
     }
     for (const [role, entry] of Object.entries(cfg.roles)) {
       const flags = [
