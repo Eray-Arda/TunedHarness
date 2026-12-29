@@ -113,6 +113,16 @@ function hasUnknownCost(ev: any): boolean {
   return Object.values(usage).some((entry: any) => entry?.costBasis === "unknown");
 }
 
+/** A positive integer context window limit from a config number or an env string; undefined otherwise. */
+function positiveIntLimit(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  }
+  return undefined;
+}
+
 let queueDirForStart: string | undefined;
 
 async function main(): Promise<void> {
@@ -299,8 +309,14 @@ async function main(): Promise<void> {
       appendFileSync(streamFile, (existing !== "" && !existing.endsWith("\n") ? "\n" : "") + marker);
     }
     const runStartedAt = new Date().toISOString();
+    // Record the launch's context window limit so `harness watch` can show context use. Every
+    // launch refreshes it (a follow-up re-reads the config), and an unknown limit removes the
+    // older value; old job records without the field stay valid.
+    const contextLimit = resolveRuntime(profile) === "deepseek-harness"
+      ? positiveIntLimit(profile.native?.contextWindow)
+      : positiveIntLimit(launch.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
     patchJob(jobDir, (j) => (j.state === "running"
-      ? { streamStartOffset, lastActivity: "helper started", lastActivityAt: runStartedAt }
+      ? { streamStartOffset, lastActivity: "helper started", lastActivityAt: runStartedAt, contextLimit }
       : null));
 
     await yieldToSignals();

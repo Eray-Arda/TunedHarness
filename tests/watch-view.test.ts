@@ -320,6 +320,151 @@ describe("renderView layout and helper rows", () => {
   });
 });
 
+describe("renderView context use in the opened helper", () => {
+  it("shows the context window use against the recorded limit", () => {
+    const row = makeRow(
+      { activity: "Reading", filesRead: 2, contextTokens: 83_900 },
+      { id: "job-ctx1", contextLimit: 524_000, task: "task" },
+    );
+    expect(view({ rows: [row] })[1]).toContain("context 83.9k / 524k (16%)");
+  });
+
+  it("shows only the used tokens without a known limit", () => {
+    const row = makeRow({ contextTokens: 83_900 }, { id: "job-ctx2", task: "task" });
+    const line = view({ rows: [row] })[1];
+    expect(line).toContain("context 83.9k");
+    expect(line).not.toContain("/");
+    expect(line).not.toContain("%");
+  });
+
+  it("shows nothing before the first message", () => {
+    // The id must not itself contain "ctx"/"context", or the absence check would be meaningless.
+    const row = makeRow({}, { id: "job-9e11", contextLimit: 524_000, task: "task" });
+    const line = view({ rows: [row] })[1];
+    expect(line).not.toContain("context");
+    expect(line).not.toContain("ctx");
+  });
+
+  it("colors the percent: normal below 80, warning from 80, error from 95, capped at 100", () => {
+    const rows = (tokens: number) => [makeRow(
+      { contextTokens: tokens },
+      { id: `job-ctx-${tokens}`, contextLimit: 100_000, task: "task" },
+    )];
+    const plain = (tokens: number) => view({ rows: rows(tokens) })[1];
+    const colored = (tokens: number) => view({ rows: rows(tokens), color: true })[1];
+    expect(plain(79_000)).toContain("(79%)");
+    expect(colored(79_000)).not.toMatch(/\x1b\[3[13]m/); // 79% stays normal
+    expect(plain(80_000)).toContain("(80%)");
+    expect(colored(80_000)).toContain("\x1b[33m");
+    expect(plain(94_999)).toContain("(94%)"); // floored, not rounded up
+    expect(colored(94_999)).toContain("\x1b[33m");
+    expect(colored(95_000)).toContain("\x1b[31m");
+    expect(plain(120_000)).toContain("(100%)"); // capped at 100
+    expect(colored(120_000)).toContain("\x1b[31m");
+  });
+
+  it("shortens to ctx N% and keeps the context while speed, facts and tokens give way", () => {
+    const row = makeRow(
+      { activity: "Reading", filesRead: 2, contextTokens: 83_900 },
+      { id: "job-ctx4", contextLimit: 524_000, task: "task" },
+    );
+    let sawFull = false;
+    let sawShort = false;
+    let sawNone = false;
+    for (const width of [80, 75, 70, 60, 55, 45, 40, 35, 30, 20]) {
+      const line = view({ rows: [row], width })[1];
+      expect(displayWidth(line)).toBeLessThanOrEqual(width);
+      expect(line).toContain("●"); // the state survives while the context is shortened or dropped
+      if (line.includes("context 83.9k / 524k (16%)")) sawFull = true;
+      else if (line.includes("ctx 16%")) sawShort = true;
+      else sawNone = true;
+    }
+    expect(sawFull).toBe(true);
+    expect(sawShort).toBe(true);
+    expect(sawNone).toBe(true);
+    // The context is the last thing dropped: only once it is gone does the row become exactly
+    // the one without any context (state, role and task were never touched first).
+    const withCtx = view({ rows: [row], width: 30 })[1];
+    const withoutCtx = view({ rows: [makeRow({ activity: "Reading", filesRead: 2 }, { id: "job-ctx4", contextLimit: 524_000, task: "task" })], width: 30 })[1];
+    expect(withCtx).toBe(withoutCtx);
+  });
+
+  it("keeps the context visible on a typical running row at 80 columns", () => {
+    const row = makeRow(
+      {
+        activity: "Reading src/watch-view.ts",
+        changes: { files: 2, added: 120, removed: 30, first: "src/watch-view.ts" },
+        liveTokens: { total: 1_200_000, estimated: true },
+        tokensPerSecond: 52,
+        contextTokens: 83_900,
+      },
+      { id: "20260101-120000-9f3c", role: "coder", contextLimit: 524_000, task: "Fix the watch view" },
+    );
+    const line = view({ rows: [row], width: 80 })[1];
+    expect(displayWidth(line)).toBeLessThanOrEqual(80);
+    expect(line).toContain("ctx 16%"); // the context survives; the speed is what gives way first
+    expect(line).toContain("~1.2m tok");
+    expect(line).toContain("2 files +120 −30");
+    expect(line).not.toContain("52 tok/s");
+  });
+
+  it("shows the short context form at 60 columns", () => {
+    const row = makeRow(
+      {
+        activity: "Reading src/watch-view.ts",
+        changes: { files: 2, added: 120, removed: 30, first: "src/watch-view.ts" },
+        liveTokens: { total: 1_200_000, estimated: true },
+        tokensPerSecond: 52,
+        contextTokens: 83_900,
+      },
+      { id: "20260101-120000-9f3c", role: "coder", contextLimit: 524_000, task: "Fix the watch view" },
+    );
+    const line = view({ rows: [row], width: 60 })[1];
+    expect(displayWidth(line)).toBeLessThanOrEqual(60);
+    expect(line).toContain("ctx 16%");
+    expect(line).not.toContain("context 83.9k / 524k (16%)");
+    expect(line).toContain("~1.2m tok");
+    expect(line).not.toContain("52 tok/s"); // speed and facts gave way before the context
+    expect(line).not.toContain("2 files +120 −30");
+  });
+
+  it("shows context for finished helpers too", () => {
+    const row = makeRow(
+      { contextTokens: 83_900 },
+      { id: "job-ctx5", state: "done", contextLimit: 524_000, task: "task", endedAt: iso(BASE - 1_000) },
+    );
+    expect(view({ rows: [row] })[1]).toContain("context 83.9k / 524k (16%)");
+  });
+
+  it("keeps the list view unchanged: no context there", () => {
+    const row = makeRow({ contextTokens: 83_900 }, { id: "job-2f44", contextLimit: 524_000, task: "task" });
+    const line = view({ rows: [row], open: false })[1];
+    expect(line).not.toContain("context");
+    expect(line).not.toContain("ctx");
+  });
+
+  it("shows context only for the opened helper, not for other rows", () => {
+    const sel = makeRow({ contextTokens: 83_900 }, { id: "job-7a21", contextLimit: 524_000, task: "task" });
+    const other = makeRow({ contextTokens: 50_000 }, { id: "job-5b63", contextLimit: 524_000, task: "other" });
+    const lines = view({ rows: [sel, other], selected: "job-7a21", height: 24 });
+    expect(lines[1]).toContain("context 83.9k / 524k (16%)");
+    const otherLine = lines.find((l) => l.includes("5b63"));
+    expect(otherLine).toBeDefined();
+    expect(otherLine).not.toContain("context");
+    expect(otherLine).not.toContain("ctx");
+  });
+
+  it("treats a wrong-typed contextLimit as unknown", () => {
+    const row = makeRow(
+      { contextTokens: 83_900 },
+      { id: "job-ctx9", task: "task", contextLimit: "524000" as unknown as number },
+    );
+    const line = view({ rows: [row] })[1];
+    expect(line).toContain("context 83.9k");
+    expect(line).not.toContain("%");
+  });
+});
+
 describe("renderView goal (why) and GOAL block", () => {
   it("shows why under each helper row: selected text bold, others dim", () => {
     const sel = makeRow({}, {

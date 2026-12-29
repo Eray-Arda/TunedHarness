@@ -275,13 +275,15 @@ export async function runWatchApp(
         filesRead: job.state === "running" ? transcripts.get(job.id)?.files.size ?? 0 : 0,
         changes: changesReader(job, lastNow),
       };
+      const usage = transcripts.get(job.id)?.usage;
       if (job.state === "running") {
         const reported = job.tokens ? job.tokens.input + job.tokens.output : undefined;
-        const usage = transcripts.get(job.id)?.usage;
         usage?.sample(lastNow);
         row.liveTokens = usage?.value(reported);
         row.tokensPerSecond = usage?.speed();
       }
+      // Context window use of the latest message; the open detail view shows it for the helper.
+      row.contextTokens = usage?.context();
       if (job.state === "queued") {
         const blocked = unmetDependencies(job, jobs);
         if (blocked.length > 0) row.blocked = blocked;

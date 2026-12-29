@@ -86,6 +86,8 @@ Helpers can be given extra stdio MCP servers (for example a search server). Mana
 
 `harness watch` in a terminal is interactive and opens on the helper list: a header with job counts, reported token usage and the selected helper's model, and a row per helper (state, id, role, elapsed, what it is doing, reported tokens and file changes or files read). Click a helper or select it with the arrow keys and press Enter to open its transcript, input line and key hint beneath the helper rows. Token counts refresh while helpers run. Counts marked `~` combine reported usage with estimated usage from the unfinished turn, then reconcile to the provider’s reported total when the result arrives. It redraws to fit a wide, short or tiny panel (`--all` also shows merged and old finished jobs). With `--once`, or when input or output is not a terminal, it prints a plain list and changes nothing.
 
+The opened helper's row also shows context use, like `context 83k / 524k (16%)`: the tokens now occupying the model's context window (the latest message's prompt plus its output so far). This is separate from the token total, which adds up every request of the job and so reaches millions. The limit comes from the job's launch (`CLAUDE_CODE_MAX_CONTEXT_TOKENS` for claude-code, `native.contextWindow` for deepseek-harness) and is recorded on the job; without a known limit only the used tokens show, and a stream that reports no per-message usage shows nothing. Claude Code compacts automatically as it nears the limit, after which the context figure drops to the smaller compacted prompt.
+
 In the list:
 
 | Key | Does |
