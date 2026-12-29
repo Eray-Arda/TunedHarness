@@ -66,6 +66,11 @@ export type Effect =
   /** The action reads the value from the environment; the effect carries no value. */
   | { type: "importKey"; kind: "model" | "mcp"; name: string; destination?: string; done: string }
   | { type: "setMode"; mode: Mode }
+  /**
+   * Asynchronous model work. `id` is unique per request: a tab must never reuse an id while a
+   * request with that id may still settle. Results and cleanups are matched to the request that
+   * started them, and delivered to the tab that started them (not to whichever tab is active).
+   */
   | { type: "listModels"; id: number; draft: ModelDraft }
   | { type: "testModel"; id: number; draft: ModelDraft }
   | { type: "cancel"; id: number }
@@ -74,7 +79,10 @@ export type Effect =
   /** The existing MCP console's effects, run by the shell unchanged. */
   | { type: "mcp"; effect: ConsoleEffect };
 
-/** Results of asynchronous work, delivered back to the active tab. */
+/**
+ * Results of asynchronous work. Each result is delivered to the tab that started the work (the
+ * shell remembers the issuing tab per request id and per probe), not to whichever tab is active.
+ */
 export type AsyncResult =
   | { type: "models"; id: number; result: ModelListResult }
   | { type: "test"; id: number; result: ModelTestResult }

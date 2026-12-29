@@ -571,15 +571,18 @@ function yamlScalar(value: string): string {
 export function defaultConfigYaml(sharedModel?: string): string {
   const model = sharedModel === undefined ? "go-deepseek" : yamlScalar(sharedModel);
   const profiles = sharedModel === undefined
-    ? `profiles:                   # how a helper is run
+    ? `profiles:                   # how a helper is run; edit with \`harness settings\` (shared models live in $HARNESS_HOME/models.yaml)
   go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
     model: deepseek-v4.1-flash
     # effort: high           # --effort high|max; role.effort and dispatch effort override; default high
+    # contextWindow: 1000000 # max context tokens for this model (claude-code: CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: native.contextWindow)
+    # maxOutputTokens: 49152 # max output tokens, at most contextWindow
 `
     : `# Models are shared: they live in $HARNESS_HOME/models.yaml and are managed with \`harness settings\`.
 `;
-  return `maxParallel: 3
+  return `# Change these settings with \`harness settings\` in a terminal.
+maxParallel: 3
 roles:                      # what the orchestrator asks for
   coder:    { profile: ${model} }
   explorer: { profile: ${model}, readOnly: true }
@@ -595,11 +598,11 @@ ${profiles}# helper:
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch (and WebSearch on the anthropic backend only); false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
-#   mcpServers:             # extra MCP servers given to every helper; manage with harness mcp / harness mcp add ...; env lists variable NAMES
+#   mcpServers:             # extra MCP servers given to every helper; manage with harness settings or harness mcp / harness mcp add ...; env lists variable NAMES
 #     brave:                # tools appear to the helper as mcp__brave__*; optional roles: [explorer, reviewer] limits it (absent = every role)
 #       command: npx
 #       args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
-#       env: [BRAVE_API_KEY] # values come from harness mcp key set BRAVE_API_KEY ($HARNESS_HOME/secrets.env) or the environment
+#       env: [BRAVE_API_KEY] # values come from harness settings (Keys tab), harness mcp key set BRAVE_API_KEY ($HARNESS_HOME/secrets.env) or the environment
 #       cache:                 # optional; answer repeated searches from a machine-wide cache
 #         ttlHours: 168        # default cache lifetime in hours for this server's tools
 #         tools:               # optional per-tool overrides (0 = never cache)
