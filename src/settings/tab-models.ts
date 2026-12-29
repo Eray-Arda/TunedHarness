@@ -16,6 +16,18 @@ import {
   reduceForm,
   type ModelFormState,
 } from "./model-form.js";
+import {
+  clearWizardSecrets,
+  reduceWizard,
+  receiveWizard,
+  restoreWizardAfterFailure,
+  startWizard,
+  tickWizard,
+  wizardHints,
+  wizardName,
+  wizardView,
+  type WizardState,
+} from "./model-wizard.js";
 
 /**
  * The Models tab (Task 10 of docs/superpowers/plans/2026-12-29-harness-settings.md): the list of
@@ -57,7 +69,8 @@ export type ModelsScreen =
   | { kind: "list"; selected: string; notice?: string }
   | { kind: "form"; form: ModelFormState }
   | { kind: "test"; test: TestScreenState }
-  | { kind: "delete"; del: DeleteScreenState };
+  | { kind: "delete"; del: DeleteScreenState }
+  | { kind: "wizard"; wizard: WizardState };
 
 export interface ModelsState {
   screen: ModelsScreen;
@@ -65,6 +78,8 @@ export interface ModelsState {
   nextId: number;
   /** A submitted form kept aside while the list shows the result. */
   draft?: ModelFormState;
+  /** A submitted wizard kept aside while the list shows the result. */
+  wizardDraft?: WizardState;
 }
 
 function listScreen(selected: string, notice?: string): ModelsScreen {
@@ -150,7 +165,7 @@ function listView(state: ModelsState, data: SettingsData, size: { width: number;
   if (rows.length === 0) {
     const lines: Line[] = [];
     if (notice !== undefined) lines.push([span(safeText(notice), "err")]);
-    lines.push([span("No models yet.", "dim")]);
+    lines.push([span("No models yet. Press a to add one.", "dim")]);
     return lines.slice(0, height);
   }
   const layout = layoutFor(rows, width);
@@ -305,6 +320,12 @@ function reduceList(state: ModelsState, key: Key, data: SettingsData): { state: 
     return { state: { ...state, screen: listScreen(names[at]!) }, effects: [] };
   }
   const row = rows.find((r) => r.name === screen.selected);
+  if (key.name === "char" && key.ch === "a") {
+    return {
+      state: { ...state, screen: { kind: "wizard", wizard: startWizard(data, screen.selected) } },
+      effects: [],
+    };
+  }
   if (row === undefined) return { state: { ...state, screen: cleared }, effects: [] };
   if (key.name === "enter") {
     return { state: { ...state, screen: { kind: "form", form: createForm(row, data) } }, effects: [] };
@@ -419,19 +440,30 @@ export const modelsTab: Tab<ModelsState> = {
   refresh(state: ModelsState, data: SettingsData): ModelsState {
     // The selection is by name and survives the reload; a row that is gone falls back to the
     // first. The submitted form's draft stays until a key on another screen drops it or failed()
-    // restores it (refresh runs before failed()).
+    // restores it (refresh runs before failed()). A submitted wizard's draft is dropped once its
+    // model is in the reloaded data: nothing is left to recover.
     if (state.screen.kind !== "list") return state;
     const selected = state.screen.selected;
     const exists = data.models.some((r) => r.name === selected);
     const next = exists ? selected : (data.models[0]?.name ?? "");
-    return { ...state, screen: listScreen(next) };
+    let wizardDraft = state.wizardDraft;
+    if (wizardDraft !== undefined) {
+      const draftName = wizardName(wizardDraft);
+      if (data.models.some((r) => r.name === draftName)) wizardDraft = undefined;
+    }
+    return wizardDraft === undefined
+      ? { ...state, screen: listScreen(next) }
+      : { ...state, screen: listScreen(next), wizardDraft };
   },
 
   reduce(state: ModelsState, key: Key, data: SettingsData): { state: ModelsState; effects: Effect[] } {
-    // The draft of a submitted form lives on until a key on another screen drops it.
+    // The draft of a submitted form or wizard lives on until a key on another screen drops it.
     let current = state;
     if (current.draft !== undefined && current.screen.kind !== "form") {
       current = { ...current, draft: undefined };
+    }
+    if (current.wizardDraft !== undefined) {
+      current = { ...current, wizardDraft: undefined };
     }
     switch (current.screen.kind) {
       case "list":
@@ -481,11 +513,35 @@ export const modelsTab: Tab<ModelsState> = {
         return reduceTest(current, key);
       case "delete":
         return reduceDelete(current, key);
+      case "wizard": {
+        const result = reduceWizard(current.screen.wizard, key, data);
+        if (result.action?.kind === "leave") {
+          return {
+            state: { ...current, screen: listScreen(result.action.selected) },
+            effects: result.effects,
+          };
+        }
+        if (result.action?.kind === "saved") {
+          return {
+            state: { ...current, screen: listScreen(result.action.name), wizardDraft: result.state },
+            effects: result.effects,
+          };
+        }
+        return {
+          state: { ...current, screen: { kind: "wizard", wizard: result.state } },
+          effects: result.effects,
+        };
+      }
     }
   },
 
-  receive(state: ModelsState, result: AsyncResult, _data: SettingsData): ModelsState {
+  receive(state: ModelsState, result: AsyncResult, data: SettingsData): ModelsState {
     // Every request gets a new id; a result with another id is ignored.
+    if (state.screen.kind === "wizard" && (result.type === "models" || result.type === "test")) {
+      const wizard = receiveWizard(state.screen.wizard, result, data);
+      if (wizard === state.screen.wizard) return state;
+      return { ...state, screen: { kind: "wizard", wizard } };
+    }
     if (
       result.type === "test" &&
       state.screen.kind === "test" &&
@@ -501,6 +557,11 @@ export const modelsTab: Tab<ModelsState> = {
   },
 
   tick(state: ModelsState): ModelsState {
+    if (state.screen.kind === "wizard") {
+      const wizard = tickWizard(state.screen.wizard);
+      if (wizard === state.screen.wizard) return state;
+      return { ...state, screen: { kind: "wizard", wizard } };
+    }
     if (state.screen.kind === "test" && state.screen.test.phase === "running") {
       return { ...state, screen: { kind: "test", test: { ...state.screen.test, frame: state.screen.test.frame + 1 } } };
     }
@@ -522,19 +583,23 @@ export const modelsTab: Tab<ModelsState> = {
         return testView(state, size);
       case "delete":
         return deleteView(state, data, size);
+      case "wizard":
+        return wizardView(state.screen.wizard, data, size);
     }
   },
 
   /** The hints match what is open: key input, picker, editing, the leave question, or the rows. */
-  hints(state: ModelsState, _data: SettingsData): string[] {
+  hints(state: ModelsState, data: SettingsData): string[] {
     // Longest first: the footer picks the longest hint that fits.
     if (state.screen.kind === "list") {
       return [
-        "enter edit  t test  d delete  tab next tab  esc quit",
+        "a add  enter edit  t test  d delete  tab next tab  esc quit",
+        "a add  enter edit  t test  d delete  esc quit",
         "enter edit  t test  d delete  esc quit",
         "esc quit",
       ];
     }
+    if (state.screen.kind === "wizard") return wizardHints(state.screen.wizard, data);
     if (state.screen.kind === "form") {
       const form = state.screen.form;
       // The typed key is saved only with the model, so the key input finishes like a field edit.
@@ -557,11 +622,14 @@ export const modelsTab: Tab<ModelsState> = {
     return ["y delete  n or esc back"];
   },
 
-  /** Drop typed keys: the form's, the test draft's, the test screen's form, and the saved draft's. */
+  /** Drop typed keys: the form's, the test draft's, the test screen's form, and the saved drafts'. */
   clearSecrets(state: ModelsState): ModelsState {
     let next = state;
     if (next.draft !== undefined) {
       next = { ...next, draft: { ...next.draft, typedKey: undefined, keyInput: null } };
+    }
+    if (next.wizardDraft !== undefined) {
+      next = { ...next, wizardDraft: clearWizardSecrets(next.wizardDraft) };
     }
     if (next.screen.kind === "form") {
       const form = next.screen.form;
@@ -578,15 +646,39 @@ export const modelsTab: Tab<ModelsState> = {
         ? { ...test.from, typedKey: undefined, keyInput: test.from.keyInput !== null ? { text: "" } : null }
         : test.from;
       next = { ...next, screen: { kind: "test", test: { ...test, draft: { profile: test.draft.profile }, from } } };
+    } else if (next.screen.kind === "wizard") {
+      next = {
+        ...next,
+        screen: { kind: "wizard", wizard: clearWizardSecrets(next.screen.wizard) },
+      };
     }
     return next;
   },
 
   /**
-   * A failed effect: the shell shows the message. A submitted form comes back from its draft with
-   * everything typed but without the secret; an open form stays open and drops the secret.
+   * A failed effect: the shell shows the message. A submitted form or wizard comes back from its
+   * draft with everything typed but without the secret; an open form stays open and drops the
+   * secret. A submitted wizard whose model is already saved returns to the list on that model.
    */
-  failed(state: ModelsState, _message: string, _data: SettingsData): ModelsState {
+  failed(state: ModelsState, _message: string, data: SettingsData): ModelsState {
+    if (state.screen.kind === "wizard") {
+      return {
+        ...state,
+        screen: { kind: "wizard", wizard: clearWizardSecrets(state.screen.wizard) },
+      };
+    }
+    if (state.wizardDraft !== undefined) {
+      const draft = state.wizardDraft;
+      const name = wizardName(draft);
+      if (data.models.some((r) => r.name === name)) {
+        return { ...state, wizardDraft: undefined, screen: listScreen(name) };
+      }
+      return {
+        ...state,
+        wizardDraft: undefined,
+        screen: { kind: "wizard", wizard: restoreWizardAfterFailure(draft, data) },
+      };
+    }
     if (state.screen.kind === "form") {
       const form = state.screen.form;
       return {

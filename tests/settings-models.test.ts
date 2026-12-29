@@ -229,7 +229,7 @@ describe("the model list", () => {
   it("says so in one line when there are no models", () => {
     const data = makeData({ models: [] });
     const text = renderView(modelsTab.init(data), data, 80, 20);
-    expect(text.trim()).toBe("No models yet.");
+    expect(text.trim()).toBe("No models yet. Press a to add one.");
   });
 
   it("selects by name and survives refresh", () => {
@@ -263,7 +263,7 @@ describe("the model list", () => {
   it("lists the list hints longest first", () => {
     const data = makeData();
     const hints = modelsTab.hints(modelsTab.init(data), data);
-    expect(hints[0]).toBe("enter edit  t test  d delete  tab next tab  esc quit");
+    expect(hints[0]).toBe("a add  enter edit  t test  d delete  tab next tab  esc quit");
   });
 });
 
@@ -603,6 +603,22 @@ describe("the edit form", () => {
     const huge = modelsTab.reduce(state, enter, data);
     expect(openForm(huge.state).editing).toBe("contextWindow");
     expect(openForm(huge.state).fieldErrors.contextWindow).toBe("must be a positive whole number");
+  });
+
+  it("clears a field's error when esc restores the old text", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    state = moveCursor(state, data, 3); // context limit row ("128000")
+    state = press(state, data, enter); // start editing
+    for (let i = 0; i < 6; i++) state = press(state, data, backspace);
+    state = press(state, data, ch("0"));
+    const refused = press(state, data, enter); // invalid: error under the field, stays editing
+    expect(openForm(refused).editing).toBe("contextWindow");
+    expect(openForm(refused).fieldErrors.contextWindow).toBe("must be a positive whole number");
+    const restored = press(refused, data, escape);
+    expect(openForm(restored).editing).toBeNull();
+    expect(openForm(restored).texts.contextWindow).toBe("128000");
+    expect(openForm(restored).fieldErrors.contextWindow).toBeUndefined();
   });
 
   it("recomputes the visible fields when the runtime changes and never writes a hidden value", () => {
