@@ -603,11 +603,12 @@ function formLines(state: RolesState, data: SettingsData, width: number, height:
       return lines.slice(0, height);
     }
     case "model-pick": {
-      lines.push([span(truncate(safeText(`Model for ${open.role}`), width), "bold")]);
-      // Mark the role's current model; selection still works on the plain names.
+      // The current model is named in the title: the list must hold exactly the names the reducer
+      // filters, or typing would highlight one model and choose another.
       const current = roleEntry(data, open.role)?.profile;
-      const marked = modelNames(data).map((n) => (n === current ? `${n} (current)` : n));
-      lines.push(...pickView(open.pick, marked, { width, height: Math.max(0, height - lines.length) }));
+      const now = current === undefined ? "" : ` (now ${current})`;
+      lines.push([span(truncate(safeText(`Model for ${open.role}${now}`), width), "bold")]);
+      lines.push(...pickView(open.pick, modelNames(data), { width, height: Math.max(0, height - lines.length) }));
       return lines.slice(0, height);
     }
     case "effort-pick": {

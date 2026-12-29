@@ -317,6 +317,21 @@ describe("the roles list", () => {
 // ---------------------------------------------------------------------------
 
 describe("saving a role's settings", () => {
+  it("chooses exactly the model that is highlighted while filtering", () => {
+    const profiles: Record<string, Profile> = {
+      alpha: { backend: "anthropic", model: "m" },
+      zebra: { backend: "anthropic", model: "n" },
+    };
+    const data = makeData({ coder: { profile: "alpha" } }, undefined, {}, profiles);
+    let state = rolesTab.reduce(openRoleAt(rolesTab.init(data), data, 0), enter, data).state;
+    // "r" is in "zebra" but not in "alpha"; no extra text on the current model may match it.
+    state = rolesTab.reduce(state, ch("r"), data).state;
+    expect(render(state, data, 80, 20)).toContain("▸ zebra");
+    const chosen = rolesTab.reduce(state, enter, data).effects[0]!;
+    if (chosen.type !== "edit") throw new Error("expected an edit effect");
+    expect(chosen.edits[0]!.value).toBe("zebra");
+  });
+
   it("picks a role's model from the merged list and saves only that key", () => {
     writeRepoConfig(REPO_CONFIG);
     // A shared model, so the picker's list is the merged one.
@@ -406,8 +421,8 @@ describe("saving a role's settings", () => {
     state = rolesTab.reduce(state, enter, data).state;    // coder form, row 0 (Model)
     state = rolesTab.reduce(state, enter, data).state;    // model picker, filter empty
     const text = render(state, data, 60, 12);
-    expect(text).toContain("alpha (current)");            // the current model is marked
-    expect(text).toContain("▸ alpha (current)");          // and the cursor sits on it
+    expect(text).toContain("(now alpha)");                // the current model is named
+    expect(text).toContain("▸ alpha");                    // and the cursor sits on it
   });
 
   it("toggles read-only and findings, saving only the toggled key", () => {
