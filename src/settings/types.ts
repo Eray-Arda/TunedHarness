@@ -4,6 +4,7 @@ import type { ProbeResult } from "../helper-mcp/probe.js";
 import type { Effect as ConsoleEffect, ConsoleServer } from "../mcp-console-state.js";
 import type { ModelDraft, ModelListResult, ModelTestResult } from "../model-check.js";
 import type { ModelKeySource } from "../model-keys.js";
+import type { MovePlan } from "../model-move.js";
 import type { Mode } from "../state.js";
 import type { Line } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
@@ -82,15 +83,10 @@ export type AsyncResult =
   | { type: "probe"; name: string; result: ProbeResult };
 
 /**
- * Moving a repo's models to shared (Task 13). Declared here so Tasks 10-13 import one shape.
+ * Moving a repo's models to shared (Task 13). The core defines the shape in `src/model-move.ts`;
+ * it is re-exported here so Tasks 10-13 import one contract module, with no import cycle.
  */
-export interface MovePlan {
-  models: { name: string; action: "move" | "drop-duplicate" | "keep-override" }[];
-  /** Keys needed by moved models that are only in the environment. */
-  envKeys: { name: string; destination: string }[];
-  /** Inherited CLAUDE_CODE_MAX_* values, from the moved claude-code models that have none. */
-  limits?: { contextWindow?: number; maxOutputTokens?: number };
-}
+export type { MovePlan };
 
 /** One tab: pure state and pure view behind the shell's single IO loop. */
 export interface Tab<S> {
