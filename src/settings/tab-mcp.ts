@@ -80,7 +80,11 @@ export const mcpTab: Tab<McpTabState> = {
   },
 
   hints(state: McpTabState, _data: SettingsData): string[] {
-    return consoleHints(state.console);
+    const hints = consoleHints(state.console);
+    // The settings shell adds tab switching to the longest list hint; the shorter variants follow
+    // for narrow terminals. The plain `harness mcp` print uses the console hints directly.
+    if (state.console.screen.kind !== "list" || hints.length === 0) return hints;
+    return [`tab next tab  ${hints[0]}`, ...hints];
   },
 
   clearSecrets(state: McpTabState): McpTabState {

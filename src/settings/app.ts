@@ -98,6 +98,12 @@ function keyRowStateText(state: "saved" | "env" | "missing"): string {
   return "missing";
 }
 
+/** A server key's state from its status row: the store, the environment, or missing. */
+function serverKeyStateText(key: { set: boolean; source: "store" | "env" | null }): string {
+  if (!key.set) return "missing";
+  return key.source === "store" ? "saved" : "environment";
+}
+
 /** The plain summary printed without a TTY: models, roles, servers and key states, never a value. */
 function renderPlainSummary(output: SettingsOutput, data: SettingsData): void {
   const lines: string[] = [];
@@ -113,7 +119,7 @@ function renderPlainSummary(output: SettingsOutput, data: SettingsData): void {
   if (data.servers.length === 0) lines.push("  (none)");
   for (const s of data.servers) {
     const keys = s.keys.length > 0
-      ? s.keys.map((k) => `${safeText(k.name)}: ${k.set ? "saved" : "missing"}`).join(", ")
+      ? s.keys.map((k) => `${safeText(k.name)}: ${serverKeyStateText(k)}`).join(", ")
       : "no keys";
     lines.push(`  ${safeText(s.name)}  ${keys}`);
   }

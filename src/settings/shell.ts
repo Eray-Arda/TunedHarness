@@ -248,12 +248,15 @@ function tabBarLine(state: ShellState, width: number): Line {
     parts.push(span(active ? `[${tab.title}]` : tab.title, active ? "accent" : "dim"));
   });
   if (lineWidth(parts) <= width) return parts;
-  // Too narrow for the whole bar: keep the active tab readable, with its position when it fits.
+  // Too narrow for the whole bar: the active tab with its position when it fits, else the bare
+  // bracketed title, else cut.
   const title = tabById(state.active).title;
   const index = TAB_ORDER.indexOf(state.active);
   const bracketed = `[${title}]`;
+  const withPosition = `${bracketed} ${index + 1}/${TAB_ORDER.length}`;
+  if (displayWidth(withPosition) <= width) return [span(withPosition, "accent")];
   if (displayWidth(bracketed) <= width) return [span(bracketed, "accent")];
-  return fitLine([span(`${bracketed} ${index + 1}/${TAB_ORDER.length}`, "accent")], width);
+  return fitLine([span(withPosition, "accent")], width);
 }
 
 /**

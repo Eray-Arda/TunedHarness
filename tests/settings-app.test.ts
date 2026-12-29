@@ -7,6 +7,7 @@ import { parse as parseYaml } from "yaml";
 import { runEffectSync, type EffectContext } from "../src/settings/actions.js";
 import { runSettings } from "../src/settings/app.js";
 import { loadSettingsData } from "../src/settings/data.js";
+import { secretsFile } from "../src/helper-mcp/keys.js";
 import { getMode } from "../src/state.js";
 import type { ConfigEdit } from "../src/settings/types.js";
 
@@ -337,7 +338,9 @@ describe("saves and failures", () => {
 
 describe("plain summary without a TTY", () => {
   it("without a TTY prints models, roles, servers and key states, never a value", async () => {
+    // The key lives in the store, so its state is "saved"; the values are never printed.
     process.env.BRAVE_API_KEY = "topsecret-value";
+    writeFileSync(secretsFile(process.env), "BRAVE_API_KEY=stored-secret\n");
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n      env: [BRAVE_API_KEY]\n`);
     const chunks: string[] = [];
     const output = {
@@ -358,8 +361,10 @@ describe("plain summary without a TTY", () => {
     expect(text).toContain("MCP servers:");
     expect(text).toContain("brave");
     expect(text).toContain("coder");
-    expect(text).toContain("saved");
+    // The servers line names the key's state, from the store here.
+    expect(text).toContain("BRAVE_API_KEY: saved");
     expect(text).not.toContain("topsecret-value");
+    expect(text).not.toContain("stored-secret");
   });
 
   it("prints the real state for keys that only come from the environment", async () => {
@@ -379,9 +384,8 @@ describe("plain summary without a TTY", () => {
       output: output as unknown as NodeJS.WriteStream,
     });
     const text = chunks.join("");
-    // The MCP key comes from the environment, not the store: "environment", not "saved".
-    expect(text).toContain("BRAVE_API_KEY");
-    expect(text).toContain("environment");
+    // The MCP key comes from the environment, not the store: the servers line says so.
+    expect(text).toContain("BRAVE_API_KEY: environment");
     expect(text).not.toContain("env-only-value");
   });
 });
@@ -451,6 +455,8 @@ describe("the MCP servers tab", () => {
     const text = visible(output.chunks.join(""));
     expect(text).toContain("[MCP servers]"); // the active tab is marked
     expect(text).toContain("brave");
+    // The list footer says how to change tabs (added by the settings shell, not the console).
+    expect(text).toContain("tab next tab");
     input.emitData("q");
     await promise;
     active.pop();
