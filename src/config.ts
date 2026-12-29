@@ -551,13 +551,14 @@ export function resolveRole(
 }
 
 /**
- * Quote a value for YAML when it is not a safe plain scalar: names with ':', '#' or other
- * structural characters, and names that would otherwise resolve to a number, boolean or null.
+ * Quote a value for YAML when it is not a safe plain scalar: plain scalars start with a letter
+ * and contain only letters, digits, '.', '_', '/' and '-'; anything else (a trailing space, ',',
+ * ':', '#', hex/octal or decimal numbers, ...) would be misread or trimmed, so it is quoted.
+ * Reserved words stay quoted whatever their shape.
  */
 function yamlScalar(value: string): string {
-  const plain = /^[A-Za-z0-9][A-Za-z0-9 ._\/-]*$/.test(value)
-    && !/^(?:true|false|yes|no|on|off|null|y|n)$/i.test(value)
-    && !/^[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?$/.test(value);
+  const plain = /^[A-Za-z][A-Za-z0-9._\/-]*$/.test(value)
+    && !/^(?:true|false|yes|no|on|off|null|y|n)$/i.test(value);
   return plain ? value : JSON.stringify(value);
 }
 

@@ -80,9 +80,11 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
     const launch = launchEnv(cfg.helper, env);
     // A damaged model key store is reported once and never crashes doctor; key state stays unknown.
     let keysBroken = false;
+    // Resolve against the launch environment so the tokens line and the model line agree, even
+    // when only the MCP key store holds the variable.
     const keyState = (profile: Profile): ModelKeySource | undefined => {
       try {
-        return modelKeySource(profile, env);
+        return modelKeySource(profile, launch);
       } catch (e) {
         if (!keysBroken) {
           keysBroken = true;
@@ -95,9 +97,9 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       const name = credentialName(profile);
       if (!name) continue;
       required.add(name);
-      // A saved model key counts as present; so does the launch environment (env or MCP store).
       const state = keyState(profile);
-      if (state !== "saved" && state !== "env" && !launch[name]) missing.add(name);
+      // A damaged store leaves the state unknown; fall back to the launch environment.
+      if (state === undefined ? !launch[name] : state === "missing") missing.add(name);
     }
     for (const name of mcpNames) {
       required.add(name);

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { doctorCmd } from "../src/doctor.js";
+import { setKey } from "../src/helper-mcp/keys.js";
 import { modelKeysFile, saveModelKey } from "../src/model-keys.js";
 import { modelsFile } from "../src/shared-models.js";
 
@@ -128,5 +129,33 @@ describe("doctor models", () => {
     // Model lines still show the source; the key state is unknown.
     expect(text).toContain("model local-qwen: shared");
     expect(text).toContain("model go-deepseek: this repo");
+  });
+
+  it("counts a token held only in the MCP key store as present", () => {
+    const repo = makeRepo();
+    const home = mkdtempSync(join(tmpdir(), "th-docmodels-home-"));
+    mkdirSync(join(repo, ".harness"), { recursive: true });
+    writeFileSync(join(repo, ".harness", "config.yaml"), `roles:
+  coder: { profile: mcp-token }
+profiles:
+  mcp-token:
+    backend: custom
+    baseUrl: http://localhost:8086
+    model: m
+    tokenEnv: MCP_SHARED_TOKEN
+helper:
+  mcpServers:
+    thing:
+      command: npx
+      env: [MCP_SHARED_TOKEN]
+`);
+    setKey("MCP_SHARED_TOKEN", "stored-token-value", { HARNESS_HOME: home });
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HARNESS_HOME: home };
+    const lines: string[] = [];
+    doctorCmd(repo, (l) => lines.push(l), { env, probeBins: false });
+    // The model line agrees with the tokens line: the stored key counts as an environment key.
+    expect(lines).toContain("     model mcp-token: this repo, key from environment");
+    expect(lines.join("\n")).not.toMatch(/missing from this environment/);
+    expect(lines.join("\n")).not.toContain("stored-token-value");
   });
 });

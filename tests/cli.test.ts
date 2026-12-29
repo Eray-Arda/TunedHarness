@@ -184,16 +184,13 @@ describe("init", () => {
   });
 
   it("quotes a shared model name YAML would misread", async () => {
-    writeFileSync(modelsFile(), `profiles:
-  "weird: name":
-    backend: custom
-    baseUrl: http://localhost:8081
-    model: m
-`);
-    const r = makeRepo();
-    await initCmd(r, out);
-    const parsed = parseYaml(readFileSync(join(r, ".harness/config.yaml"), "utf8"));
-    expect(parsed.roles.coder.profile).toBe("weird: name");
+    for (const name of ["weird: name", "0x1F", "123", "a ", "a, b", "true"]) {
+      writeFileSync(modelsFile(), `profiles:\n  ${JSON.stringify(name)}:\n    backend: custom\n    baseUrl: http://localhost:8081\n    model: m\n`);
+      const r = makeRepo();
+      await initCmd(r, out);
+      const parsed = parseYaml(readFileSync(join(r, ".harness/config.yaml"), "utf8"));
+      expect(parsed.roles.coder.profile).toBe(name);
+    }
   });
 
   it("init uses the saved OpenCode Go key for its model probe", async () => {
