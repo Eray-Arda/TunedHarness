@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,9 +9,7 @@ import { buildNotifyEnv } from "../src/notify.js";
 import { buildHelperLaunch } from "../src/profiles.js";
 import { linuxSandboxArgs, runVerification } from "../src/verify.js";
 import { removeTree } from "./remove-tree.js";
-
-// True inside the macOS verify sandbox, where spawning ps fails with EPERM.
-const sandboxed = process.platform === "darwin" && spawnSync("ps", ["-p", String(process.pid)]).error !== undefined;
+import { sandboxed } from "./sandboxed.js";
 
 const dirs: string[] = [];
 const savedPath = process.env.PATH;

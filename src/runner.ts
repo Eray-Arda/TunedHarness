@@ -16,6 +16,7 @@ import { withLockSync } from "./lock.js";
 import { markUnconfirmed, pendingMessages, queuedMessages, wrapMessage } from "./messages.js";
 import { flushNotifications, notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
+import { resolveModelKey } from "./model-keys.js";
 import { buildHelperLaunch, removeHelperLaunchConfig } from "./profiles.js";
 import { runConfiguredVerification, type VerifyResult } from "./verify.js";
 
@@ -253,11 +254,15 @@ async function main(): Promise<void> {
       : resumed
         ? [...wrappedPending, job.task].join("\n\n")
         : [job.task, ...wrappedPending].join("\n\n");
-    // The token comes from our inherited environment only; nothing is persisted. Every launch gets
-    // its own immutable runtime config dir under the job dir; a follow-up or restart must not
-    // remove an older launch's dir while a previous helper might still be shutting down.
+    // The token comes from the inherited environment or the saved model key store; nothing is
+    // persisted in the job record. The resolved key travels as modelKey, never in the shared
+    // launch env. Every launch gets its own immutable runtime config dir under the job dir; a
+    // follow-up or restart must not remove an older launch's dir while a previous helper might
+    // still be shutting down.
+    const baseEnv = launchEnv(cfg.helper);
     const launch = buildHelperLaunch({
-      profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: launchEnv(cfg.helper),
+      profileName, profile, worktree: job.worktree, prompt: promptBody, role: job.role, env: baseEnv,
+      modelKey: resolveModelKey(profile, baseEnv),
       helper: cfg.helper, readOnly, gitCommonDir: commonGitDir, gitAdminDir: adminDir,
       tokenEnvNames: Object.values(cfg.profiles)
         .map((p) => (p.backend === "opencode-go" ? "OPENCODE_API_KEY" : p.tokenEnv))

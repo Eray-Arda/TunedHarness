@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, credentialName, mcpEnvNames, NO_KEY_TOKEN, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
+import { resolveModelKey } from "./model-keys.js";
 import { harnessHome } from "./paths.js";
 import type { McpCacheProxyConfig } from "./mcp-cache.js";
 import { buildNativeLaunch } from "./runtime/native-launch.js";
@@ -133,8 +134,10 @@ export function missingLaunchEnv(
   const need = (name: string | undefined) => {
     if (name && !env[name] && !missing.includes(name)) missing.push(name);
   };
-  // No credential name means the backend needs no key (anthropic, or custom without tokenEnv).
-  need(credentialName(profile));
+  // The model's credential is satisfied by a saved key or the environment variable alike. No
+  // credential name means the backend needs no key (anthropic, or custom without tokenEnv).
+  const modelVar = credentialName(profile);
+  if (modelVar && !resolveModelKey(profile, env)) need(modelVar);
   const servers = role !== undefined ? serversForRole(helper, role) : (helper?.mcpServers ?? {});
   for (const server of Object.values(servers)) {
     for (const name of server.env ?? []) need(name);
@@ -150,6 +153,8 @@ export function buildHelperLaunch(input: {
   worktree: string;
   prompt: string;
   env: NodeJS.ProcessEnv;
+  /** Resolved key for this profile's credential (saved store or environment). Sent only to the backend token variable, never under the credential's own name. */
+  modelKey?: string;
   helper?: HarnessConfig["helper"];
   readOnly?: boolean;
   /** Ask the helper to end its final message with the structured findings JSON block. Defaults to readOnly. */
@@ -225,15 +230,16 @@ export function buildHelperLaunch(input: {
   let authToken: string | undefined;
   if (profile.backend !== "anthropic") {
     const tokenVar = credentialName(profile);
-    if (tokenVar) {
-      const token = input.env[tokenVar];
-      if (!token) {
-        throw new HarnessError(
-          "MISSING_TOKEN",
-          `Profile '${profileName}' needs the environment variable ${tokenVar} to be set.`,
-        );
-      }
+    // A saved key (modelKey) wins over the environment variable; it is sent only as the backend
+    // token below, never placed into the environment under the credential's own name.
+    const token = input.modelKey ?? (tokenVar !== undefined ? input.env[tokenVar] : undefined);
+    if (token) {
       authToken = token;
+    } else if (tokenVar) {
+      throw new HarnessError(
+        "MISSING_TOKEN",
+        `Profile '${profileName}' needs the environment variable ${tokenVar} to be set.`,
+      );
     } else {
       // A custom server without tokenEnv declares no credential; the harness sends a fixed placeholder.
       authToken = NO_KEY_TOKEN;
