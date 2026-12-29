@@ -34,11 +34,11 @@ export interface KeysState {
   input: TextField;
   /** One-line message on the list: reserved name, nothing to delete, import not offered. */
   notice?: string;
-  /** Error in the form area: an empty value, or a failed save. */
+  /** Error in the form area: an empty value. */
   error?: string;
   /**
    * The action whose effect was emitted last. A failed save reopens the form; a failed delete or
-   * import stays on the list and shows its message as the notice.
+   * import stays on the list.
    */
   sent?: "save" | "delete" | "import";
 }
@@ -402,14 +402,14 @@ export const keysTab: Tab<KeysState> = {
 
   /**
    * A failed effect. Only a failed save reopens the form: the typed value was already dropped when
-   * the save was emitted, so the form reopens empty with the message in the form area and the value
-   * may have to be typed again. A failed delete or import stays on the list, with the message as
-   * the notice.
+   * the save was emitted, so the form reopens empty and the value may have to be typed again. A
+   * failed delete or import stays on the list. The message is not put into the form or a notice:
+   * the shell already shows it in red above the footer.
    */
-  failed(state: KeysState, message: string, _data: SettingsData): KeysState {
+  failed(state: KeysState, _message: string, _data: SettingsData): KeysState {
     if (state.sent === "save") {
-      return { ...state, screen: "form", input: { text: "" }, notice: undefined, error: message };
+      return { ...state, screen: "form", input: { text: "" }, notice: undefined, error: undefined };
     }
-    return { ...state, screen: "list", asking: undefined, notice: message };
+    return { ...state, screen: "list", asking: undefined, notice: undefined };
   },
 };

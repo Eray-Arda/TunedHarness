@@ -120,13 +120,27 @@ function redactedTail(
   return text.slice(-STDERR_TAIL_LIMIT);
 }
 
+/**
+ * One probe run. `opts.signal` (optional; the settings screen passes one) ends the probe early:
+ * the child process is terminated and every timer is cleared, so an abandoned probe neither keeps
+ * the process alive nor runs to its timeout. Callers that pass no signal behave exactly as before.
+ */
 async function runProbeServer(
   entry: { command: string; args?: string[]; env?: string[] },
   env: NodeJS.ProcessEnv,
-  opts?: { timeoutMs?: number; cwd?: string },
+  opts?: { timeoutMs?: number; cwd?: string; signal?: AbortSignal },
 ): Promise<ProbeResult> {
   const startedAt = Date.now();
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const signal = opts?.signal;
+  const abortedResult = (stderr: string): ProbeResult => ({
+    ok: false,
+    stage: "timeout",
+    message: "Probe aborted",
+    stderrTail: stderr,
+  });
+
+  if (signal?.aborted) return abortedResult("");
 
   const missing: string[] = [];
   for (const name of entry.env ?? []) {
@@ -293,8 +307,23 @@ async function runProbeServer(
       resolve({ timedOut: true });
     }, timeoutMs);
   });
-  const outcome = await Promise.race([attempt, timeout]).finally(() => {
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<{ aborted: true }>((resolve) => {
+    if (signal?.aborted) {
+      probeFinished = true;
+      resolve({ aborted: true });
+      return;
+    }
+    onAbort = () => {
+      probeFinished = true;
+      resolve({ aborted: true });
+    };
+    if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const outcome = await Promise.race([attempt, timeout, aborted]).finally(() => {
+    // The abort ends the probe: clear the timeout timer and detach the listener.
     if (timer !== undefined) clearTimeout(timer);
+    if (signal !== undefined && onAbort !== undefined) signal.removeEventListener("abort", onAbort);
   });
   if ("timedOut" in outcome) {
     await cleanup();
@@ -306,13 +335,24 @@ async function runProbeServer(
       stderrTail: stderrTail(),
     };
   }
+  if ("aborted" in outcome) {
+    // End the child process and its streams, then report the abort; nothing keeps running.
+    await cleanup();
+    await drainStderr(stderr, 100);
+    return abortedResult(stderrTail());
+  }
   return outcome;
 }
 
+/**
+ * Probe one MCP server: start it, initialize, list its tools and stop it. `opts.signal` is
+ * optional; when it aborts, the child process is ended and the probe settles immediately instead
+ * of running to its timeout. Callers that pass no signal behave exactly as before.
+ */
 export async function probeServer(
   entry: { command: string; args?: string[]; env?: string[] },
   env: NodeJS.ProcessEnv,
-  opts?: { timeoutMs?: number; cwd?: string },
+  opts?: { timeoutMs?: number; cwd?: string; signal?: AbortSignal },
 ): Promise<ProbeResult> {
   try {
     return redactProbeResult(await runProbeServer(entry, env, opts), entry, env);

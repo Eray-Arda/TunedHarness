@@ -528,18 +528,21 @@ profiles:
     expect(r.state.open?.kind).toBe("edit");
   });
 
-  it("shows the end of a long field text, where typing happens", () => {
+  it("shows the end of a long field text, where typing happens, with the insertion mark", () => {
     const long = "START" + "x".repeat(50) + "END";
     // The instructions field: a long text shows its end with a leading "…".
     const data = makeData(ROLES);
     let state = rolesTab.init(data);
     state = openRoleAt(state, data, 4);
+    const emptyText = render(rolesTab.reduce(state, enter, data).state, data, 20, 12);
+    expect(emptyText).toContain("▏"); // the insertion mark is shown even in an empty field
     state = rolesTab.reduce(state, enter, data).state;   // instructions field
     for (const c of long) state = rolesTab.reduce(state, ch(c), data).state;
     const text = render(state, data, 20, 12);
     expect(text).toContain("END");
     expect(text).not.toContain("START");
     expect(text).toContain("…");
+    expect(text.split("\n").find((line) => line.includes("END"))).toMatch(/END▏$/);
     for (const line of rolesTab.view(state, data, { width: 20, height: 12 })) {
       expect(displayWidth(renderLine(line, 20, false))).toBeLessThanOrEqual(20);
     }
@@ -551,6 +554,7 @@ profiles:
     const nameText = render(s, data, 20, 12);
     expect(nameText).toContain("END");
     expect(nameText).not.toContain("START");
+    expect(nameText.split("\n").find((line) => line.includes("END"))).toMatch(/END▏$/);
   });
 });
 
@@ -649,6 +653,20 @@ describe("adding and deleting roles", () => {
         done: "Removed role 'explorer'",
       },
     ]);
+    // The question body does not repeat the footer's key hints; the hints match it.
+    const qtext = render(ask.state, data, 100, 20);
+    expect(qtext).not.toContain("y delete");
+    expect(qtext).not.toContain("esc back");
+    expect(rolesTab.hints(ask.state, data)).toEqual(["y delete  n or esc back", "y delete"]);
+    // n (either case) and esc go back without an effect; enter does nothing at all.
+    for (const key of [ch("n"), ch("N"), escape]) {
+      const back = rolesTab.reduce(ask.state, key, data);
+      expect(back.effects).toEqual([]);
+      expect(back.state.open).toBeUndefined();
+    }
+    const stillAsked = rolesTab.reduce(ask.state, enter, data);
+    expect(stillAsked.effects).toEqual([]);
+    expect(stillAsked.state.open?.kind).toBe("confirm-delete");
   });
 
   it("d is refused for the last role", () => {
@@ -682,6 +700,30 @@ describe("the tab contract", () => {
     for (let i = 1; i < hints.length; i++) {
       expect(displayWidth(hints[i - 1]!)).toBeGreaterThanOrEqual(displayWidth(hints[i]!));
     }
+  });
+
+  it("lists every screen's hints longest first, and keeps key hints out of field bodies", () => {
+    const data = makeData(ROLES);
+    const edit = openRoleAt(rolesTab.init(data), data, 0);
+    const instructions = rolesTab.reduce(openRoleAt(rolesTab.init(data), data, 4), enter, data).state;
+    const pick = rolesTab.reduce(edit, enter, data).state;
+    const addName = rolesTab.reduce(rolesTab.init(data), ch("a"), data).state;
+    const deleteState = rolesTab.reduce(rolesTab.init(data), ch("d"), data).state; // coder has no server here
+    const states = [rolesTab.init(data), edit, instructions, pick, addName, deleteState];
+    for (const state of states) {
+      const hints = rolesTab.hints(state, data);
+      expect(hints.length).toBeGreaterThan(0);
+      for (let i = 1; i < hints.length; i++) {
+        expect(displayWidth(hints[i - 1]!)).toBeGreaterThanOrEqual(displayWidth(hints[i]!));
+      }
+    }
+    // The instructions body keeps its explanation but not the footer's "enter save" hint.
+    const instrText = render(instructions, data, 100, 20);
+    expect(instrText).toContain("Empty removes the key");
+    expect(instrText).not.toContain("enter saves");
+    // A failed save's message is shown by the shell, not repeated in the body.
+    const failed = rolesTab.failed!(instructions, "boom", data);
+    expect(render(failed, data, 100, 20)).not.toContain("boom");
   });
 
   it("keeps the selection by name across a refresh, and follows it when the role is gone", () => {

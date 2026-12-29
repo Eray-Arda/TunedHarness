@@ -40,7 +40,7 @@ flowchart LR
 
 - Node.js 22 or newer, and git
 - The [`claude` CLI](https://code.claude.com/docs), 2.1.314 or newer recommended. Helpers need it even if you orchestrate with Codex.
-- An API key for the helper backend (`OPENCODE_API_KEY` by default)
+- A key for the helper backend, saved with `harness settings` (or set in `OPENCODE_API_KEY`)
 - macOS, or Linux/WSL with `bubblewrap` and `socat`. Development happens on macOS; Linux has had much less testing. Native Windows is not supported.
 
 ## Quick start
@@ -54,21 +54,22 @@ npm install
 npm run install:copy
 ```
 
-Put your key in your shell profile, never in a repo:
-
-```sh
-export OPENCODE_API_KEY=...
-```
-
 Set up a project (it needs at least one commit):
 
 ```sh
 cd your-repo
 harness init
+harness settings        # press a in Models to add a model and enter its key there
 harness doctor
 git add .gitignore .harness/config.yaml .mcp.json AGENTS.md .claude/skills/orchestrate/SKILL.md
 git commit -m "Set up TunedHarness"
 ```
+
+In `harness settings`, press `a` in the Models tab. Choose a preset (OpenCode Go, Claude, DeepSeek) or a custom server, enter the key, choose a model from the server's list, test it and tick the roles that should use it. Nothing is written until the final summary confirms it.
+
+Models and keys are shared by every repo. A new model is saved once in `$HARNESS_HOME/models.yaml` and its key in `$HARNESS_HOME/model-keys.json`. A saved key is used only for the server address it was entered for, wins over the environment, and is never shown. A repo can still override a model by name in its own `.harness/config.yaml`.
+
+If you prefer files, keep `profiles` in `.harness/config.yaml` and export `OPENCODE_API_KEY` in your shell profile. See the [config reference](docs/REFERENCE.md#config-reference-harnessconfigyaml) for the YAML keys and the [settings screen](docs/REFERENCE.md#settings-screen) for the terminal screen.
 
 Start `claude` or `codex` in that repo and ask in plain language:
 
@@ -78,7 +79,7 @@ Run `harness watch` in a second terminal to follow along.
 
 ## Configuration
 
-`harness init` writes a commented `.harness/config.yaml`. The parts you are most likely to change:
+`harness init` writes a commented `.harness/config.yaml`. You can edit these settings with `harness settings`, or edit the file directly. The parts you are most likely to change:
 
 ```yaml
 maxParallel: 3
@@ -99,6 +100,7 @@ verify:
 |---|---|
 | `harness init` | Set up the current repo |
 | `harness doctor` | Check the setup and explain what is missing |
+| `harness settings` | Change models, keys, roles, MCP servers and limits in a terminal screen |
 | `harness mode [supervised\|autonomous]` | Show or change how much needs your approval |
 | `harness watch` | Follow, message and stop helpers |
 | `harness status` / `harness logs <jobId>` | List jobs / read one job's log |

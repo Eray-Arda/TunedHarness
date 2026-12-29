@@ -76,6 +76,16 @@ function inHarnessRepo(data: SettingsData): boolean {
   return data.repoRoot !== undefined && data.repoName !== undefined;
 }
 
+/**
+ * True when the active tab is a repo tab that cannot work because no config loaded: the blocked
+ * screen (invalid config in a harness repo, or the init screen outside one). The app reloads the
+ * data on every key press and about every 2 s while this is true, so the tab shows as soon as the
+ * file becomes valid.
+ */
+export function activeTabBlocked(state: ShellState, data: SettingsData): boolean {
+  return tabById(state.active).needsRepo && data.config === undefined;
+}
+
 export function initialShell(data: SettingsData, active: TabId = "models"): ShellState {
   const tabStates: { [K in TabId]?: unknown } = {};
   for (const tab of TABS) tabStates[tab.id] = tab.init(data);
@@ -127,12 +137,43 @@ export function tickShell(state: ShellState): ShellState {
   return { ...state, tabStates: { ...state.tabStates, [state.active]: next } };
 }
 
-/** Route an asynchronous result to the active tab's `receive`, which drops outdated ids itself. */
-export function deliverShell(state: ShellState, result: AsyncResult, data: SettingsData): ShellState {
-  const tab = tabById(state.active);
-  const current = state.tabStates[state.active];
+/**
+ * Deliver an asynchronous result to `tabId`'s `receive`, which drops outdated ids itself. The
+ * result travels to the tab that started the work, even when another tab is active.
+ */
+export function deliverToShell(
+  state: ShellState,
+  tabId: TabId,
+  result: AsyncResult,
+  data: SettingsData,
+): ShellState {
+  const tab = tabById(tabId);
+  const current = state.tabStates[tabId];
   if (current === undefined || tab.receive === undefined) return state;
-  return { ...state, tabStates: { ...state.tabStates, [state.active]: tab.receive(current, result, data) } };
+  return { ...state, tabStates: { ...state.tabStates, [tabId]: tab.receive(current, result, data) } };
+}
+
+/**
+ * The tab an asynchronous result belongs to: the one that started it. The app remembers the
+ * issuing tab per request id (model list/test) and per probe; movePlan/moved results always go to
+ * the models tab. An id nobody registered falls back to the models tab (model work) or the MCP tab
+ * (probes), the only tabs that consume those results.
+ */
+export function routeResult(
+  result: AsyncResult,
+  requestTabs: ReadonlyMap<number, TabId>,
+  probeTabs: ReadonlyMap<string, TabId>,
+): TabId {
+  switch (result.type) {
+    case "models":
+    case "test":
+      return requestTabs.get(result.id) ?? "models";
+    case "probe":
+      return probeTabs.get(result.name) ?? "mcp";
+    case "movePlan":
+    case "moved":
+      return "models";
+  }
 }
 
 export function withShellStatus(state: ShellState, kind: ShellStatus["kind"], text: string): ShellState {
@@ -376,6 +417,11 @@ export function viewShell(
 }
 
 function footerLine(state: ShellState, data: SettingsData, width: number): Line {
+  // A blocked repo tab uses only navigation keys; the tab's own hints would offer actions it
+  // cannot run.
+  if (activeTabBlocked(state, data)) {
+    return fitLine([span("tab next tab  esc quit", "dim")], width);
+  }
   // Error statuses render as the banner above the bottom; the footer keeps the info status.
   if (state.status !== undefined && state.status.kind === "info") {
     return [span(safeText(state.status.text), "ok")];

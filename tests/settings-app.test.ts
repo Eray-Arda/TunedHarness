@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runEffectSync, type EffectContext } from "../src/settings/actions.js";
-import { runSettings } from "../src/settings/app.js";
+import { renderErrorText, runSettings } from "../src/settings/app.js";
 import { loadSettingsData } from "../src/settings/data.js";
+import { listServers, removeServer, setServerRoles, upsertServer } from "../src/helper-mcp/config-edit.js";
 import { secretsFile } from "../src/helper-mcp/keys.js";
+import { probeServer } from "../src/helper-mcp/probe.js";
+import { HarnessError } from "../src/errors.js";
 import { getMode } from "../src/state.js";
 import type { ConfigEdit } from "../src/settings/types.js";
 
@@ -126,6 +129,8 @@ afterEach(async () => {
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const visible = (s: string): string => s.replace(ANSI_RE, "");
+const lastFrame = (output: { chunks: string[] }): string =>
+  visible(output.chunks[output.chunks.length - 1] ?? "");
 const configFile = (): string => join(repo, ".harness", "config.yaml");
 const writeConfig = (text: string): void => writeFileSync(configFile(), text);
 
@@ -642,5 +647,426 @@ helper:
     expect(text).toContain("injected tools/list failure");
     expect(text).toContain("fake-mcp-server: secret=[redacted]");
     expect(text).not.toContain(secret);
+  });
+});
+
+/** A script that never answers an MCP initialize and records its own death in `marker`. */
+function writeHangScript(dir: string, marker: string): string {
+  const script = join(dir, "hang.mjs");
+  const started = join(dir, "started");
+  writeFileSync(
+    script,
+    `import { writeFileSync } from "node:fs";\n` +
+      `writeFileSync(${JSON.stringify(started)}, "started");\n` +
+      `process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(marker)}, "gone"); process.exit(0); });\n` +
+      `setInterval(() => {}, 1000);\n`,
+  );
+  return script;
+}
+
+function errorCodes(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (e) {
+    expect(e).toBeInstanceOf(HarnessError);
+    return (e as HarnessError).code;
+  }
+  throw new Error("expected throw");
+}
+
+describe("concurrent change of an MCP server", () => {
+  it("refuses the save when the entry changed on disk, and shows the new value", async () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    // Edit brave: name -> command -> env -> roles, which lands on confirm.
+    input.emitData("e");
+    input.emitData(K.enter);
+    input.emitData(K.enter);
+    input.emitData(K.enter);
+    input.emitData(K.enter);
+    // The entry changes on disk behind the app's back while the wizard is open.
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: EXTERNAL-CMD\n`);
+    input.emitData(K.enter); // confirm -> save
+    await waitFor(() => visible(output.chunks.join("")).includes("changed outside"));
+    const text = visible(output.chunks.join(""));
+    expect(text).toContain("The file was changed outside; nothing was written.");
+    // Nothing was written: the external command is still on disk.
+    expect(readFileSync(configFile(), "utf8")).toContain("EXTERNAL-CMD");
+    // The tab returned to its list and shows the reloaded value.
+    const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
+    expect(lastFrame).toContain("brave");
+    expect(lastFrame).toContain("EXTERNAL-CMD");
+    expect(lastFrame).not.toContain("Save server");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("a rename whose old entry changed on disk writes nothing at all", async () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    old:\n      command: npx\n`);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    // Edit old, rename it to new: name -> command -> env -> roles.
+    input.emitData("e");
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData("new");
+    input.emitData(K.enter); // name -> command
+    input.emitData(K.enter); // command -> env
+    input.emitData(K.enter); // env -> roles
+    // The old entry changes on disk behind the app's back while the wizard is open.
+    const external = `${BASE_CONFIG}helper:\n  mcpServers:\n    old:\n      command: EXTERNAL-CMD\n`;
+    writeConfig(external);
+    input.emitData(K.enter); // roles -> confirm
+    input.emitData(K.enter); // confirm -> save + remove
+    await waitFor(() => visible(output.chunks.join("")).includes("changed outside"));
+    // The pre-check caught the changed entry before the first write: the file is untouched.
+    expect(readFileSync(configFile(), "utf8")).toBe(external);
+    const text = visible(output.chunks.join(""));
+    expect(text).toContain("The file was changed outside; nothing was written.");
+    expect(text).not.toContain("Saved:");
+    // The tab is back on its list, showing the reloaded old entry.
+    const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
+    expect(lastFrame).not.toContain("Save server");
+    expect(lastFrame).toContain("EXTERNAL-CMD");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("a normal rename saves the new name and removes the old one", async () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    old:\n      command: npx\n`);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    input.emitData("e");
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData(K.backspace);
+    input.emitData("new");
+    input.emitData(K.enter); // name -> command
+    input.emitData(K.enter); // command -> env
+    input.emitData(K.enter); // env -> roles
+    input.emitData(K.enter); // roles -> confirm
+    input.emitData(K.enter); // confirm -> save + remove + reload
+    await waitFor(() => {
+      const parsed = parseYaml(readFileSync(configFile(), "utf8"));
+      return parsed?.helper?.mcpServers?.new !== undefined && parsed?.helper?.mcpServers?.old === undefined;
+    });
+    const parsed = parseYaml(readFileSync(configFile(), "utf8"));
+    expect(parsed.helper.mcpServers.new).toEqual({ command: "npx" });
+    expect(parsed.helper.mcpServers.old).toBeUndefined();
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("upsertServer/removeServer/setServerRoles check expect and throw CHANGED inside the lock", () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    const loaded = { command: "npx" };
+    // The expect matches what is on disk: the save lands.
+    upsertServer(repo, "brave", { command: "npx", args: ["-y", "x"] }, { replace: true, expect: { value: loaded } });
+    expect(listServers(repo).find((s) => s.name === "brave")!.entry).toEqual({ command: "npx", args: ["-y", "x"] });
+    // The expect differs from disk: CHANGED, and nothing is written.
+    expect(errorCodes(() => upsertServer(repo, "brave", { command: "other" }, { replace: true, expect: { value: loaded } }))).toBe("CHANGED");
+    expect(errorCodes(() => removeServer(repo, "brave", { value: { command: "wrong" } }))).toBe("CHANGED");
+    expect(errorCodes(() => setServerRoles(repo, "brave", ["coder"], { value: { command: "wrong" } }))).toBe("CHANGED");
+    // Absent expected but present on disk: CHANGED.
+    expect(errorCodes(() => upsertServer(repo, "brave", { command: "npx" }, { replace: true, expect: { value: undefined } }))).toBe("CHANGED");
+    // Callers that pass no expect behave exactly as before.
+    upsertServer(repo, "plain", { command: "npx" });
+    expect(listServers(repo).map((s) => s.name)).toContain("plain");
+    // The refusals left the entry untouched.
+    expect(listServers(repo).find((s) => s.name === "brave")!.entry).toEqual({ command: "npx", args: ["-y", "x"] });
+    // Absent expected and absent on disk: the add lands.
+    upsertServer(repo, "fresh", { command: "npx" }, { expect: { value: undefined } });
+    expect(listServers(repo).map((s) => s.name)).toContain("fresh");
+  });
+
+  it("the settings app passes the loaded raw entry as expect for MCP server effects", () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    const data = loadSettingsData({ cwd: repo, env: process.env });
+    const ctx: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return data.rawRepo;
+      },
+    };
+    // The entry changed on disk after the load: the save refuses, nothing is written.
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: EXTERNAL-CMD\n`);
+    expect(
+      errorCodes(() =>
+        runEffectSync(
+          { type: "mcp", effect: { type: "save", name: "brave", entry: { command: "npx", args: ["-y", "z"] }, replace: true } },
+          ctx,
+        ),
+      ),
+    ).toBe("CHANGED");
+    expect(readFileSync(configFile(), "utf8")).toContain("EXTERNAL-CMD");
+    // A load that matches the disk saves, and the next load removes the entry.
+    const data2 = loadSettingsData({ cwd: repo, env: process.env });
+    const ctx2: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return data2.rawRepo;
+      },
+    };
+    expect(runEffectSync({ type: "mcp", effect: { type: "save", name: "brave", entry: { command: "npx", args: ["-y", "z"] }, replace: true } }, ctx2)).toBe(
+      "Saved MCP server 'brave'",
+    );
+    expect(listServers(repo).find((s) => s.name === "brave")!.entry.args).toEqual(["-y", "z"]);
+    const data3 = loadSettingsData({ cwd: repo, env: process.env });
+    const ctx3: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return data3.rawRepo;
+      },
+    };
+    runEffectSync({ type: "mcp", effect: { type: "remove", name: "brave" } }, ctx3);
+    expect(listServers(repo)).toEqual([]);
+  });
+
+  it("save followed by roles for the same server in one list works", () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    const loaded = loadSettingsData({ cwd: repo, env: process.env });
+    const written = new Set<string>();
+    // The app reloads the data between effects; this holder mirrors that.
+    let raw = loaded.rawRepo;
+    const ctx: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return raw;
+      },
+      serverSnapshot: loaded.rawRepo,
+      get serversWritten(): ReadonlySet<string> {
+        return written;
+      },
+    };
+    // The save expects the snapshot entry; it lands.
+    expect(
+      runEffectSync(
+        { type: "mcp", effect: { type: "save", name: "brave", entry: { command: "npx", args: ["-y", "z"] }, replace: true } },
+        ctx,
+      ),
+    ).toBe("Saved MCP server 'brave'");
+    written.add("brave");
+    raw = loadSettingsData({ cwd: repo, env: process.env }).rawRepo; // the reload between effects
+    // The roles change expects the reloaded entry (the list's own write), not the stale snapshot.
+    expect(runEffectSync({ type: "mcp", effect: { type: "setRoles", name: "brave", roles: ["coder"] } }, ctx)).toBe(
+      "Updated roles for brave",
+    );
+    const entry = listServers(repo).find((s) => s.name === "brave")!.entry;
+    expect(entry.args).toEqual(["-y", "z"]);
+    expect(entry.roles).toEqual(["coder"]);
+    // Without the list's own write tracked, the roles change would fail as changed on the
+    // snapshot the save already replaced.
+    const stale: EffectContext = {
+      ...effectCtx(repo),
+      get rawRepo(): unknown {
+        return loaded.rawRepo;
+      },
+      serverSnapshot: loaded.rawRepo,
+    };
+    expect(errorCodes(() => runEffectSync({ type: "mcp", effect: { type: "setRoles", name: "brave", roles: ["coder"] } }, stale))).toBe("CHANGED");
+  });
+});
+
+describe("a blocked repo tab recovers", () => {
+  it("shows the tab as soon as the file is valid: the next key press reloads", async () => {
+    writeConfig("maxParallel: 3\nroles: [unclosed\n");
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    expect(lastFrame(output).includes("Invalid config")).toBe(true);
+    // Fix the file in another terminal; the next key press reloads and the tab works.
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    input.emitData("a"); // the MCP tab is usable again: the add wizard opens
+    await sleep(20);
+    const text = lastFrame(output);
+    expect(text.includes("Invalid config")).toBe(false);
+    expect(text).toContain("Choose a preset");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("reloads about every 2 s while blocked, with no key press", async () => {
+    writeConfig("maxParallel: 3\nroles: [unclosed\n");
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "roles", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    expect(lastFrame(output).includes("Invalid config")).toBe(true);
+    // Fix the file; without any key press the tick reload shows the tab within a couple of seconds.
+    writeConfig(BASE_CONFIG);
+    await waitFor(() => !lastFrame(output).includes("Invalid config"), 6000);
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  }, 10000);
+
+  it("does not poll while nothing is blocked", async () => {
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    expect(visible(output.chunks.join("")).includes("brave")).toBe(true);
+    // Add a server on disk: nothing is blocked, so nothing reloads and the list stays.
+    writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n    ghost:\n      command: npx\n`);
+    await sleep(2300);
+    expect(visible(output.chunks.join("")).includes("ghost")).toBe(false);
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("picks up `harness init` outside a harness repo: the tick reload shows the tab", async () => {
+    // The repo has no .harness/config.yaml: the repo tabs show the init screen, blocked.
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "roles", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    expect(lastFrame(output).includes("harness init")).toBe(true);
+    // Another terminal runs `harness init`: the config file appears.
+    mkdirSync(join(repo, ".harness"), { recursive: true });
+    writeConfig(BASE_CONFIG);
+    await waitFor(() => !lastFrame(output).includes("harness init"), 6000);
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  }, 10000);
+});
+
+describe("setMode completion after quit", () => {
+  it("does nothing when the user quit before the completion ran", async () => {
+    const statuses: [string, string][] = [];
+    let reloads = 0;
+    const ctx: EffectContext = {
+      cwd: repo,
+      repoRoot: repo,
+      env: process.env,
+      deliver: () => undefined,
+      cancel: () => undefined,
+      trackAbort: () => undefined,
+      requestQuit: () => undefined,
+      isQuitting: () => true, // the user quit while modeCmd was running
+      setStatus: (kind, text) => { statuses.push([kind, text]); },
+      reload: () => { reloads++; },
+      startProbe: () => undefined,
+    };
+    runEffectSync({ type: "setMode", mode: "autonomous" }, ctx);
+    await waitFor(() => getMode(repo) === "autonomous"); // modeCmd finished
+    await sleep(50); // let the completion handler run
+    expect(statuses).toEqual([]);
+    expect(reloads).toBe(0);
+  });
+});
+
+describe("probe abort", () => {
+  it("probeServer ends the child process and settles when the signal aborts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "th-probe-abort-"));
+    dirs.push(dir);
+    const marker = join(dir, "gone");
+    const script = writeHangScript(dir, marker);
+    const ctrl = new AbortController();
+    const started = Date.now();
+    const pending = probeServer({ command: process.execPath, args: [script] }, process.env, { signal: ctrl.signal });
+    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    ctrl.abort();
+    const result = await pending;
+    const elapsed = Date.now() - started;
+    expect(result.ok).toBe(false);
+    // Without the signal support the probe would run to its 60 s timeout.
+    expect(elapsed).toBeLessThan(5000);
+    // The child process died (its SIGTERM handler wrote the marker), not just the probe returned.
+    await waitFor(() => existsSync(marker), 3000);
+  }, 10000);
+
+  it("quitting ends a running probe: the child process dies with the app", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "th-probe-quit-"));
+    dirs.push(dir);
+    const marker = join(dir, "gone");
+    const script = writeHangScript(dir, marker);
+    writeConfig(
+      `roles:
+  coder: { profile: p }
+profiles:
+  p: { backend: anthropic, model: m }
+helper:
+  mcpServers:
+    hang:
+      command: ${JSON.stringify(process.execPath)}
+      args: ${JSON.stringify([script])}
+`,
+    );
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    input.emitData("t"); // the probe starts and never completes
+    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    input.emitData(K.ctrlC); // quit
+    await promise;
+    active.pop();
+    // The child was terminated with the app, not left alive until the probe timeout.
+    await waitFor(() => existsSync(marker), 3000);
+  }, 10000);
+
+  it("leaving the test screen ends the running probe", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "th-probe-leave-"));
+    dirs.push(dir);
+    const marker = join(dir, "gone");
+    const script = writeHangScript(dir, marker);
+    writeConfig(
+      `roles:
+  coder: { profile: p }
+profiles:
+  p: { backend: anthropic, model: m }
+helper:
+  mcpServers:
+    hang:
+      command: ${JSON.stringify(process.execPath)}
+      args: ${JSON.stringify([script])}
+`,
+    );
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "mcp", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    input.emitData("t"); // the probe starts and never completes
+    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    input.emitData(K.escape); // leave the running test screen
+    await waitFor(() => existsSync(marker), 3000);
+    const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
+    expect(lastFrame).not.toContain("Testing hang");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  }, 10000);
+});
+
+describe("the render-fallback line", () => {
+  it("is cleaned of control characters and cut to the width", () => {
+    expect(renderErrorText("boom\u0007\u001b[31mtext", 40)).toBe("boomtext");
+    expect(renderErrorText("x".repeat(50), 10)).toBe(`${"x".repeat(9)}…`);
+    expect(renderErrorText("anything", 1)).toBe("…");
   });
 });
