@@ -1,4 +1,4 @@
-import { displayWidth, truncate } from "../text.js";
+import { displayWidth, splitChars, truncate } from "../text.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
 
@@ -78,6 +78,42 @@ export function maskedLine(label: string, text: string, width: number): Line {
   const room = Math.max(0, width - displayWidth(safe) - 1);
   const bullets = Math.min(count, MAX_MASKED_BULLETS, room);
   return [span(safe, "dim"), span("•".repeat(bullets))];
+}
+
+/** The end of `s` within `max` display columns, prefixed with "…" when anything is cut off the front. */
+function tailWithin(s: string, max: number): string {
+  if (max <= 0) return "";
+  if (displayWidth(s) <= max) return s;
+  if (max === 1) return "…";
+  let out = "";
+  let w = 0;
+  const chars = splitChars(s);
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const ch = chars[i]!;
+    const cw = displayWidth(ch);
+    if (w + cw > max - 1) break; // reserve one column for the leading "…"
+    out = ch + out;
+    w += cw;
+  }
+  return "…" + out;
+}
+
+/**
+ * A label and a value on one line: the label dimmed, then the text. When they do not fit, the END
+ * of the text is shown with a leading "…" — the end is where typing happens — and the line is never
+ * wider than `width`. Both texts pass through `safeText`.
+ */
+export function textLine(label: string, text: string, width: number): Line {
+  const safeLabel = safeText(label);
+  const safeValue = safeText(text);
+  if (safeLabel === "") return [span(tailWithin(safeValue, Math.max(1, width)))];
+  const lw = displayWidth(safeLabel);
+  if (lw + 1 + displayWidth(safeValue) <= width) {
+    return [span(safeLabel, "dim"), span(" "), span(safeValue)];
+  }
+  const avail = width - lw - 1; // one column reserved for the space after the label
+  if (avail <= 0) return [span(safeLabel, "dim")];
+  return [span(safeLabel, "dim"), span(" "), span(tailWithin(safeValue, avail))];
 }
 
 // ---------------------------------------------------------------------------

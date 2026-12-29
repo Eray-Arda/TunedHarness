@@ -10,6 +10,7 @@ import {
   pickItems,
   pickReduce,
   pickView,
+  textLine,
   type TextField,
 } from "../src/settings/fields.js";
 import { displayWidth } from "../src/text.js";
@@ -224,5 +225,40 @@ describe("check list", () => {
     const text = lines.map((l) => renderLine(l, 20, false)).join("\n");
     expect(text).not.toContain("\u0007");
     expect(text).toContain("[ ] ab");
+  });
+});
+
+describe("textLine", () => {
+  const text = (line: ReturnType<typeof textLine>): string => line.map((s) => s.text).join("");
+
+  it("shows the label dimmed and the whole text when both fit", () => {
+    const line = textLine("time limit", "45", 40);
+    expect(text(line)).toBe("time limit 45");
+    expect(line[0]!.style).toBe("dim"); // the label is dimmed
+  });
+
+  it("passes the label and text through safeText", () => {
+    const line = textLine("ti\u0007me", "va\u0007lue", 40);
+    expect(text(line)).not.toContain("\u0007");
+    expect(text(line)).toContain("time");
+    expect(text(line)).toContain("value");
+  });
+
+  it("shows the END of a text that does not fit, with a leading ellipsis", () => {
+    const line = textLine("cmd", "aaaaaaaaaaaaaaaaaaaaZZZZ", 12);
+    expect(displayWidth(text(line))).toBeLessThanOrEqual(12);
+    expect(text(line)).toContain("…");
+    expect(text(line).endsWith("ZZZZ")).toBe(true); // the end, where typing happens, is kept
+    expect(text(line)).not.toContain("aaaa"); // the front is cut off
+  });
+
+  it("never renders wider than the width, counting wide characters", () => {
+    const line = textLine("label", "中中中中中中", 8);
+    expect(displayWidth(text(line))).toBeLessThanOrEqual(8);
+  });
+
+  it("shows just the text when there is no label", () => {
+    const line = textLine("", "abc", 40);
+    expect(text(line)).toBe("abc");
   });
 });

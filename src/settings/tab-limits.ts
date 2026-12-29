@@ -1,8 +1,8 @@
 import { configSchema } from "../config.js";
-import { displayWidth, wrap } from "../text.js";
+import { displayWidth, padRight, wrap } from "../text.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
-import { checkReduce, checkView, editText, type TextField } from "./fields.js";
+import { checkReduce, checkView, editText, textLine, type TextField } from "./fields.js";
 import type { ConfigEdit, Effect, Mode, SettingsData, Tab } from "./types.js";
 
 /**
@@ -54,8 +54,8 @@ export const limitsRows: LimitsRow[] = [
   { group: "Mode", label: "mode", path: [], kind: "mode" },
 ];
 
-/** The `notify.on` choices: the config schema's enum values. */
-const NOTIFY_EVENTS = ["done", "failed", "stalled"] as const;
+/** The `notify.on` choices: the config schema's enum values. A test checks these match the schema. */
+export const NOTIFY_EVENTS = ["done", "failed", "stalled"] as const;
 
 /** One open edit form: a text field (int/number/text/list) or a checkbox list (events). */
 export interface LimitsForm {
@@ -162,17 +162,71 @@ function validateCandidate(raw: unknown, path: string[], value: unknown): string
   return issues[0]?.message ?? "Invalid value";
 }
 
-/** The text a field opens with: the raw value when set, else the effective (default) value. */
+/**
+ * The text a field opens with: the raw value when the key is set, else empty. An unset key opens
+ * empty (not with its default) so pressing enter without typing never writes the default into the
+ * file; the hint under the field says what emptying does.
+ */
 function prefillText(row: LimitsRow, data: SettingsData): string {
   const raw = valueAtPath(data.rawRepo, row.path);
-  const use = raw !== undefined ? raw : valueAtPath(data.config, row.path);
-  if (use === undefined) return "";
-  if (Array.isArray(use)) return use.map(String).join(", ");
-  return String(use);
+  if (raw === undefined) return "";
+  if (Array.isArray(raw)) return raw.map(String).join(", ");
+  return String(raw);
 }
 
 function isSectionCommand(row: LimitsRow): boolean {
   return (row.path[0] === "verify" || row.path[0] === "notify") && row.path[1] === "command";
+}
+
+/** The group's name in the singular, for the section questions ("Checks" -> "check"). */
+function sectionName(group: string): string {
+  return group.toLowerCase().replace(/s$/, "");
+}
+
+/** True when `a` and `b` are the same value: arrays compare as sets, primitives with ===. */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const sa = a.map(String).sort();
+    const sb = b.map(String).sort();
+    return sa.length === sb.length && sa.every((v, i) => v === sb[i]);
+  }
+  return a === b;
+}
+
+/**
+ * The value a row takes when its key is absent: the schema's default. For a verify/notify row the
+ * probe carries that section's (required) command so the section parses; required command keys have
+ * no default and are handled by callers before this matters.
+ */
+function rowDefault(row: LimitsRow): unknown {
+  const section = row.path[0];
+  const probe = section === "verify" || section === "notify" ? { [section]: { command: "probe" } } : {};
+  return valueAtPath(configSchema.parse(probe), row.path);
+}
+
+/** Format a default value for the "Empty = default (...)" hint, with the row's unit. */
+function formatDefault(row: LimitsRow, def: unknown): string {
+  if (row.kind === "list") {
+    const items = Array.isArray(def) ? def : [];
+    return items.length === 0 ? "none" : items.map(String).join(", ");
+  }
+  if (row.kind === "text") return String(def);
+  const num = String(Number(def));
+  return row.unit !== undefined ? `${num} ${row.unit}` : num;
+}
+
+/**
+ * What emptying the field does, shown under it: the default the key returns to, or that the key is
+ * removed. Undefined for rows with no field (bool, events, mode).
+ */
+function emptyHint(row: LimitsRow): string | undefined {
+  if (row.kind === "bool" || row.kind === "events" || row.kind === "mode") return undefined;
+  if (isSectionCommand(row)) return "Empty = remove the section";
+  const def = rowDefault(row);
+  if (def !== undefined && !(Array.isArray(def) && def.length === 0)) {
+    return `Empty = default (${formatDefault(row, def)})`;
+  }
+  return `Empty = ${row.unsetText ?? "none"}`;
 }
 
 /** True when the verify/notify section exists (its command is set). */
@@ -196,8 +250,8 @@ function rowValueText(row: LimitsRow, data: SettingsData): string {
   }
   if (row.kind === "list" || row.kind === "events") {
     const items = Array.isArray(effective) ? (effective as unknown[]) : [];
-    if (items.length === 0) return "none";
-    return items.map(String).join(", ");
+    const text = items.length === 0 ? "none" : items.map(String).join(", ");
+    return isSet ? text : `${text} (default)`;
   }
   if (row.kind === "text") {
     if (effective === undefined) return "none";
@@ -274,16 +328,20 @@ function openModeQuestion(state: LimitsState, rowIndex: number, data: SettingsDa
   return { ...state, question, notice: undefined, draft: undefined };
 }
 
-function openDeleteQuestion(state: LimitsState, rowIndex: number, row: LimitsRow): LimitsState {
+function openDeleteQuestion(state: LimitsState, rowIndex: number, row: LimitsRow, data: SettingsData): LimitsState {
   const section = row.path[0]!;
+  // Name what actually goes: the group's other rows that are set in the file.
   const gone = limitsRows
-    .filter((r) => r.path[0] === section && r.path[1] !== "command")
+    .filter((r) => r.path[0] === section && r.path[1] !== "command" && valueAtPath(data.rawRepo, r.path) !== undefined)
     .map((r) => r.label);
+  const detail = gone.length > 0
+    ? `This also removes: ${gone.join(", ")}.`
+    : "This removes the command.";
   const question: LimitsQuestion = {
     rowIndex,
     kind: "deleteSection",
-    title: `Remove the ${section} section?`,
-    detail: `This removes the whole ${section} section, including ${gone.join(", ")}.`,
+    title: `Remove the ${sectionName(row.group)} command?`,
+    detail,
     section: [section],
   };
   return { ...state, question, notice: undefined, form: undefined, draft: undefined };
@@ -301,7 +359,7 @@ function toggleBool(state: LimitsState, row: LimitsRow, data: SettingsData): { s
   const edit: ConfigEdit = { path: row.path, value: next, expect: { value: valueAtPath(data.rawRepo, row.path) } };
   return {
     state: { ...state, notice: undefined },
-    effects: [{ type: "edit", target: "repo", edits: [edit], done: `Saved ${row.label}` }],
+    effects: [{ type: "edit", target: "repo", edits: [edit], done: `Saved ${row.group}: ${row.label}` }],
   };
 }
 
@@ -312,15 +370,17 @@ function submitField(
   data: SettingsData,
 ): { state: LimitsState; effects: Effect[] } {
   const text = form.field.text.trim();
+  const rawValue = valueAtPath(data.rawRepo, row.path);
   if (text === "") {
     // An emptied field deletes the key; a section command asks first and removes the whole section.
-    if (isSectionCommand(row)) return openDeleteQuestion(state, form.rowIndex, row);
+    if (isSectionCommand(row)) return { state: openDeleteQuestion(state, form.rowIndex, row, data), effects: [] };
+    if (rawValue === undefined) return { state: { ...state, form: undefined }, effects: [] }; // already absent
     const error = validateCandidate(data.rawRepo, row.path, undefined);
     if (error !== undefined) return { state: { ...state, form: { ...form, error } }, effects: [] };
-    const edit: ConfigEdit = { path: row.path, value: undefined, expect: { value: valueAtPath(data.rawRepo, row.path) } };
+    const edit: ConfigEdit = { path: row.path, value: undefined, expect: { value: rawValue } };
     return {
       state: { ...state, form: undefined, draft: { rowIndex: form.rowIndex, form } },
-      effects: [{ type: "edit", target: "repo", edits: [edit], done: `Removed ${row.label}` }],
+      effects: [{ type: "edit", target: "repo", edits: [edit], done: `Removed ${row.group}: ${row.label}` }],
     };
   }
   let value: unknown;
@@ -338,12 +398,14 @@ function submitField(
   } else {
     return { state, effects: [] };
   }
+  // Nothing changed (same value as in the file): close the form, emit nothing.
+  if (sameValue(value, rawValue)) return { state: { ...state, form: undefined }, effects: [] };
   const error = validateCandidate(data.rawRepo, row.path, value);
   if (error !== undefined) return { state: { ...state, form: { ...form, error } }, effects: [] };
-  const edit: ConfigEdit = { path: row.path, value, expect: { value: valueAtPath(data.rawRepo, row.path) } };
+  const edit: ConfigEdit = { path: row.path, value, expect: { value: rawValue } };
   return {
     state: { ...state, form: undefined, draft: { rowIndex: form.rowIndex, form } },
-    effects: [{ type: "edit", target: "repo", edits: [edit], done: `Saved ${row.label}` }],
+    effects: [{ type: "edit", target: "repo", edits: [edit], done: `Saved ${row.group}: ${row.label}` }],
   };
 }
 
@@ -354,12 +416,16 @@ function submitChecks(
   data: SettingsData,
 ): { state: LimitsState; effects: Effect[] } {
   const value = NOTIFY_EVENTS.filter((event) => form.ticked.includes(event));
+  const rawValue = valueAtPath(data.rawRepo, row.path);
+  // Nothing changed (the ticked events are what the config already has, including when they come
+  // from the default): close the form, emit nothing.
+  if (sameValue(value, valueAtPath(data.config, row.path))) return { state: { ...state, form: undefined }, effects: [] };
   const error = validateCandidate(data.rawRepo, row.path, value);
   if (error !== undefined) return { state: { ...state, form: { ...form, error } }, effects: [] };
-  const edit: ConfigEdit = { path: row.path, value, expect: { value: valueAtPath(data.rawRepo, row.path) } };
+  const edit: ConfigEdit = { path: row.path, value, expect: { value: rawValue } };
   return {
     state: { ...state, form: undefined, draft: { rowIndex: form.rowIndex, form } },
-    effects: [{ type: "edit", target: "repo", edits: [edit], done: `Saved ${row.label}` }],
+    effects: [{ type: "edit", target: "repo", edits: [edit], done: `Saved ${row.group}: ${row.label}` }],
   };
 }
 
@@ -443,6 +509,8 @@ function reduceQuestion(state: LimitsState, key: Key, data: SettingsData): { sta
     if (question.kind === "deleteSection" && question.section !== undefined) {
       const error = validateCandidate(data.rawRepo, question.section, undefined);
       if (error !== undefined) return { state: { ...state, question: undefined, notice: error }, effects: [] };
+      const section = question.section[0]!;
+      const group = limitsRows.find((r) => r.path[0] === section)?.group ?? section;
       const edit: ConfigEdit = {
         path: question.section,
         value: undefined,
@@ -450,7 +518,7 @@ function reduceQuestion(state: LimitsState, key: Key, data: SettingsData): { sta
       };
       return {
         state: { ...state, question: undefined },
-        effects: [{ type: "edit", target: "repo", edits: [edit], done: `Removed ${question.section[0]}` }],
+        effects: [{ type: "edit", target: "repo", edits: [edit], done: `Removed the ${sectionName(group)} command` }],
       };
     }
     return { state: { ...state, question: undefined }, effects: [] };
@@ -497,6 +565,7 @@ function viewList(state: LimitsState, data: SettingsData, width: number, height:
     start = Math.max(0, Math.min(cursorEntry - Math.floor(budget / 2), entries.length - budget));
   }
   const shown = entries.slice(start, start + budget);
+  const maxLabel = Math.max(...limitsRows.map((r) => displayWidth(r.label)));
   for (const entry of shown) {
     if (entry.kind === "heading") {
       lines.push([span(safeText(entry.name ?? ""), "bold")]);
@@ -509,12 +578,16 @@ function viewList(state: LimitsState, data: SettingsData, width: number, height:
     let value = safeText(rowValueText(row, data));
     if (row.unsandboxed === true) {
       const suffix = "  runs outside the sandbox";
-      const total = displayWidth(marker) + displayWidth(label) + 2 + displayWidth(value) + displayWidth(suffix);
-      if (total <= width) value += suffix;
+      const withSuffix = 2 + displayWidth(marker) + maxLabel + 2 + displayWidth(value) + displayWidth(suffix);
+      if (withSuffix <= width) value += suffix;
     }
+    // Align values by padding labels to the widest label; fall back to two spaces when that does
+    // not fit a narrow terminal. Rows are indented under their heading.
+    const aligned = 2 + displayWidth(marker) + maxLabel + 2 + displayWidth(value) <= width;
     lines.push([
+      span("  "),
       span(marker, focused ? "accent" : undefined),
-      span(label, focused ? "bold" : undefined),
+      span(aligned ? padRight(label, maxLabel) : label, focused ? "bold" : undefined),
       span("  "),
       span(value, focused ? undefined : "dim"),
     ]);
@@ -524,12 +597,15 @@ function viewList(state: LimitsState, data: SettingsData, width: number, height:
 
 function viewForm(form: LimitsForm, width: number, height: number): Line[] {
   const row = limitsRows[form.rowIndex]!;
-  const lines: Line[] = [[span(`Edit ${row.label}`, "bold")]];
+  const lines: Line[] = [[span(`${row.group}: ${row.label}`, "bold")]];
   if (row.unsandboxed === true) lines.push([span("runs outside the sandbox", "dim")]);
   if (form.kind === "checks") {
     lines.push(...checkView(form.ticked, form.checkCursor, [...NOTIFY_EVENTS], width));
   } else {
-    lines.push([span("> ", "accent"), span(safeText(form.field.text))]);
+    // textLine shows the END of a long field (where typing happens), never wider than the screen.
+    lines.push(textLine(row.label, form.field.text, width));
+    const hint = emptyHint(row);
+    if (hint !== undefined) lines.push([span(safeText(hint), "dim")]);
   }
   if (form.error !== undefined) lines.push([span(safeText(form.error), "err")]);
   if (form.note !== undefined) lines.push([span(safeText(form.note), "dim")]);
@@ -590,17 +666,23 @@ export const limitsTab: Tab<LimitsState> = {
         : ["enter save  esc back"];
     }
     if (state.question !== undefined) return ["y yes  n no  esc back"];
-    return [
-      "enter edit  space toggle  up/down move  tab next tab  esc quit",
-      "enter edit  up/down move",
-      "enter edit",
-    ];
+    // "space toggle" only when the selected row is a yes/no row; "tab next tab" sits in the second
+    // longest hint.
+    const row = limitsRows[state.cursor];
+    const action = row !== undefined && row.kind === "bool"
+      ? "enter edit  space toggle  up/down move  esc quit"
+      : "enter edit  up/down move  esc quit";
+    return [action, "up/down move  tab next tab", "enter edit"];
   },
 
-  /** A failed effect reopens the submitted form with the typed text and the message. */
-  failed(state: LimitsState, message: string, _data: SettingsData): LimitsState {
+  /**
+   * A failed effect reopens the submitted form with the typed text. The message is not put into the
+   * form: the shell already shows it in red above the footer, so showing it here too would duplicate
+   * it. `form.error` stays for the tab's own validation messages.
+   */
+  failed(state: LimitsState, _message: string, _data: SettingsData): LimitsState {
     if (state.draft !== undefined) {
-      return { ...state, form: { ...state.draft.form, error: message }, question: undefined };
+      return { ...state, form: { ...state.draft.form }, question: undefined };
     }
     return { ...state, form: undefined, question: undefined };
   },

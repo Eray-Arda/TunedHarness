@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configSchema, type HarnessConfig } from "../src/config.js";
-import { limitsRows, limitsTab, type LimitsState } from "../src/settings/tab-limits.js";
+import { limitsRows, limitsTab, NOTIFY_EVENTS, type LimitsState } from "../src/settings/tab-limits.js";
 import { runSettings } from "../src/settings/app.js";
 import type { Effect, SettingsData } from "../src/settings/types.js";
 import type { Line } from "../src/watch-format.js";
@@ -121,6 +121,36 @@ function leafPaths(schema: unknown): string[][] {
   return [[]];
 }
 
+/** The element schema of an array, however this zod build stores it. */
+function arrayElementOf(schema: unknown): unknown {
+  const s = schema as Record<string, unknown>;
+  const def = s._def as Record<string, unknown> | undefined;
+  if (typeof s.element === "object" && s.element !== null) return s.element;
+  if (def && typeof def.type === "object" && def.type !== null) return def.type;
+  if (def && typeof def.elements === "object" && def.elements !== null) return def.elements;
+  if (typeof s.type === "object" && s.type !== null) return s.type;
+  return undefined;
+}
+
+/** The values of an enum schema, however this zod build stores them. */
+function enumValuesOf(schema: unknown): string[] {
+  const s = schema as Record<string, unknown>;
+  if (Array.isArray(s.options)) return (s.options as unknown[]).map(String);
+  const def = s._def as Record<string, unknown> | undefined;
+  if (def && typeof def.values === "object" && def.values !== null) {
+    return Object.values(def.values as Record<string, unknown>).map(String);
+  }
+  if (def && Array.isArray(def.enum)) return (def.enum as unknown[]).map(String);
+  return [];
+}
+
+/** The `notify.on` enum values, read straight from the config schema. */
+function schemaNotifyOnValues(): string[] {
+  const notifyObj = getInner(getShape(configSchema)?.notify); // optional -> object
+  const onSchema = getShape(notifyObj)?.on; // the array
+  return enumValuesOf(arrayElementOf(onSchema));
+}
+
 describe("coverage", () => {
   it("covers every scalar key of the config schema outside roles, profiles and mcpServers", () => {
     const excluded = new Set(["roles", "profiles", "helper.mcpServers"]);
@@ -139,6 +169,13 @@ describe("coverage", () => {
     expect(limitsRows[limitsRows.length - 1]!.kind).toBe("mode");
     const unsandboxed = limitsRows.filter((r) => r.unsandboxed === true).map((r) => r.path.join("."));
     expect(unsandboxed).toEqual(["notify.command", "worktree.teardown"]);
+  });
+
+  it("NOTIFY_EVENTS equals the notify.on enum in the config schema", () => {
+    const schemaValues = schemaNotifyOnValues();
+    // The walker found the enum; if it did not, this fails loudly rather than passing vacuously.
+    expect(schemaValues.length).toBeGreaterThan(0);
+    expect([...NOTIFY_EVENTS]).toEqual(schemaValues);
   });
 });
 
@@ -166,6 +203,15 @@ describe("the limits list", () => {
     const text = viewText(limitsTab.init(data), data, 100, 40);
     expect(text).toContain("no cap"); // maxTurns
     expect(text).toContain("none"); // budget cap, setup, teardown, days to keep, empty lists
+  });
+
+  it("marks lists and events that come from a default", () => {
+    // notify.on is unset, so the events come from the schema default (all three).
+    const data = makeData({ notify: { command: "echo hi" } });
+    const text = viewText(limitsTab.init(data), data, 100, 40);
+    expect(text).toContain("done, failed, stalled (default)");
+    // allowed domains is unset and its default is the empty list.
+    expect(text).toContain("none (default)");
   });
 
   it("says 'set a command first' for other verify and notify rows without a command", () => {
@@ -225,7 +271,7 @@ describe("editing a field", () => {
     expect(edit.edits[0]!.path).toEqual(["helper", "timeoutMinutes"]);
     expect(edit.edits[0]!.value).toBe(60);
     expect(edit.edits[0]!.expect).toEqual({ value: 45 }); // the raw value the user was looking at
-    expect(edit.done).toBe("Saved time limit");
+    expect(edit.done).toBe("Saved Helpers: time limit"); // group disambiguates the three "time limit" rows
     expect(r.state.form).toBeUndefined(); // the field closes on save
   });
 
@@ -242,7 +288,46 @@ describe("editing a field", () => {
     expect(edit.edits[0]!.path).toEqual(["helper", "timeoutMinutes"]);
     expect(edit.edits[0]!.value).toBeUndefined(); // deleting the key
     expect(edit.edits[0]!.expect).toEqual({ value: 45 });
-    expect(edit.done).toBe("Removed time limit");
+    expect(edit.done).toBe("Removed Helpers: time limit");
+  });
+
+  it("an unset field opens empty, so enter without typing writes nothing", () => {
+    // maxParallel is unset (its default is 3): the field must open empty, not "3".
+    const data = makeData({ helper: { timeoutMinutes: 45 } });
+    const opened = openRow(ROW.maxParallel, data);
+    expect(opened.state.form?.field.text).toBe("");
+    const r = limitsTab.reduce(opened.state, enter, data);
+    expect(r.effects).toEqual([]); // nothing emitted: the default is not written into the file
+    expect(r.state.form).toBeUndefined(); // the field closes
+  });
+
+  it("enter with the value already in the file closes the form and emits nothing", () => {
+    const data = makeData({ helper: { timeoutMinutes: 45 } });
+    const opened = openRow(ROW.timeoutMinutes, data);
+    expect(opened.state.form?.field.text).toBe("45"); // set, so it prefills
+    const r = limitsTab.reduce(opened.state, enter, data); // unchanged
+    expect(r.effects).toEqual([]);
+    expect(r.state.form).toBeUndefined();
+  });
+
+  it("emptying a field whose key is already absent emits nothing", () => {
+    // maxTurns is unset: the field opens empty and emptying it is a no-op.
+    const data = makeData({});
+    const opened = openRow(ROW.maxTurns, data);
+    expect(opened.state.form?.field.text).toBe("");
+    const r = limitsTab.reduce(opened.state, enter, data);
+    expect(r.effects).toEqual([]);
+    expect(r.state.form).toBeUndefined();
+  });
+
+  it("shows what emptying does under the field, for set and unset keys alike", () => {
+    // timeoutMinutes is set to 45, but emptying it returns to the default 30.
+    const data = makeData({ helper: { timeoutMinutes: 45 } });
+    const opened = openRow(ROW.timeoutMinutes, data);
+    expect(viewText(opened.state, data, 100, 10)).toContain("Empty = default (30 minutes)");
+    // maxTurns has no default: emptying removes it.
+    const turns = openRow(ROW.maxTurns, data);
+    expect(viewText(turns.state, data, 100, 10)).toContain("Empty = no cap");
   });
 
   it("shows the schema's message for an invalid value and stays in the field", () => {
@@ -284,7 +369,7 @@ describe("editing a field", () => {
     expect(edit.edits[0]!.path).toEqual(["helper", "web"]);
     expect(edit.edits[0]!.value).toBe(false); // was on (default), now off
     expect(edit.edits[0]!.expect).toEqual({ value: undefined }); // web was not set in the file
-    expect(edit.done).toBe("Saved web access");
+    expect(edit.done).toBe("Saved Helpers: web access");
     // enter on a boolean toggles too.
     const state2 = moveTo(limitsTab.init(data), ROW.allowLocalBinding, data);
     const r2 = limitsTab.reduce(state2, enter, data);
@@ -358,7 +443,8 @@ describe("commands", () => {
   });
 
   it("emptying verify.command deletes the whole verify section, after a confirmation", () => {
-    const rawVerify = { command: "npm test", timeoutMinutes: 10 };
+    // All four other check rows are set, so the confirmation names every one of them.
+    const rawVerify = { command: "npm test", timeoutMinutes: 10, preMerge: true, postMerge: false, cache: true };
     const data = makeData({ verify: rawVerify });
     const opened = openRow(ROW.verifyCommand, data);
     let state = opened.state;
@@ -366,7 +452,9 @@ describe("commands", () => {
     const asked = limitsTab.reduce(state, enter, data);
     expect(asked.state.form).toBeUndefined();
     expect(asked.state.question?.kind).toBe("deleteSection");
-    expect(asked.state.question?.detail).toContain("verify");
+    // The question uses the group's name and lists only what is actually set in the file.
+    expect(asked.state.question?.title).toBe("Remove the check command?");
+    expect(asked.state.question?.detail).toBe("This also removes: time limit, before merge, after merge, cache.");
     expect(asked.effects).toEqual([]); // nothing written until confirmed
     const r = limitsTab.reduce(asked.state, ch("y"), data);
     expect(r.effects.length).toBe(1);
@@ -375,7 +463,7 @@ describe("commands", () => {
     expect(edit.edits[0]!.path).toEqual(["verify"]); // the whole section, not just the command
     expect(edit.edits[0]!.value).toBeUndefined();
     expect(edit.edits[0]!.expect).toEqual({ value: rawVerify });
-    expect(edit.done).toBe("Removed verify");
+    expect(edit.done).toBe("Removed the check command");
   });
 
   it("emptying notify.command asks the same for the notify section", () => {
@@ -386,12 +474,14 @@ describe("commands", () => {
     for (let i = 0; i < "echo hi".length; i++) state = press(state, backspace, data);
     const asked = limitsTab.reduce(state, enter, data);
     expect(asked.state.question?.kind).toBe("deleteSection");
-    expect(asked.state.question?.detail).toContain("notify");
+    expect(asked.state.question?.title).toBe("Remove the notification command?");
+    expect(asked.state.question?.detail).toBe("This also removes: events, time limit.");
     const r = limitsTab.reduce(asked.state, ch("y"), data);
     const edit = r.effects[0]!;
     if (edit.type !== "edit") throw new Error("expected an edit effect");
     expect(edit.edits[0]!.path).toEqual(["notify"]);
     expect(edit.edits[0]!.expect).toEqual({ value: rawNotify });
+    expect(edit.done).toBe("Removed the notification command");
   });
 
   it("a cancelled confirmation writes nothing", () => {
@@ -452,16 +542,17 @@ describe("busy, refresh and failed", () => {
     expect(limitsTab.busy(q.state)).toBe(true); // the confirmation is busy too
   });
 
-  it("failed reopens the submitted field with the typed text and the message", () => {
+  it("failed reopens the submitted field with the typed text, not the message", () => {
     const data = makeData({ helper: { timeoutMinutes: 45 } });
     const opened = openRow(ROW.timeoutMinutes, data);
     let state = press(opened.state, ch("9"), data); // "459"
     const r = limitsTab.reduce(state, enter, data); // submits 459
     expect(r.effects.length).toBe(1);
-    // The effect failed: the form reopens with the typed text and the message.
+    // The effect failed: the form reopens with the typed text. The message is not put into the
+    // form (the shell shows it in red above the footer), so form.error stays empty.
     const recovered = limitsTab.failed(r.state, "The file was changed outside; nothing was written.", data);
     expect(recovered.form?.field.text).toBe("459");
-    expect(recovered.form?.error).toBe("The file was changed outside; nothing was written.");
+    expect(recovered.form?.error).toBeUndefined();
     expect(limitsTab.busy(recovered)).toBe(true);
   });
 
