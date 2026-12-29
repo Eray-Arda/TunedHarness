@@ -45,6 +45,8 @@ export interface NativeLaunchInput {
   prompt: string;
   systemPrompt: string;
   env: NodeJS.ProcessEnv;
+  /** Resolved key for this profile's credential (saved store or environment). Sent only to the native route variable, never under the credential's own name. */
+  modelKey?: string;
   helper: HarnessConfig["helper"];
   readOnly?: boolean;
   gitCommonDir?: string;
@@ -171,7 +173,10 @@ function writePrivate(file: string, value: unknown): void {
 
 export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
   const credential = nativeCredentialName(input.profile);
-  if (credential && !input.env[credential]) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}.`);
+  // A saved key (modelKey) wins over the environment variable; it is sent only to the route
+  // variable below, never placed into the environment under the credential's own name.
+  const token = input.modelKey ?? (credential !== undefined ? input.env[credential] : undefined);
+  if (credential && !token) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}.`);
   const servers = serversForRole(input.helper, input.role);
   for (const [name, server] of Object.entries(servers)) {
     for (const key of server.env ?? []) {
@@ -229,7 +234,7 @@ export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
     env.HARNESS_WORKTREE = input.worktree;
     const route = nativeRoute(input.profile.backend);
     // A custom server without tokenEnv declares no credential; send the fixed placeholder instead.
-    env[route.tokenEnv] = credential ? input.env[credential]! : NO_KEY_TOKEN;
+    env[route.tokenEnv] = token ?? NO_KEY_TOKEN;
     const credentialNames = new Set([...(credential ? [credential] : []), route.tokenEnv, "OPENCODE_API_KEY", "DEEPSEEK_API_KEY"]);
     const serverRows: Record<string, unknown>[] = [];
     for (const [name, server] of Object.entries(servers)) {
