@@ -22,9 +22,25 @@ function updateUsage(message: MessageUsage, usage: Usage | undefined): void {
   message.output = Math.max(message.output, count(usage?.output_tokens));
 }
 
+/** Character-based estimate of the output tokens; the speed estimate builds on it alone. */
+function estimatedOutput(message: MessageUsage): number {
+  return Math.max(message.thinking, Math.ceil(message.thinkingChars / 4)) + Math.ceil(message.outputChars / 4);
+}
+
 function total(message: MessageUsage): number {
-  const estimated = Math.max(message.thinking, Math.ceil(message.thinkingChars / 4)) + Math.ceil(message.outputChars / 4);
-  return message.input + Math.max(message.output, estimated);
+  return message.input + Math.max(message.output, estimatedOutput(message));
+}
+
+function isEmpty(message: MessageUsage): boolean {
+  return message.input === 0 && message.output === 0 && message.thinking === 0 && message.thinkingChars === 0 && message.outputChars === 0;
+}
+
+interface SpeedBaseline {
+  message: MessageUsage;
+  tokens: number;
+  time: number;
+  rate: number | undefined;
+  corrected: boolean;
 }
 
 /** Incrementally consumes JSON events, including older streams without partial messages. */
@@ -34,6 +50,8 @@ export class WatchUsage {
   private streamingId: string | undefined;
   private modelTotal: number | undefined;
   private runUsage: number | undefined;
+  private speedBaseline: SpeedBaseline | undefined;
+  private estimatedSpeed: number | undefined;
 
   private message(id: string): MessageUsage {
     let message = this.messages.get(id);
@@ -53,6 +71,23 @@ export class WatchUsage {
     this.messages.clear();
     this.pending = newMessage();
     this.streamingId = undefined;
+    this.speedBaseline = undefined;
+  }
+
+  /**
+   * When message_delta reports the real output count for the message being measured,
+   * rescale the character-based rate once to the real token scale. Only message_delta
+   * counts are final; a small message_start usage must not distort the rate.
+   */
+  private correctSpeed(message: MessageUsage, usage: Usage | undefined): void {
+    const reported = count(usage?.output_tokens);
+    if (reported <= 0) return;
+    const baseline = this.speedBaseline;
+    if (!baseline || baseline.message !== message || baseline.corrected || baseline.rate === undefined) return;
+    const estimated = estimatedOutput(message);
+    if (estimated <= 0) return;
+    this.estimatedSpeed = baseline.rate * (message.output / estimated);
+    baseline.corrected = true;
   }
 
   // Stream JSON is external data; each usage field is checked before it contributes to the count.
@@ -62,6 +97,7 @@ export class WatchUsage {
       this.resetTurn();
       this.modelTotal = undefined;
       this.runUsage = undefined;
+      this.estimatedSpeed = undefined;
       return;
     }
     if (event.type === "system" && event.subtype === "thinking_tokens") {
@@ -74,7 +110,9 @@ export class WatchUsage {
         updateUsage(this.message(stream.message.id), stream.message.usage);
         this.streamingId = stream.message.id;
       } else if (stream?.type === "message_delta") {
-        updateUsage(this.current(), stream.usage);
+        const message = this.current();
+        updateUsage(message, stream.usage);
+        this.correctSpeed(message, stream.usage);
       } else if (stream?.type === "content_block_delta") {
         const delta = stream.delta;
         if (typeof delta?.thinking === "string") this.current().thinkingChars += delta.thinking.length;
@@ -101,6 +139,33 @@ export class WatchUsage {
       }
       this.resetTurn();
     }
+  }
+
+  /**
+   * Called by the UI once per refresh, after new events were observed. `now` is milliseconds.
+   * The first sample of each message is only a baseline, so loading a long log never spikes;
+   * a later sample of the same message yields the growth rate, kept until a new run.
+   */
+  sample(now: number): void {
+    const message = this.current();
+    if (this.streamingId === undefined && isEmpty(message)) return;
+    if (this.speedBaseline?.message !== message) {
+      this.speedBaseline = { message, tokens: estimatedOutput(message), time: now, rate: undefined, corrected: false };
+      return;
+    }
+    if (this.speedBaseline.corrected) return;
+    const elapsed = now - this.speedBaseline.time;
+    if (elapsed < 2000) return;
+    const growth = estimatedOutput(message) - this.speedBaseline.tokens;
+    if (growth <= 0) return;
+    const rate = growth / (elapsed / 1000);
+    this.speedBaseline.rate = rate;
+    this.estimatedSpeed = rate;
+  }
+
+  /** Tokens per second of the last measured generation, or undefined if never measured. */
+  speed(): number | undefined {
+    return this.estimatedSpeed;
   }
 
   /** The reported baseline plus the best available usage from the unfinished turn. */
