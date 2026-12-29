@@ -166,7 +166,7 @@ describe("setting a key", () => {
     expect((text.match(/•/g) ?? []).length).toBeLessThanOrEqual(12);
   });
 
-  it("drops the typed text after emitting, shows a failure in the form area, and clears on quit", () => {
+  it("drops the typed text after emitting, restores the form without the failure message, and clears on quit", () => {
     const data = makeData();
     let state = keysTab.init(data);
     state = keysTab.reduce(state, ch("k"), data).state;
@@ -174,12 +174,14 @@ describe("setting a key", () => {
     const emitted = keysTab.reduce(state, enter, data);
     expect(emitted.effects).toHaveLength(1);
     expect(JSON.stringify(emitted.state)).not.toContain("tok3n");
-    // A failed save reopens the form with the message in the form area; the value may have to be
-    // typed again, so the form comes back empty.
+    // A failed save reopens the form empty; the value may have to be typed again. The shell shows
+    // the failure message in red, so the form does not repeat it as an error.
     const failed = keysTab.failed!(emitted.state, "the disk is full", data);
     expect(failed.screen).toBe("form");
     expect(failed.input.text).toBe("");
-    expect(tabText(failed, data, 80, 20)).toContain("the disk is full");
+    expect(failed.error).toBeUndefined();
+    expect(failed.notice).toBeUndefined();
+    expect(tabText(failed, data, 80, 20)).not.toContain("the disk is full");
     // clearSecrets empties typed text.
     let typing = keysTab.init(data);
     typing = keysTab.reduce(typing, ch("k"), data).state;
@@ -189,10 +191,9 @@ describe("setting a key", () => {
     expect(JSON.stringify(cleared)).not.toContain("xyzzy");
   });
 
-  it("a failed delete or import stays on the list with the message, only a save reopens the form", () => {
+  it("a failed delete or import stays on the list; only a save reopens the form, and no failure message is repeated", () => {
     const data = makeData();
-    // Failed save: the form reopens empty with the message (covered above); here the other two.
-    // Failed delete: the list stays, and the message shows as the notice.
+    // Failed delete: the list stays, without a notice (the shell shows the message in red).
     let state = keysTab.init(data);
     state = keysTab.reduce(state, ch("d"), data).state;
     const delEmitted = keysTab.reduce(state, ch("y"), data);
@@ -200,8 +201,9 @@ describe("setting a key", () => {
     expect(delEmitted.effects[0]!.type).toBe("deleteKey");
     const failedDelete = keysTab.failed!(delEmitted.state, "the disk is full", data);
     expect(failedDelete.screen).toBe("list");
-    expect(failedDelete.notice).toBe("the disk is full");
-    expect(tabText(failedDelete, data, 100, 24)).toContain("the disk is full");
+    expect(failedDelete.notice).toBeUndefined();
+    expect(failedDelete.error).toBeUndefined();
+    expect(tabText(failedDelete, data, 100, 24)).not.toContain("the disk is full");
     // Failed import: the same.
     let importState = keysTab.reduce(keysTab.init(data), down, data).state; // BRAVE_API_KEY, env
     importState = keysTab.reduce(importState, ch("i"), data).state;
@@ -210,9 +212,10 @@ describe("setting a key", () => {
     expect(impEmitted.effects[0]!.type).toBe("importKey");
     const failedImport = keysTab.failed!(impEmitted.state, "the disk is full", data);
     expect(failedImport.screen).toBe("list");
-    expect(failedImport.notice).toBe("the disk is full");
-    expect(tabText(failedImport, data, 100, 24)).toContain("the disk is full");
-    // A failed save is the only one that reopens the form.
+    expect(failedImport.notice).toBeUndefined();
+    expect(failedImport.error).toBeUndefined();
+    expect(tabText(failedImport, data, 100, 24)).not.toContain("the disk is full");
+    // A failed save is the only one that reopens the form, and it puts the message nowhere.
     let saveState = keysTab.init(data);
     saveState = keysTab.reduce(saveState, ch("k"), data).state;
     saveState = keysTab.reduce(saveState, ch("t"), data).state;
@@ -222,14 +225,16 @@ describe("setting a key", () => {
     expect(failedSave.screen).toBe("form");
     expect(failedSave.input.text).toBe("");
     expect(failedSave.notice).toBeUndefined();
-    // Escaping the reopened form retires the failed action: a later failure then shows as a
-    // notice on the list, not as a form.
+    expect(failedSave.error).toBeUndefined();
+    expect(tabText(failedSave, data, 80, 20)).not.toContain("the disk is full");
+    // Escaping the reopened form retires the failed action: a later failure then stays on the
+    // list, not as a form.
     const left = keysTab.reduce(failedSave, escape, data);
     expect(left.state.screen).toBe("list");
     expect(left.state.sent).toBeUndefined();
     const failedAgain = keysTab.failed!(left.state, "another failure", data);
     expect(failedAgain.screen).toBe("list");
-    expect(failedAgain.notice).toBe("another failure");
+    expect(failedAgain.notice).toBeUndefined();
   });
 });
 
@@ -248,12 +253,15 @@ describe("deleting and importing", () => {
     expect(deleted.effects).toHaveLength(1);
     expect(deleted.effects[0]!.type).toBe("deleteKey");
     expect(deleted.state.screen).toBe("list");
-    // n and esc go back without an effect.
-    for (const key of [ch("n"), escape]) {
+    // n and esc go back without an effect; enter does nothing at all.
+    for (const key of [ch("n"), ch("N"), escape]) {
       const back = keysTab.reduce(asked.state, key, data);
       expect(back.effects).toEqual([]);
       expect(back.state.screen).toBe("list");
     }
+    const stillAsked = keysTab.reduce(asked.state, enter, data);
+    expect(stillAsked.effects).toEqual([]);
+    expect(stillAsked.state.screen).toBe("question");
     // A key from the environment shows a message instead of asking.
     let envState = keysTab.init(data);
     envState = keysTab.reduce(envState, down, data).state; // BRAVE_API_KEY, env
@@ -284,10 +292,15 @@ describe("deleting and importing", () => {
     // The effect carries no value: the action reads it from the environment.
     expect(effect).not.toHaveProperty("value");
     expect(imported.state.screen).toBe("list");
-    // n goes back without an effect.
-    const refused = keysTab.reduce(asked.state, ch("n"), data);
-    expect(refused.effects).toEqual([]);
-    expect(refused.state.screen).toBe("list");
+    // n and esc go back without an effect; enter does nothing at all.
+    for (const key of [ch("n"), ch("N"), escape]) {
+      const refused = keysTab.reduce(asked.state, key, data);
+      expect(refused.effects).toEqual([]);
+      expect(refused.state.screen).toBe("list");
+    }
+    const stillAsked = keysTab.reduce(asked.state, enter, data);
+    expect(stillAsked.effects).toEqual([]);
+    expect(stillAsked.state.screen).toBe("question");
     // A saved key is not offered: a message instead.
     const msg = keysTab.reduce(keysTab.init(data), ch("i"), data);
     expect(msg.effects).toEqual([]);
