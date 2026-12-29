@@ -238,7 +238,7 @@ export function buildHelperLaunch(input: {
     } else if (tokenVar) {
       throw new HarnessError(
         "MISSING_TOKEN",
-        `Profile '${profileName}' needs the environment variable ${tokenVar} to be set.`,
+        `Profile '${profileName}' needs the environment variable ${tokenVar} to be set, or save the key with \`harness settings\`.`,
       );
     } else {
       // A custom server without tokenEnv declares no credential; the harness sends a fixed placeholder.

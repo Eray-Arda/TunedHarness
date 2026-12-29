@@ -4,7 +4,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { Command } from "commander";
-import { DEFAULT_CONFIG_YAML, loadConfig, mcpEnvNames } from "./config.js";
+import { defaultConfigYaml, loadConfig, mcpEnvNames } from "./config.js";
+import { modelsFile, readSharedProfiles } from "./shared-models.js";
+import { resolveModelKey } from "./model-keys.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import {
@@ -135,10 +137,24 @@ function writeAgentsSection(root: string, body: string): void {
   writeIfChanged(file, text);
 }
 
-async function probeModels(out: Out): Promise<void> {
-  const key = process.env.OPENCODE_API_KEY;
+async function probeModels(out: Out, root: string): Promise<void> {
+  // The OpenCode Go hint only matters when the resulting config actually uses an opencode-go model.
+  let usesOpencodeGo = false;
+  try {
+    usesOpencodeGo = Object.values(loadConfig(root).profiles).some((p) => p.backend === "opencode-go");
+  } catch { /* config unreadable: keep the hint off */ }
+  // The saved OpenCode Go key wins over the environment; a damaged key store must not fail init.
+  let key: string | undefined;
+  try {
+    key = resolveModelKey({ backend: "opencode-go", model: "probe" });
+  } catch (e) {
+    out(`Could not read saved model keys (${e instanceof Error ? e.message : String(e)}); model probe skipped.`);
+    return;
+  }
   if (!key) {
-    out("Hint: set OPENCODE_API_KEY (your OpenCode Go key) in your shell environment so helpers can authenticate.");
+    if (usesOpencodeGo) {
+      out("Hint: set OPENCODE_API_KEY (your OpenCode Go key) in your shell environment, or save it with `harness settings`, so helpers can authenticate.");
+    }
     return;
   }
   if (process.env.HARNESS_SKIP_MODEL_PROBE === "1") return;
@@ -165,9 +181,15 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
 
   const cfg = join(root, ".harness", "config.yaml");
   if (!existsSync(cfg)) {
+    // Read shared models only now: an invalid models.yaml must stop init before anything is written.
+    const shared = readSharedProfiles();
+    const first = Object.keys(shared)[0];
     mkdirSync(dirname(cfg), { recursive: true });
-    writeFileSync(cfg, DEFAULT_CONFIG_YAML);
+    writeFileSync(cfg, defaultConfigYaml(first));
     out("Wrote .harness/config.yaml");
+    if (first !== undefined) {
+      out(`Roles use the shared model '${first}' (${modelsFile()}); change models and keys with \`harness settings\`.`);
+    }
   }
   ensureGitignore(root);
   const claudeCommand = mergeMcpJson(root);
@@ -186,7 +208,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; run \`npm run install:copy\` in the TunedHarness checkout so it is on PATH" : ""}).`);
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
   out("Next: commit .gitignore, .harness/config.yaml, .mcp.json, AGENTS.md and .claude/skills/orchestrate/SKILL.md before merging helper jobs. .claude/settings.local.json and .codex/config.toml are personal and gitignored.");
-  await probeModels(out);
+  await probeModels(out, root);
 }
 
 /** The committed project settings can open the harness tools regardless of mode. */

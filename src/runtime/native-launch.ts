@@ -176,7 +176,7 @@ export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
   // A saved key (modelKey) wins over the environment variable; it is sent only to the route
   // variable below, never placed into the environment under the credential's own name.
   const token = input.modelKey ?? (credential !== undefined ? input.env[credential] : undefined);
-  if (credential && !token) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}.`);
+  if (credential && !token) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}, or save the key with \`harness settings\`.`);
   const servers = serversForRole(input.helper, input.role);
   for (const [name, server] of Object.entries(servers)) {
     for (const key of server.env ?? []) {
