@@ -793,6 +793,92 @@ describe("runWatchApp", () => {
     await app.quit();
   });
 
+  it("drops the last aged-out job from the list once nothing keeps it", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a9e0");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("▌● a9e0");
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("Waiting for jobs");
+    expect(app.lastFrameText()).not.toContain("a9e0");
+    await app.quit();
+  });
+
+  it("keeps the last aged-out job while its helper is open, and drops it after esc", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a9e1");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("\r"); // open the selected helper
+    expect(app.lastFrameText()).toContain("esc back");
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("a9e1");
+    expect(app.lastFrameText()).toContain("esc back");
+
+    app.input.emitData("\x1b"); // back to the list
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("Waiting for jobs");
+    expect(app.lastFrameText()).not.toContain("a9e1");
+    await app.quit();
+  });
+
+  it("moves the selection to the next row when a selected visible job ages out", async () => {
+    const repo = makeRepo();
+    const old = makeJob(repo, "0ld0");
+    old.state = "done";
+    old.endedAt = new Date(Date.now() - 20 * 60_000).toISOString();
+    old.startedAt = new Date(Date.now() - 21 * 60_000).toISOString();
+    const a = makeJob(repo, "aaaa");
+    const b = makeJob(repo, "bbbb");
+    const c = makeJob(repo, "cccc");
+    writeJob(repo, old); // hidden: finished long before the 10 minute window
+    writeJob(repo, a);
+    writeJob(repo, b);
+    writeJob(repo, c);
+    const app = startApp(repo, new JobManager(repo));
+    expect(app.lastFrameText()).toContain("▌● aaaa");
+    expect(app.lastFrameText()).not.toContain("0ld0");
+    app.input.emitData("\x1b[B"); // select the middle visible row
+    expect(app.lastFrameText()).toContain("▌● bbbb");
+
+    b.state = "done";
+    b.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    b.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), b.id, "job.json"), JSON.stringify(b, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("▌● cccc");
+    expect(app.lastFrameText()).not.toContain("✓ bbbb");
+    await app.quit();
+  });
+
+  it("keeps an aged-out finished job that still holds an unsent draft", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "a9e4");
+    writeJob(repo, job);
+    const app = startApp(repo, new JobManager(repo));
+    app.input.emitData("unsent"); // type a draft while the job is still selected
+
+    job.state = "done";
+    job.endedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+    job.startedAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    writeFileSync(join(jobsDir(repo), job.id, "job.json"), JSON.stringify(job, null, 2) + "\n");
+    app.resize(100, 24);
+    expect(app.lastFrameText()).toContain("▌✓ a9e4");
+    expect(app.lastFrameText()).not.toContain("Waiting for jobs");
+    await app.quit();
+  });
+
   it("turns a send that throws into a notice instead of crashing", async () => {
     const repo = makeRepo();
     const job = makeJob(repo, "f002");
