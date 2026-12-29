@@ -21,7 +21,7 @@ import { cleanSecret, editText, editSecret, maskedLine } from "./fields.js";
 import { destinationOf, type ModelKeySource } from "../model-keys.js";
 import type { ModelDraft } from "../model-check.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
-import { displayWidth, truncate, wrap } from "../text.js";
+import { displayWidth, padRight, truncate, wrap } from "../text.js";
 import type { Key } from "../watch-state.js";
 import type { Effect, ModelRow, SettingsData } from "./types.js";
 
@@ -29,8 +29,8 @@ import type { Effect, ModelRow, SettingsData } from "./types.js";
  * The model edit form (Task 10 of docs/superpowers/plans/2026-12-29-harness-settings.md): the
  * fields a profile has that a person edits, their in-memory validation with the profile schema,
  * and `toEdits`, which turns the typed values into the changed config keys with `expect` values.
- * The form is a plain state the Models tab holds while its `form` screen is open; the tab owns the
- * screen union, the test and delete screens and the effects.
+ * The form is a plain state the Models tab holds while its `form` screen is open; a submitted
+ * form goes to the list and stays as a draft the tab restores when an effect fails.
  */
 
 // ---------------------------------------------------------------------------
@@ -58,20 +58,24 @@ export interface FormField {
 /** The thinking-format pick value meaning "unset, keep the server's default". */
 export const THINKING_DEFAULT = "(default)";
 
-/** The fields a profile has that apply to its backend and runtime, in edit order. */
-export function visibleFields(profile: Profile): FormField[] {
+/**
+ * The fields that apply to a backend and runtime, in edit order. Every backend except anthropic
+ * has a key row (a custom server may gain a key); the thinking format applies only to custom
+ * servers on the deepseek-harness runtime; the address only to custom servers.
+ */
+function fieldsFor(backend: Backend, runtime: Runtime): FormField[] {
   const fields: FormField[] = [{ id: "model", label: "model", kind: "text" }];
-  if (profile.backend === "custom") {
+  if (backend === "custom") {
     fields.push({ id: "address", label: "address", kind: "text" });
   }
-  if (credentialName(profile) !== undefined) {
+  if (backend !== "anthropic") {
     fields.push({ id: "key", label: "key", kind: "secret" });
   }
   fields.push({ id: "contextWindow", label: "context limit", kind: "number" });
   fields.push({ id: "maxOutputTokens", label: "output limit", kind: "number" });
   fields.push({ id: "effort", label: "effort", kind: "pick", options: EFFORT_LEVELS });
   fields.push({ id: "runtime", label: "runtime", kind: "pick", options: RUNTIMES });
-  if (profile.backend === "custom" && resolveRuntime(profile) === "deepseek-harness") {
+  if (backend === "custom" && runtime === "deepseek-harness") {
     fields.push({
       id: "thinkingFormat",
       label: "thinking format",
@@ -80,6 +84,11 @@ export function visibleFields(profile: Profile): FormField[] {
     });
   }
   return fields;
+}
+
+/** The fields a profile has that apply to its backend and runtime, in edit order. */
+export function visibleFields(profile: Profile): FormField[] {
+  return fieldsFor(profile.backend, resolveRuntime(profile));
 }
 
 function fieldKind(id: FieldId): FormField["kind"] {
@@ -286,7 +295,7 @@ export interface ModelFormState {
   visible: FieldId[];
   texts: Partial<Record<FieldId, string>>;
   picks: Partial<Record<FieldId, string>>;
-  /** The values at open (or last save): what "changed" is measured against. */
+  /** The values at open: what "changed" is measured against; a save never moves it. */
   snapshotTexts: Partial<Record<FieldId, string>>;
   snapshotPicks: Partial<Record<FieldId, string>>;
   /** The destination and tokenEnv the entry had at open, for the "key again" rule. */
@@ -302,25 +311,46 @@ export interface ModelFormState {
   pickInput: PickInputState | null;
   /** A key typed in this form session, waiting to be saved with the model. */
   typedKey: string | undefined;
-  /** "no key" chosen for a custom server whose destination changed. */
+  /** "no key" chosen on the key row of a custom server. */
   noKey: boolean;
   saveTo: "shared" | "repo";
+  /** The Save-to choice the form opened with, so a changed choice counts as a change. */
+  startSaveTo: "shared" | "repo";
   askLeave: boolean;
   error?: string;
   fieldErrors: Partial<Record<FieldId, string>>;
-  pendingSave: boolean;
 }
 
 /** What the tab does with the form's decision; the form itself owns no screen transition. */
 export type FormAction =
   | { kind: "leave" }
   | { kind: "test"; draft: ModelDraft }
-  | { kind: "removeOverride" };
+  | { kind: "removeOverride" }
+  | { kind: "submitted" };
 
-export interface FormReduceResult {
-  state: ModelFormState;
-  effects: Effect[];
-  action?: FormAction;
+/** The blockers a save or test must show instead of running: the key re-entry rule and the limit fields. */
+function saveBlockers(form: ModelFormState, data: SettingsData): {
+  error: string;
+  fieldErrors: Partial<Record<FieldId, string>>;
+} | null {
+  if (keyRetypeNeeded(form, data)) {
+    return {
+      error: "The server address changed: enter the key again on the key row, or choose 'no key' for a custom server.",
+      fieldErrors: { ...form.fieldErrors, key: "the key must be entered again" },
+    };
+  }
+  for (const id of form.visible) {
+    if (fieldKind(id) === "number") {
+      const parsed = parseLimitText(form.texts[id]);
+      if (parsed.error !== undefined) {
+        return {
+          error: `${fieldLabel(id)} must be a positive whole number.`,
+          fieldErrors: { ...form.fieldErrors, [id]: parsed.error },
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function takenNames(data: SettingsData, ownName: string): string[] {
@@ -346,12 +376,16 @@ export function generateKeyName(name: string, taken: string[]): string {
   return candidate;
 }
 
-function parseLimitText(text: string | undefined): { value?: number } {
+/**
+ * Parse a limit field: empty means the runtime's default (the key is deleted); any other text must
+ * be a positive whole number, and anything else is an error shown under the field.
+ */
+function parseLimitText(text: string | undefined): { value?: number; error?: string } {
   const t = (text ?? "").trim();
   if (t === "") return {};
-  if (!/^\d+$/.test(t)) return {};
+  if (!/^\d+$/.test(t)) return { error: "must be a positive whole number" };
   const n = Number(t);
-  if (!Number.isSafeInteger(n) || n <= 0) return {};
+  if (!Number.isSafeInteger(n) || n <= 0) return { error: "must be a positive whole number" };
   return { value: n };
 }
 
@@ -379,7 +413,8 @@ export function buildProfile(form: ModelFormState, data: SettingsData): Profile 
   if (ctx.value !== undefined) profile.contextWindow = ctx.value;
   const out = parseLimitText(form.texts.maxOutputTokens);
   if (out.value !== undefined) profile.maxOutputTokens = out.value;
-  if (runtime === "deepseek-harness") {
+  // A hidden thinking format is never written: only the visible runtime carries it.
+  if (runtime === "deepseek-harness" && form.visible.includes("thinkingFormat")) {
     const thinking = form.picks.thinkingFormat;
     if (thinking !== undefined && thinking !== THINKING_DEFAULT) {
       profile.native = {
@@ -395,7 +430,7 @@ export function buildProfile(form: ModelFormState, data: SettingsData): Profile 
 export function createForm(row: ModelRow, data: SettingsData): ModelFormState {
   const raw = rawEntryOfRow(data, row);
   const profile = row.profile;
-  const fields = visibleFields(profile);
+  const fields = fieldsFor(profile.backend, resolveRuntime(profile));
   const texts: Partial<Record<FieldId, string>> = { model: profile.model };
   if (fields.some((f) => f.id === "address")) texts.address = profile.baseUrl ?? "";
   const rawNative = isRecord(raw?.native) ? raw.native : undefined;
@@ -416,6 +451,7 @@ export function createForm(row: ModelRow, data: SettingsData): ModelFormState {
     picks.thinkingFormat = typeof thinking === "string" ? thinking : THINKING_DEFAULT;
   }
   const canUseRepo = data.repoRoot !== undefined && data.repoName !== undefined;
+  const saveTo: "shared" | "repo" = row.source === "shared" ? "shared" : "repo";
   return {
     rowName: row.name,
     backend: profile.backend,
@@ -436,10 +472,10 @@ export function createForm(row: ModelRow, data: SettingsData): ModelFormState {
     pickInput: null,
     typedKey: undefined,
     noKey: false,
-    saveTo: row.source === "shared" ? "shared" : "repo",
+    saveTo,
+    startSaveTo: saveTo,
     askLeave: false,
     fieldErrors: {},
-    pendingSave: false,
   };
 }
 
@@ -456,10 +492,11 @@ export function canCycleSaveTo(form: ModelFormState): boolean {
   return form.source === "shared" && form.canUseRepo;
 }
 
-/** True when the typed values differ from what the form opened with (or last saved). */
+/** True when the typed values differ from what the form opened with; a changed Save-to counts. */
 export function formChanged(form: ModelFormState): boolean {
   if (form.typedKey !== undefined) return true;
   if (form.noKey && form.origTokenEnv !== undefined) return true;
+  if (form.saveTo !== form.startSaveTo) return true;
   for (const id of form.visible) {
     if ((form.texts[id] ?? "") !== (form.snapshotTexts[id] ?? "")) return true;
     if ((form.picks[id] ?? "") !== (form.snapshotPicks[id] ?? "")) return true;
@@ -469,8 +506,9 @@ export function formChanged(form: ModelFormState): boolean {
 
 /**
  * True when the address changed so `destinationOf` differs: the saved key belongs to the old
- * destination, so the key must be typed again (or "no key" chosen for a custom server) before
- * saving. A path-only change keeps the origin and does not ask.
+ * destination, so the key must be typed again (or "no key" chosen on the key row of a custom
+ * server) before saving or testing. A path-only change keeps the origin and does not ask. A saved
+ * key already bound to the new destination (data.keys) removes the ask.
  */
 export function keyRetypeNeeded(form: ModelFormState, data: SettingsData): boolean {
   if (form.typedKey !== undefined || form.noKey) return false;
@@ -478,7 +516,12 @@ export function keyRetypeNeeded(form: ModelFormState, data: SettingsData): boole
   const cred = credentialName(after);
   if (cred === undefined) return false;
   const dest = destinationOf(after);
-  return dest !== undefined && dest !== form.origDestination;
+  if (dest === undefined || dest === form.origDestination) return false;
+  // A key already saved for this name and the new destination: nothing to ask for.
+  const savedAtDestination = data.keys.some(
+    (k) => k.kind === "model" && k.name === cred && k.destination === dest && k.state === "saved",
+  );
+  return !savedAtDestination;
 }
 
 const FIELD_OF_PATH: Record<string, FieldId> = {
@@ -496,7 +539,7 @@ const FIELD_OF_PATH: Record<string, FieldId> = {
 
 /**
  * Split a `parseProfiles` message into per-field messages and one general message. The issues are
- * relative to the `profiles:` mapping, so a field path starts with `<model name>.`.
+ * relative to the `profiles:` mapping, so a field path starts with `<model name>.`
  */
 function mapValidationErrors(message: string, name: string): {
   byField: Partial<Record<FieldId, string>>;
@@ -556,11 +599,14 @@ function reduceFieldEdit(form: ModelFormState, key: Key): FormReduceResult {
   }
   if (key.name === "enter") {
     const text = (form.texts[id] ?? "").trim();
-    if (fieldKind(id) === "number" && text !== "" && !/^\d+$/.test(text)) {
-      return {
-        state: { ...form, fieldErrors: { ...form.fieldErrors, [id]: "must be a whole number" } },
-        effects: [],
-      };
+    if (fieldKind(id) === "number") {
+      const parsed = parseLimitText(text);
+      if (parsed.error !== undefined) {
+        return {
+          state: { ...form, fieldErrors: { ...form.fieldErrors, [id]: parsed.error } },
+          effects: [],
+        };
+      }
     }
     const rows = formRows(form);
     return {
@@ -612,20 +658,26 @@ function reducePickInput(form: ModelFormState, key: Key): FormReduceResult {
     }
     const id = fieldIdOf(picker.row);
     if (id === undefined) return { state: { ...form, pickInput: null }, effects: [] };
-    return { state: { ...form, pickInput: null, picks: { ...form.picks, [id]: choice.value } }, effects: [] };
+    const picks = { ...form.picks, [id]: choice.value };
+    // Changing the runtime recomputes which fields apply; a hidden field is never written.
+    if (id === "runtime") {
+      const runtime = choice.value as Runtime;
+      const visible = fieldsFor(form.backend, runtime);
+      const nextForm: ModelFormState = { ...form, pickInput: null, picks, visible: visible.map((f) => f.id) };
+      const rowCount = formRows(nextForm).length;
+      return { state: { ...nextForm, cursor: Math.min(form.cursor, rowCount - 1) }, effects: [] };
+    }
+    return { state: { ...form, pickInput: null, picks }, effects: [] };
   }
   if (key.name === "escape") return { state: { ...form, pickInput: null }, effects: [] };
   return { state: form, effects: [] };
 }
 
 function attemptSave(form: ModelFormState, data: SettingsData): FormReduceResult {
-  if (keyRetypeNeeded(form, data)) {
+  const blockers = saveBlockers(form, data);
+  if (blockers !== null) {
     return {
-      state: {
-        ...form,
-        error: "The server address changed: enter the key again on the key row, or choose 'no key' for a custom server.",
-        fieldErrors: { ...form.fieldErrors, key: "the key must be entered again" },
-      },
+      state: { ...form, error: blockers.error, fieldErrors: blockers.fieldErrors },
       effects: [],
     };
   }
@@ -668,25 +720,12 @@ function attemptSave(form: ModelFormState, data: SettingsData): FormReduceResult
     });
   }
   effects.push({ type: "edit", target, edits, done: `saved model '${form.rowName}'` });
-  // The save is on its way: the form stays open, the typed secret is dropped, the baseline moves.
-  let origTokenEnv = form.origTokenEnv;
-  if (form.noKey) origTokenEnv = undefined;
-  else if (origTokenEnv === undefined && form.typedKey !== undefined) {
-    origTokenEnv = generateKeyName(form.rowName, takenNames(data, form.rowName));
-  }
+  // The save is on its way: the form closes to the list and stays as a draft; the tab restores
+  // it when an effect fails. The typed secret stays in the draft; failed()/clearSecrets drop it.
   return {
-    state: {
-      ...form,
-      typedKey: undefined,
-      noKey: false,
-      pendingSave: true,
-      error: undefined,
-      fieldErrors: {},
-      origTokenEnv,
-      snapshotTexts: { ...form.texts },
-      snapshotPicks: { ...form.picks },
-    },
+    state: { ...form, editing: null, keyInput: null, pickInput: null, askLeave: false },
     effects,
+    action: { kind: "submitted" },
   };
 }
 
@@ -697,6 +736,14 @@ function reduceEnter(form: ModelFormState, rowId: RowId, data: SettingsData): Fo
   }
   if (rowId === "save") return attemptSave(form, data);
   if (rowId === "test") {
+    // The Test row follows the same rules as the save: the key re-entry rule and the limit fields.
+    const blockers = saveBlockers(form, data);
+    if (blockers !== null) {
+      return {
+        state: { ...form, error: blockers.error, fieldErrors: blockers.fieldErrors },
+        effects: [],
+      };
+    }
     const draft: ModelDraft = { profile: buildProfile(form, data) };
     if (form.typedKey !== undefined) draft.key = form.typedKey;
     return { state: form, effects: [], action: { kind: "test", draft } };
@@ -721,8 +768,10 @@ export function reduceForm(form: ModelFormState, key: Key, data: SettingsData): 
   if (form.pickInput !== null) return reducePickInput(form, key);
   if (form.editing !== null) return reduceFieldEdit(form, key);
   if (form.askLeave) {
-    if (key.name === "enter") return { state: form, effects: [], action: { kind: "leave" } };
-    if (key.name === "escape") return { state: { ...form, askLeave: false }, effects: [] };
+    if (key.name === "char" && key.ch === "y") return { state: form, effects: [], action: { kind: "leave" } };
+    if (key.name === "char" && key.ch === "n" || key.name === "escape") {
+      return { state: { ...form, askLeave: false }, effects: [] };
+    }
     return { state: form, effects: [] };
   }
   if (key.name === "escape") {
@@ -736,11 +785,14 @@ export function reduceForm(form: ModelFormState, key: Key, data: SettingsData): 
     return { state: { ...form, cursor }, effects: [] };
   }
   if (key.name === "char" && key.ch === "n") {
-    if (form.backend !== "custom") {
-      return { state: { ...form, error: "This server needs a key; enter it on the key row." }, effects: [] };
-    }
+    // "no key" works only on the key row of a custom server; n again undoes it.
+    const rows = formRows(form);
+    if (rows[form.cursor] !== "key" || form.backend !== "custom") return { state: form, effects: [] };
+    if (form.noKey) return { state: { ...form, noKey: false }, effects: [] };
+    const fieldErrors = { ...form.fieldErrors };
+    delete fieldErrors.key;
     return {
-      state: { ...form, noKey: true, typedKey: undefined, error: undefined, fieldErrors: {} },
+      state: { ...form, noKey: true, typedKey: undefined, error: undefined, fieldErrors },
       effects: [],
     };
   }
@@ -761,18 +813,29 @@ function span(text: string, style?: Style): Span {
   return style === undefined ? { text } : { text, style };
 }
 
-/** The key row's text: its state, never its value. */
-function keyLineText(form: ModelFormState, data: SettingsData): string {
-  if (form.typedKey !== undefined) return "key: typed (saved with the model)";
+/** The key row's value: its state, never its value. */
+function keyValueText(form: ModelFormState, data: SettingsData): string {
+  if (form.noKey) return "no key (n to undo)";
+  if (form.typedKey !== undefined) return "typed (saved with the model)";
   if (keyRetypeNeeded(form, data)) {
-    const hint = form.backend === "custom" ? "  (n: no key)" : "";
-    return `key: enter it again (the address changed)${hint}`;
+    return form.backend === "custom"
+      ? "enter it again (the address changed)  (n: no key)"
+      : "enter it again (the address changed)";
   }
   const row = data.models.find((r) => r.name === form.rowName);
   const state = row?.key ?? form.keyStateAtOpen;
   const cred = form.origTokenEnv ?? (form.backend === "opencode-go" ? "OPENCODE_API_KEY" : undefined);
   const where = cred !== undefined ? ` (${safeText(cred)})` : "";
-  return `key: ${keyStateWord(state)}${where}`;
+  return `${keyStateWord(state)}${where}`;
+}
+
+/** The widest field label, so the form reads as a "label  value" table. */
+function labelWidth(form: ModelFormState): number {
+  let widest = 0;
+  for (const id of form.visible) {
+    widest = Math.max(widest, displayWidth(fieldLabel(id)));
+  }
+  return widest;
 }
 
 /** One form row as text, style and whether the view keeps its end when it is too long. */
@@ -782,12 +845,12 @@ function rowText(
   focused: boolean,
   data: SettingsData,
 ): { text: string; style?: Style; endCut: boolean } {
+  const pad = labelWidth(form);
   if (rowId === "saveTo") {
     const where = form.saveTo === "shared"
       ? "shared (all repos)"
       : form.source === "shared" ? "only this repo" : "this repo";
-    const cycle = canCycleSaveTo(form) ? "  (enter to change)" : "";
-    return { text: `Save to: ${where}${cycle}`, style: focused ? "bold" : undefined, endCut: false };
+    return { text: `Save to: ${where}`, style: focused ? "bold" : undefined, endCut: false };
   }
   if (rowId === "save") return { text: "Save", style: focused ? "accent" : "bold", endCut: false };
   if (rowId === "test") return { text: "Test", style: focused ? "bold" : undefined, endCut: false };
@@ -795,13 +858,14 @@ function rowText(
     return { text: "Remove the override", style: focused ? "bold" : undefined, endCut: false };
   }
   const id = fieldIdOf(rowId)!;
+  const label = padRight(fieldLabel(id), pad);
   if (id === "key") {
-    return { text: keyLineText(form, data), style: focused ? "bold" : undefined, endCut: false };
+    return { text: `${label}: ${keyValueText(form, data)}`, style: focused ? "bold" : undefined, endCut: false };
   }
   const kind = fieldKind(id);
   if (kind === "pick") {
     return {
-      text: `${fieldLabel(id)}: ${safeText(form.picks[id] ?? "")}`,
+      text: `${label}: ${safeText(form.picks[id] ?? "")}`,
       style: focused ? "bold" : undefined,
       endCut: false,
     };
@@ -810,12 +874,13 @@ function rowText(
   const shown = kind === "number" && text === "" ? "Empty = default" : safeText(text);
   const pencil = form.editing === id ? "✎ " : "";
   // A text field longer than the terminal shows its end, with a leading "…".
-  return { text: `${fieldLabel(id)}: ${pencil}${shown}`, style: focused ? "bold" : undefined, endCut: true };
+  return { text: `${label}: ${pencil}${shown}`, style: focused ? "bold" : undefined, endCut: true };
 }
 
 /**
- * The form: the name and backend (shown, not edited), the visible fields, the action rows, field
- * errors under their row, the typed key as bullets only, and the leave question.
+ * The form: the name and backend (shown, not edited), the visible fields as a "label  value"
+ * table, the action rows, field errors under their row, the typed key as bullets only, and the
+ * leave question. Hint lines live in the footer, not the body.
  */
 export function formView(
   form: ModelFormState,
@@ -835,13 +900,18 @@ export function formView(
     for (const part of wrap(safeText(form.error), width).slice(0, 2)) messages.push([span(part, "err")]);
   }
   if (form.askLeave) {
-    messages.push([span("Unsaved changes. Press enter to leave, esc to stay.", "warn")]);
+    messages.push([span("Unsaved changes. y leave, n stay.", "warn")]);
   }
   const rowLines: { text: string; style?: Style; endCut: boolean }[] = [];
+  let cursorLine = 0;
   rows.forEach((rowId, i) => {
-    const mark = i === form.cursor ? "▸ " : "  ";
     const row = rowText(form, rowId, i === form.cursor, data);
-    rowLines.push({ text: mark + row.text, style: row.style, endCut: row.endCut });
+    rowLines.push({
+      text: (i === form.cursor ? "▸ " : "  ") + row.text,
+      style: row.style,
+      endCut: row.endCut,
+    });
+    if (i === form.cursor) cursorLine = rowLines.length - 1;
     const fieldId = fieldIdOf(rowId);
     const error = fieldId !== undefined ? form.fieldErrors[fieldId] : undefined;
     if (error !== undefined) {
@@ -850,14 +920,13 @@ export function formView(
       }
     }
   });
-  // The masked key input keeps three lines, an open picker keeps its list plus its hint.
-  const reserved = (form.keyInput !== null ? 3 : 0)
-    + (form.pickInput !== null ? form.pickInput.options.length + 2 : 0);
+  // The masked key input keeps two lines, an open picker keeps its label plus its list.
+  const reserved = (form.keyInput !== null ? 2 : 0)
+    + (form.pickInput !== null ? form.pickInput.options.length + 1 : 0);
   const budget = Math.max(0, height - header.length - messages.length - reserved);
   let start = 0;
   if (rowLines.length > budget) {
-    const cursorIdx = Math.min(form.cursor, rowLines.length - 1);
-    start = Math.min(Math.max(cursorIdx - Math.floor(budget / 2), 0), Math.max(0, rowLines.length - budget));
+    start = Math.min(Math.max(cursorLine - Math.floor(budget / 2), 0), Math.max(0, rowLines.length - budget));
   }
   const lines: Line[] = [...header, ...messages];
   for (const row of rowLines.slice(start, start + budget)) {
@@ -875,12 +944,10 @@ export function formView(
         span(truncate(option.label, width), focused ? "bold" : undefined),
       ]);
     });
-    lines.push([span("enter choose  esc cancel", "dim")]);
   }
   if (form.keyInput !== null) {
     lines.push(maskedLine("Key (never shown): ", form.keyInput.text, width));
     if (form.keyInput.error !== undefined) lines.push([span(safeText(form.keyInput.error), "err")]);
-    lines.push([span("enter save  esc cancel", "dim")]);
   }
   return lines.slice(0, height);
 }

@@ -21,6 +21,8 @@ import {
  * models with their key states and sources, the edit form (`src/settings/model-form.ts`), the test
  * screen and the delete question. The state is a union of screens so the add wizard (`a`, Task 11)
  * and the move offer (`m`) can join it later; the selection is by name and survives `refresh`.
+ * A submitted form goes to the list and stays as a draft: `failed()` restores it when an effect
+ * fails, and the next key on another screen drops it.
  */
 
 // ---------------------------------------------------------------------------
@@ -60,6 +62,8 @@ export interface ModelsState {
   screen: ModelsScreen;
   /** Request ids grow with every test started; only the newest result is used. */
   nextId: number;
+  /** A submitted form kept aside while the list shows the result. */
+  draft?: ModelFormState;
 }
 
 function listScreen(selected: string, notice?: string): ModelsScreen {
@@ -67,43 +71,64 @@ function listScreen(selected: string, notice?: string): ModelsScreen {
 }
 
 // ---------------------------------------------------------------------------
-// The list view
+// The list view: one layout level for the whole list, widths from the content
 // ---------------------------------------------------------------------------
 
-const COL_NAME = 14;
-const COL_MODEL = 20;
-const COL_ADDR = 18;
-const COL_KEY = 18;
-const COL_SOURCE = 12;
+interface ListLayout {
+  nameW: number;
+  modelW: number;
+  addrW: number;
+  keyW: number;
+  srcW: number;
+  /** "full" keeps every column, "noaddr"/"nokey" drop them in order, "cut" shrinks model then name. */
+  level: "full" | "noaddr" | "nokey" | "cut";
+  /** The cut-level widths, computed when the table does not fit even without address and key. */
+  cutNameW: number;
+  cutModelW: number;
+}
+
+function layoutFor(rows: ModelRow[], width: number): ListLayout {
+  const widest = (get: (row: ModelRow) => string): number =>
+    rows.reduce((m, row) => Math.max(m, displayWidth(safeText(get(row)))), 0);
+  const nameW = widest((r) => r.name);
+  const modelW = widest((r) => r.profile.model);
+  const addrW = widest((r) => formatModelAddress(r.profile));
+  const keyW = widest((r) => keyStateWord(r.key));
+  const srcW = widest((r) => modelSourceText(r.source));
+  const base = { nameW, modelW, addrW, keyW, srcW, cutNameW: nameW, cutModelW: modelW };
+  const marker = 2;
+  const gap = 2;
+  const full = marker + nameW + gap + modelW + gap + addrW + gap + keyW + gap + srcW;
+  if (width >= full) return { ...base, level: "full" };
+  const noAddr = marker + nameW + gap + modelW + gap + keyW + gap + srcW;
+  if (width >= noAddr) return { ...base, level: "noaddr" };
+  const noKey = marker + nameW + gap + modelW + gap + srcW;
+  if (width >= noKey) return { ...base, level: "nokey" };
+  // Still does not fit: cut the model column first, then the name.
+  const avail = Math.max(0, width - marker - gap - gap - srcW);
+  const cutModelW = Math.min(modelW, Math.max(0, avail - nameW));
+  const cutNameW = Math.min(nameW, Math.max(0, avail - cutModelW));
+  return { ...base, level: "cut", cutNameW, cutModelW };
+}
 
 function span(text: string, style?: Style): Span {
   return style === undefined ? { text } : { text, style };
 }
 
-/**
- * One list row: name, model, address or provider, key state, source. `level` 0 keeps every column,
- * 1 drops the address, 2 drops the address and the key state (the roles line goes with level 0
- * only: narrowing drops the roles first, then the address, then the key state).
- */
-function rowBody(row: ModelRow, level: 0 | 1 | 2): string {
-  const cells = [
-    truncate(safeText(row.name), COL_NAME),
-    truncate(safeText(row.profile.model), COL_MODEL),
-    truncate(safeText(formatModelAddress(row.profile)), COL_ADDR),
-    truncate(keyStateWord(row.key), COL_KEY),
-    truncate(modelSourceText(row.source), COL_SOURCE),
-  ];
-  const widths = [COL_NAME, COL_MODEL, COL_ADDR, COL_KEY, COL_SOURCE];
-  const cols = level === 0 ? [0, 1, 2, 3, 4] : level === 1 ? [0, 1, 3, 4] : [0, 1, 4];
-  return cols.map((c, i) => padRight(cells[c]!, widths[c]!)).join("  ");
+function cell(text: string, w: number): string {
+  return w <= 0 ? "" : padRight(truncate(text, w), w);
 }
 
-function rowLevel(row: ModelRow, width: number): 0 | 1 | 2 {
-  const full = displayWidth("▌ " + rowBody(row, 0));
-  if (width >= full) return 0;
-  const noAddr = displayWidth("▌ " + rowBody(row, 1));
-  if (width >= noAddr) return 1;
-  return 2;
+function rowBody(row: ModelRow, layout: ListLayout): string {
+  const name = cell(safeText(row.name), layout.level === "cut" ? layout.cutNameW : layout.nameW);
+  const model = cell(safeText(row.profile.model), layout.level === "cut" ? layout.cutModelW : layout.modelW);
+  const cells = [name, model];
+  if (layout.level === "full") cells.push(cell(safeText(formatModelAddress(row.profile)), layout.addrW));
+  if (layout.level === "full" || layout.level === "noaddr") {
+    cells.push(cell(keyStateWord(row.key), layout.keyW));
+  }
+  cells.push(cell(modelSourceText(row.source), layout.srcW));
+  return cells.filter((c) => c !== "").join("  ").trimEnd();
 }
 
 function rolesLine(row: ModelRow, width: number): Line {
@@ -127,22 +152,20 @@ function listView(state: ModelsState, data: SettingsData, size: { width: number;
     lines.push([span("No models yet.", "dim")]);
     return lines.slice(0, height);
   }
+  const layout = layoutFor(rows, width);
   const lines: Line[] = [];
   if (notice !== undefined) lines.push([span(safeText(notice), "err")]);
   let selectedLine = -1;
   for (const row of rows) {
     const isSelected = row.name === selected;
-    const level = rowLevel(row, width);
-    const body = rowBody(row, level);
-    const marker = isSelected ? "▌ " : "  ";
     lines.push([
-      span(marker, isSelected ? "accent" : undefined),
-      span(truncate(body, Math.max(1, width - 2)), isSelected ? "bold" : undefined),
+      span(isSelected ? "▌ " : "  ", isSelected ? "accent" : undefined),
+      span(truncate(rowBody(row, layout), Math.max(1, width - 2)), isSelected ? "bold" : undefined),
     ]);
     if (isSelected) {
       selectedLine = lines.length - 1;
-      // The roles line is the first thing a narrow terminal drops: it stays only at level 0.
-      if (level === 0) lines.push(rolesLine(row, width));
+      // The roles line is the first thing a narrow terminal drops: it stays only at the full level.
+      if (layout.level === "full") lines.push(rolesLine(row, width));
     }
   }
   if (lines.length > height) {
@@ -168,16 +191,15 @@ function testView(state: ModelsState, size: { width: number; height: number }): 
   const lines: Line[] = [];
   if (test.phase === "ask") {
     lines.push([span(`Test model '${name}'`, "bold")]);
-    lines.push([span("This sends one small request and may cost a fraction of a cent.", undefined)]);
-    if (test.backend === "anthropic") {
-      lines.push([span("Claude: this only checks your login and sends nothing.", "dim")]);
-    }
-    lines.push([span("enter start  esc back", "dim")]);
+    // Claude only checks the login and sends nothing; everything else sends one small request.
+    const sentence = test.backend === "anthropic"
+      ? "Claude: this only checks your login and sends nothing."
+      : "This sends one small request and may cost a fraction of a cent.";
+    for (const part of wrap(sentence, width)) lines.push([span(part)]);
   } else if (test.phase === "running") {
     const elapsed = Math.max(0, Math.floor((Date.now() - test.startedAt) / 1000));
     lines.push([span(`Testing '${name}'`, "bold")]);
     lines.push([span(`${SPINNER[test.frame % SPINNER.length]} ${elapsed}s`, "dim")]);
-    lines.push([span("esc cancel", "dim")]);
   } else {
     lines.push([span(`Test result for '${name}'`, "bold")]);
     const result = test.result;
@@ -191,7 +213,7 @@ function testView(state: ModelsState, size: { width: number; height: number }): 
           span(`  ${status}`, step.ok ? "ok" : "err"),
         ]);
         if (step.detail !== undefined) {
-          for (const part of wrapText(step.detail, width).slice(0, 2)) {
+          for (const part of wrap(safeText(step.detail), width).slice(0, 2)) {
             lines.push([span(`    ${part}`, "dim")]);
           }
         }
@@ -200,13 +222,8 @@ function testView(state: ModelsState, size: { width: number; height: number }): 
         lines.push([span(`first output after ${result.firstOutputMs} ms`, "dim")]);
       }
     }
-    lines.push([span("enter back  esc back", "dim")]);
   }
   return lines.slice(0, height);
-}
-
-function wrapText(text: string, width: number): string[] {
-  return wrap(safeText(text), Math.max(1, width));
 }
 
 // ---------------------------------------------------------------------------
@@ -223,23 +240,21 @@ function deleteView(state: ModelsState, data: SettingsData, size: { width: numbe
   lines.push([
     span(del.removingOverride ? `Remove this repo's override of '${name}'?` : `Delete model '${name}'?`, "bold"),
   ]);
+  const sentences: string[] = [];
   if (del.removingOverride) {
-    lines.push([span("The shared model applies again.", undefined)]);
+    sentences.push("The shared model applies again.");
   } else if (del.target === "shared") {
-    lines.push([span("Other repos may use it.", undefined)]);
-    const shared = profileRawEntry(data.rawShared, del.name);
-    const raw = data.rawShared;
-    if (shared !== undefined && isProfilesOne(raw)) {
-      lines.push([span("This is the only shared model; the file will hold none.", "dim")]);
+    sentences.push("Other repos may use it.");
+    if (profileRawEntry(data.rawShared, del.name) !== undefined && isProfilesOne(data.rawShared)) {
+      sentences.push("This is the only shared model; the file will hold none.");
     }
-  } else {
-    const raw = data.rawRepo;
-    if (profileRawEntry(raw, del.name) !== undefined && isProfilesOne(raw)) {
-      lines.push([span("This is the only model in this repo's config.", "dim")]);
-    }
+  } else if (profileRawEntry(data.rawRepo, del.name) !== undefined && isProfilesOne(data.rawRepo)) {
+    sentences.push("This is the only model in this repo's config.");
   }
-  lines.push([span("Its key stays in the Keys tab.", "dim")]);
-  lines.push([span("enter delete  esc back", "dim")]);
+  sentences.push("Its key stays in the Keys tab.");
+  for (const sentence of sentences) {
+    for (const part of wrap(sentence, width)) lines.push([span(part)]);
+  }
   return lines.slice(0, height);
 }
 
@@ -267,6 +282,12 @@ function backFromTest(state: ModelsState): ModelsState {
   if (test === undefined) return state;
   if (test.from === "list") return { ...state, screen: listScreen(test.name) };
   return { ...state, screen: { kind: "form", form: test.from } };
+}
+
+function usedRolesNotice(row: ModelRow): string {
+  return row.roles.length === 1
+    ? `Model '${row.name}' is used by role ${row.roles[0]}; change its model first.`
+    : `Model '${row.name}' is used by roles ${row.roles.join(", ")}; change their model first.`;
 }
 
 function reduceList(state: ModelsState, key: Key, data: SettingsData): { state: ModelsState; effects: Effect[] } {
@@ -314,12 +335,8 @@ function reduceList(state: ModelsState, key: Key, data: SettingsData): { state: 
       return { state: { ...state, screen: deleteScreen(data, row.name, row.source, true) }, effects: [] };
     }
     if (row.roles.length > 0) {
-      const names = row.roles.join(", ");
       return {
-        state: {
-          ...state,
-          screen: listScreen(screen.selected, `Model '${row.name}' is used by roles ${names}; change their model first.`),
-        },
+        state: { ...state, screen: listScreen(screen.selected, usedRolesNotice(row)) },
         effects: [],
       };
     }
@@ -363,7 +380,8 @@ function reduceTest(state: ModelsState, key: Key): { state: ModelsState; effects
 function reduceDelete(state: ModelsState, key: Key): { state: ModelsState; effects: Effect[] } {
   if (state.screen.kind !== "delete") return { state, effects: [] };
   const del = state.screen.del;
-  if (key.name === "enter") {
+  // y confirms; n or esc goes back (enter is one slip after `d`, so it does not confirm).
+  if (key.name === "char" && key.ch === "y") {
     const done = del.removingOverride
       ? `removed the override of '${del.name}'`
       : `deleted model '${del.name}'`;
@@ -377,7 +395,9 @@ function reduceDelete(state: ModelsState, key: Key): { state: ModelsState; effec
       }],
     };
   }
-  if (key.name === "escape") return { state: { ...state, screen: listScreen(del.name) }, effects: [] };
+  if ((key.name === "char" && key.ch === "n") || key.name === "escape") {
+    return { state: { ...state, screen: listScreen(del.name) }, effects: [] };
+  }
   return { state, effects: [] };
 }
 
@@ -396,7 +416,9 @@ export const modelsTab: Tab<ModelsState> = {
   },
 
   refresh(state: ModelsState, data: SettingsData): ModelsState {
-    // The selection is by name and survives the reload; a row that is gone falls back to the first.
+    // The selection is by name and survives the reload; a row that is gone falls back to the
+    // first. The submitted form's draft stays until a key on another screen drops it or failed()
+    // restores it (refresh runs before failed()).
     if (state.screen.kind !== "list") return state;
     const selected = state.screen.selected;
     const exists = data.models.some((r) => r.name === selected);
@@ -405,19 +427,30 @@ export const modelsTab: Tab<ModelsState> = {
   },
 
   reduce(state: ModelsState, key: Key, data: SettingsData): { state: ModelsState; effects: Effect[] } {
-    switch (state.screen.kind) {
+    // The draft of a submitted form lives on until a key on another screen drops it.
+    let current = state;
+    if (current.draft !== undefined && current.screen.kind !== "form") {
+      current = { ...current, draft: undefined };
+    }
+    switch (current.screen.kind) {
       case "list":
-        return reduceList(state, key, data);
+        return reduceList(current, key, data);
       case "form": {
-        const result = reduceForm(state.screen.form, key, data);
+        const result = reduceForm(current.screen.form, key, data);
         if (result.action?.kind === "leave") {
-          return { state: { ...state, screen: listScreen(result.state.rowName) }, effects: result.effects };
+          return { state: { ...current, screen: listScreen(result.state.rowName) }, effects: result.effects };
+        }
+        if (result.action?.kind === "submitted") {
+          return {
+            state: { ...current, screen: listScreen(result.state.rowName), draft: result.state },
+            effects: result.effects,
+          };
         }
         if (result.action?.kind === "test") {
           const form = result.state;
           return {
             state: {
-              ...state,
+              ...current,
               screen: {
                 kind: "test",
                 test: {
@@ -437,16 +470,16 @@ export const modelsTab: Tab<ModelsState> = {
         }
         if (result.action?.kind === "removeOverride") {
           return {
-            state: { ...state, screen: deleteScreen(data, result.state.rowName, "repo-override", true) },
+            state: { ...current, screen: deleteScreen(data, result.state.rowName, "repo-override", true) },
             effects: result.effects,
           };
         }
-        return { state: { ...state, screen: { kind: "form", form: result.state } }, effects: result.effects };
+        return { state: { ...current, screen: { kind: "form", form: result.state } }, effects: result.effects };
       }
       case "test":
-        return reduceTest(state, key);
+        return reduceTest(current, key);
       case "delete":
-        return reduceDelete(state, key);
+        return reduceDelete(current, key);
     }
   },
 
@@ -491,6 +524,7 @@ export const modelsTab: Tab<ModelsState> = {
     }
   },
 
+  /** The hints match what is open: key input, picker, editing, the leave question, or the rows. */
   hints(state: ModelsState, _data: SettingsData): string[] {
     // Longest first: the footer picks the longest hint that fits.
     if (state.screen.kind === "list") {
@@ -501,6 +535,11 @@ export const modelsTab: Tab<ModelsState> = {
       ];
     }
     if (state.screen.kind === "form") {
+      const form = state.screen.form;
+      if (form.keyInput !== null) return ["enter save  esc cancel", "esc cancel"];
+      if (form.pickInput !== null) return ["up/down choose  enter choose  esc cancel", "esc cancel"];
+      if (form.editing !== null) return ["enter done  esc cancel", "esc cancel"];
+      if (form.askLeave) return ["y leave  n stay", "n stay"];
       return ["up/down move  enter edit  esc back", "esc back"];
     }
     if (state.screen.kind === "test") {
@@ -509,45 +548,60 @@ export const modelsTab: Tab<ModelsState> = {
       if (phase === "running") return ["esc cancel"];
       return ["enter back  esc back", "esc back"];
     }
-    return ["enter delete  esc back", "esc back"];
+    return ["y delete  n or esc back"];
   },
 
-  /** Drop the typed key from the form and the test draft; the masked input's text goes too. */
+  /** Drop typed keys: the form's, the test draft's, the test screen's form, and the saved draft's. */
   clearSecrets(state: ModelsState): ModelsState {
+    let next = state;
+    if (next.draft !== undefined) {
+      next = { ...next, draft: { ...next.draft, typedKey: undefined, keyInput: null } };
+    }
+    if (next.screen.kind === "form") {
+      const form = next.screen.form;
+      next = {
+        ...next,
+        screen: {
+          kind: "form",
+          form: { ...form, typedKey: undefined, keyInput: form.keyInput !== null ? { text: "" } : null },
+        },
+      };
+    } else if (next.screen.kind === "test") {
+      const test = next.screen.test;
+      const from = test.from !== "list"
+        ? { ...test.from, typedKey: undefined, keyInput: test.from.keyInput !== null ? { text: "" } : null }
+        : test.from;
+      next = { ...next, screen: { kind: "test", test: { ...test, draft: { profile: test.draft.profile }, from } } };
+    }
+    return next;
+  },
+
+  /**
+   * A failed effect: the shell shows the message. A submitted form comes back from its draft with
+   * everything typed but without the secret; an open form stays open and drops the secret.
+   */
+  failed(state: ModelsState, _message: string, _data: SettingsData): ModelsState {
     if (state.screen.kind === "form") {
       const form = state.screen.form;
       return {
         ...state,
         screen: {
           kind: "form",
-          form: {
-            ...form,
-            typedKey: undefined,
-            keyInput: form.keyInput !== null ? { text: "" } : null,
-          },
+          form: { ...form, typedKey: undefined, keyInput: null, pickInput: null, askLeave: false },
         },
       };
     }
-    if (state.screen.kind === "test") {
-      const test = state.screen.test;
-      return { ...state, screen: { kind: "test", test: { ...test, draft: { profile: test.draft.profile } } } };
+    if (state.draft !== undefined) {
+      const form = state.draft;
+      return {
+        ...state,
+        draft: undefined,
+        screen: {
+          kind: "form",
+          form: { ...form, typedKey: undefined, keyInput: null, pickInput: null, askLeave: false },
+        },
+      };
     }
     return state;
-  },
-
-  /**
-   * A failed effect: the shell already shows the message in red, so an open form only stays open
-   * with everything typed (the typed secret is dropped, saved or not); the other screens stay.
-   */
-  failed(state: ModelsState, _message: string, _data: SettingsData): ModelsState {
-    if (state.screen.kind !== "form") return state;
-    const form = state.screen.form;
-    return {
-      ...state,
-      screen: {
-        kind: "form",
-        form: { ...form, typedKey: undefined, keyInput: null, pickInput: null, askLeave: false, pendingSave: false },
-      },
-    };
   },
 };
