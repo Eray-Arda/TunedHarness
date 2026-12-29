@@ -664,7 +664,12 @@ function reduceFieldEdit(form: ModelFormState, key: Key): FormReduceResult {
     };
   }
   if (key.name === "escape") {
-    return { state: { ...form, editing: null, texts: { ...form.texts, [id]: form.editingStart } }, effects: [] };
+    const fieldErrors = { ...form.fieldErrors };
+    delete fieldErrors[id];
+    return {
+      state: { ...form, editing: null, texts: { ...form.texts, [id]: form.editingStart }, fieldErrors },
+      effects: [],
+    };
   }
   return { state: form, effects: [] };
 }
