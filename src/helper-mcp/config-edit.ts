@@ -3,6 +3,7 @@ import { isMap } from "yaml";
 import { parseConfig, type McpCacheConfig } from "../config.js";
 import {
   configFile,
+  deepEqual,
   docRaw,
   documentText,
   lockFileFor,
@@ -59,6 +60,63 @@ function hasServer(doc: ParsedDoc, raw: unknown, name: string): boolean {
   if (Object.hasOwn(rawServers(raw), name)) return true;
   if (!isMap(doc.contents)) return false;
   return doc.getIn(["helper", "mcpServers", name], true) !== undefined;
+}
+
+/**
+ * The entry the UI loaded, in the shape `applyEdits` takes as `ConfigEdit.expect` (`undefined`
+ * value = the entry must be absent). The settings screen passes the raw entry it loaded; the CLI
+ * and MCP tool callers pass nothing and keep today's behaviour. Checked inside the lock, with the
+ * same deep comparison and the same CHANGED error `applyEdits` throws, so nothing is written and
+ * the UI can show the new value.
+ */
+export interface ServerExpect {
+  value: unknown;
+}
+
+function assertEntryUnchanged(
+  expect: ServerExpect | undefined,
+  raw: unknown,
+  name: string,
+): void {
+  if (expect === undefined) return;
+  const current = ownServerEntry(rawServers(raw), name);
+  if (!deepEqual(current, expect.value)) {
+    throw new HarnessError(
+      "CHANGED",
+      `Value at 'helper.mcpServers.${name}' changed on disk; reload the config and try again.`,
+    );
+  }
+}
+
+/**
+ * Pre-check for one settings effect list: every server the list will touch must still hold the
+ * entry the UI loaded (`snapshot`). Reads the config file and throws CHANGED naming the first
+ * entry that changed on disk, before the list writes anything, so a rename whose old entry
+ * changed writes nothing at all — not even the new one. Entries the snapshot does not hold, or
+ * that are gone from disk, are left to the in-lock `expect` checks (a removal that already
+ * happened still reports NOT_FOUND from the remove itself). The in-lock checks stay authoritative.
+ */
+export function assertServersUnchanged(
+  repoRoot: string,
+  snapshot: unknown,
+  names: readonly string[],
+): void {
+  if (names.length === 0) return;
+  const { file, text } = readConfigText(repoRoot);
+  const doc = parseYamlDoc(text, file);
+  const raw = docRaw(doc);
+  for (const name of names) {
+    const expected = ownServerEntry(rawServers(snapshot), name);
+    if (expected === undefined) continue;
+    const current = ownServerEntry(rawServers(raw), name);
+    if (current === undefined) continue;
+    if (!deepEqual(expected, current)) {
+      throw new HarnessError(
+        "CHANGED",
+        `Value at 'helper.mcpServers.${name}' changed on disk; reload the config and try again.`,
+      );
+    }
+  }
 }
 
 function lockFile(repoRoot: string): string {
@@ -131,12 +189,14 @@ export function listServers(repoRoot: string): { name: string; entry: ServerEntr
 /**
  * Add or replace one `helper.mcpServers.<name>` entry. Comments and unrelated keys are kept;
  * the whole result must validate before it is written atomically under the config lock.
+ * `opts.expect` carries the raw entry the UI loaded (undefined value = it must be absent): when
+ * it differs from what is on disk, CHANGED is thrown inside the lock and nothing is written.
  */
 export function upsertServer(
   repoRoot: string,
   name: string,
   entry: ServerEntry,
-  opts: { replace?: boolean } = {},
+  opts: { replace?: boolean; expect?: ServerExpect } = {},
 ): void {
   requireConfigFile(repoRoot); // a missing config is refused before the lock creates directories
   withLockSync(lockFile(repoRoot), () => {
@@ -146,6 +206,7 @@ export function upsertServer(
     // Roles may name shared models, so validate against the merged profile set.
     const shared = readSharedProfiles();
     parseConfig(raw ?? {}, file, shared);
+    assertEntryUnchanged(opts.expect, raw, name);
     if (hasServer(doc, raw, name)) {
       // Existing entries are addressed by exact YAML mapping key, so any legacy name may be replaced.
       if (!opts.replace) {
@@ -169,7 +230,7 @@ export function upsertServer(
 }
 
 /** Remove one `helper.mcpServers.<name>` entry, keeping all other keys and comments. */
-export function removeServer(repoRoot: string, name: string): void {
+export function removeServer(repoRoot: string, name: string, expect?: ServerExpect): void {
   requireConfigFile(repoRoot); // a missing config is refused before the lock creates directories
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
@@ -178,6 +239,7 @@ export function removeServer(repoRoot: string, name: string): void {
     // Roles may name shared models, so validate against the merged profile set.
     const shared = readSharedProfiles();
     parseConfig(raw ?? {}, file, shared);
+    assertEntryUnchanged(expect, raw, name);
     if (!hasServer(doc, raw, name)) {
       assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
@@ -192,7 +254,12 @@ export function removeServer(repoRoot: string, name: string): void {
 }
 
 /** Set a server's roles, or remove its `roles` key (every role) when `roles` is undefined. */
-export function setServerRoles(repoRoot: string, name: string, roles: string[] | undefined): void {
+export function setServerRoles(
+  repoRoot: string,
+  name: string,
+  roles: string[] | undefined,
+  expect?: ServerExpect,
+): void {
   requireConfigFile(repoRoot); // a missing config is refused before the lock creates directories
   withLockSync(lockFile(repoRoot), () => {
     const { file, text } = readConfigText(repoRoot);
@@ -201,6 +268,7 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
     // Roles may name shared models, so validate against the merged profile set.
     const shared = readSharedProfiles();
     parseConfig(raw ?? {}, file, shared);
+    assertEntryUnchanged(expect, raw, name);
     const servers = rawServers(raw);
     if (!hasServer(doc, raw, name)) {
       assertServerName(name);
