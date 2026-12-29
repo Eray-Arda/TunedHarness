@@ -216,6 +216,62 @@ describe("renderView layout and helper rows", () => {
     expect(line).toContain("12 tok");
   });
 
+  it("shows the generation speed right after the tokens for running helpers", () => {
+    const row = makeRow(
+      { activity: "Reading", filesRead: 0, liveTokens: { total: 38_200, estimated: true }, tokensPerSecond: 52 },
+      { id: "job-sp01", task: "task" },
+    );
+    const line = view({ rows: [row] })[1];
+    expect(line).toContain("~38.2k tok · 52 tok/s");
+  });
+
+  it("shows one decimal for speeds below ten", () => {
+    const row = makeRow(
+      { liveTokens: { total: 1200, estimated: true }, tokensPerSecond: 5.34 },
+      { id: "job-sp02", task: "task" },
+    );
+    const line = view({ rows: [row] })[1];
+    expect(line).toContain("5.3 tok/s");
+  });
+
+  it("shows no speed when it is missing, not finite, or rounds to zero", () => {
+    for (const speed of [Number.NaN, Number.POSITIVE_INFINITY, 0, 0.01]) {
+      const row = makeRow(
+        { liveTokens: { total: 1000, estimated: false }, tokensPerSecond: speed },
+        { id: "job-sp03", task: "task" },
+      );
+      const line = view({ rows: [row] })[1];
+      expect(line).toContain("1k tok");
+      expect(line).not.toContain("tok/s");
+    }
+  });
+
+  it("shows no speed for finished helpers", () => {
+    const row = makeRow(
+      { liveTokens: { total: 500, estimated: false }, tokensPerSecond: 52 },
+      {
+        id: "job-sp04",
+        state: "done",
+        task: "task",
+        tokens: { input: 400, output: 100, cacheRead: 0 },
+      },
+    );
+    const line = view({ rows: [row] })[1];
+    expect(line).toContain("500 tok");
+    expect(line).not.toContain("tok/s");
+  });
+
+  it("drops the speed first on narrow rows, keeping what fits today", () => {
+    const job = { id: "job-sp05", role: "coder", task: "task" };
+    const base = { activity: "Reading", filesRead: 2, liveTokens: { total: 1200, estimated: true } };
+    for (const width of [30, 40]) {
+      const withSpeed = view({ rows: [makeRow({ ...base, tokensPerSecond: 52 }, job)], width, height: 12 })[1];
+      const plain = view({ rows: [makeRow(base, job)], width, height: 12 })[1];
+      expect(withSpeed).toBe(plain);
+      expect(displayWidth(withSpeed)).toBeLessThanOrEqual(width);
+    }
+  });
+
   it("drops facts first, then the role, when space runs out", () => {
     const row = makeRow({ activity: "Reading", filesRead: 2 }, {
       id: "job-dff4", role: "coder",

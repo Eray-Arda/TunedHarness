@@ -31,9 +31,8 @@ function total(message: MessageUsage): number {
   return message.input + Math.max(message.output, estimatedOutput(message));
 }
 
-function isEmpty(message: MessageUsage): boolean {
-  return message.input === 0 && message.output === 0 && message.thinking === 0 && message.thinkingChars === 0 && message.outputChars === 0;
-}
+/** Minimum span between samples that counts as a measured rate; shorter spans are noise. */
+const MIN_MEASURE_MS = 1000;
 
 interface SpeedBaseline {
   message: MessageUsage;
@@ -143,19 +142,21 @@ export class WatchUsage {
 
   /**
    * Called by the UI once per refresh, after new events were observed. `now` is milliseconds.
-   * The first sample of each message is only a baseline, so loading a long log never spikes;
-   * a later sample of the same message yields the growth rate, kept until a new run.
+   * The first sample of a message that already has output is only a baseline, so loading a
+   * long log never spikes; the clock starts when output begins, not when message_start
+   * arrives, because a server may spend seconds processing the prompt first. A later sample
+   * of the same message yields the growth rate, kept until a new run.
    */
   sample(now: number): void {
     const message = this.current();
-    if (this.streamingId === undefined && isEmpty(message)) return;
     if (this.speedBaseline?.message !== message) {
+      if (estimatedOutput(message) <= 0) return;
       this.speedBaseline = { message, tokens: estimatedOutput(message), time: now, rate: undefined, corrected: false };
       return;
     }
     if (this.speedBaseline.corrected) return;
     const elapsed = now - this.speedBaseline.time;
-    if (elapsed < 2000) return;
+    if (elapsed < MIN_MEASURE_MS) return;
     const growth = estimatedOutput(message) - this.speedBaseline.tokens;
     if (growth <= 0) return;
     const rate = growth / (elapsed / 1000);

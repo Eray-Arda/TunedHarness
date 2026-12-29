@@ -110,7 +110,7 @@ In an open helper:
 | Esc | cancel a pending stop; else back to the list (the draft is kept) |
 | ctrl+c | quit (exit code 130) |
 
-Each helper keeps its own draft, so switching helpers never sends text to the wrong one. Opening a helper resets the scroll; `q` is ordinary text. Finished helpers leave the list after 10 minutes, unless one is open or has an unsent draft; a removed job record moves the selection to a neighbour. While a helper is running its row shows file changes (with `+added −removed`) when there are any, else how many files it has read; finished rows show total tokens (`226k tok`), and merged, failed and cancelled rows prefix their state.
+Each helper keeps its own draft, so switching helpers never sends text to the wrong one. Opening a helper resets the scroll; `q` is ordinary text. Finished helpers leave the list after 10 minutes, unless one is open or has an unsent draft; a removed job record moves the selection to a neighbour. While a helper is running its row shows file changes (with `+added −removed`) when there are any, else how many files it has read; finished rows show total tokens (`226k tok`), running rows also show the generation speed in tok/s, measured by the harness for any provider, and merged, failed and cancelled rows prefix their state.
 
 Watching never starts queued work by itself and never reads more than new transcript bytes on each redraw. Stopping a job makes queued jobs that depend on it fail; the confirmation says how many.
 

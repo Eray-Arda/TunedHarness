@@ -277,7 +277,10 @@ export async function runWatchApp(
       };
       if (job.state === "running") {
         const reported = job.tokens ? job.tokens.input + job.tokens.output : undefined;
-        row.liveTokens = transcripts.get(job.id)?.usage.value(reported);
+        const usage = transcripts.get(job.id)?.usage;
+        usage?.sample(lastNow);
+        row.liveTokens = usage?.value(reported);
+        row.tokensPerSecond = usage?.speed();
       }
       if (job.state === "queued") {
         const blocked = unmetDependencies(job, jobs);

@@ -277,6 +277,26 @@ describe("runWatchApp", () => {
     await app.quit();
   });
 
+  it("shows the generation speed in tok/s for a running job whose stream grows", async () => {
+    const repo = makeRepo();
+    const job = makeJob(repo, "spd");
+    const dir = writeJob(repo, job);
+    const file = join(dir, "stream.jsonl");
+    const append = (event: object) => appendFileSync(file, JSON.stringify(event) + "\n");
+    const stream = (event: object) => append({ type: "stream_event", event });
+    // The first output sample starts the speed clock; no rate is shown until the stream grows.
+    stream({ type: "message_start", message: { id: "m1", usage: { input_tokens: 10, output_tokens: 0 } } });
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "abcd" } });
+    const app = startApp(repo, new JobManager(repo), { intervalMs: 20 });
+    expect(app.lastFrameText()).not.toContain("tok/s");
+    await sleep(1200);
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "b".repeat(400) } });
+    await waitFor(() => app.lastFrameText().includes("tok/s"), 3000);
+    const line = app.lastFrameText().split("\n").find(l => l.includes("● spd"));
+    expect(line).toContain("tok/s");
+    await app.quit();
+  });
+
   it("opens a helper by clicking its row or goal, including after scrolling the list", async () => {
     const repo = makeRepo();
     for (let i = 0; i < 6; i++) {
