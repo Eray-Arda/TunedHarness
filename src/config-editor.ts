@@ -3,11 +3,12 @@ import {
   chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isMap, isScalar, parse, parseDocument, stringify, type Document } from "yaml";
+import { isMap, isScalar, parse, parseDocument, type Document } from "yaml";
 import { parseConfig, parseProfiles, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { withLockSync } from "./lock.js";
 import { modelsFile, readSharedProfiles } from "./shared-models.js";
+import { applySplices, linePreservingRewrite, scalarText, type Splice } from "./yaml-text.js";
 
 /**
  * General locked, comment-keeping edits of the two YAML files the harness writes: the repo's
@@ -17,11 +18,11 @@ import { modelsFile, readSharedProfiles } from "./shared-models.js";
  * `expect` against the value on disk, applies the edits, validates the whole result and replaces
  * the file atomically. Any failure leaves the file byte-identical.
  *
- * Scalar value replacements are applied as text splices at the parsed node's source range, so
- * every byte outside the edited value survives: hand-aligned flow maps, trailing comments in their
- * column, blank lines between sections. Structural changes (new keys, deletions, collection
- * values) fall back to a full re-serialization of the document, which keeps comments but may
- * normalize spacing and quoting of untouched lines.
+ * Scalar value replacements are applied as text splices at the parsed node's source range; structural
+ * changes (new keys, deletions, collection values) are written as a line-preserving rewrite of the
+ * original text. Every candidate text is re-parsed and must hold exactly the expected plain data
+ * before it is written, so a value can never be misread (for example a bare comma inside a flow
+ * collection) and untouched lines keep their bytes.
  */
 
 export type EditTarget = "repo" | "shared";
@@ -184,10 +185,11 @@ function deepEqual(a: unknown, b: unknown): boolean {
     const bb = b as unknown[];
     return a.length === bb.length && a.every((v, i) => deepEqual(v, bb[i]));
   }
+  const ao = a as Record<string, unknown>;
   const bo = b as Record<string, unknown>;
-  const aKeys = Object.keys(a);
+  const aKeys = Object.keys(ao);
   if (aKeys.length !== Object.keys(bo).length) return false;
-  return aKeys.every((k) => Object.hasOwn(bo, k) && deepEqual(a[k], bo[k]));
+  return aKeys.every((k) => Object.hasOwn(bo, k) && deepEqual(ao[k], bo[k]));
 }
 
 /** Own-property lookup in plain JS data; undefined when the path is absent. */
@@ -252,10 +254,13 @@ function pruneEmptySections(doc: ParsedDoc, deletedPath: string[]): void {
   }
 }
 
-interface SplicePlan {
-  start: number;
-  end: number;
-  text: string;
+/** True when the value at `path` sits inside a flow collection (any ancestor is flow). */
+function inFlowContext(doc: ParsedDoc, path: string[]): boolean {
+  for (let depth = 0; depth < path.length; depth++) {
+    const node = depth === 0 ? doc.contents : doc.getIn(path.slice(0, depth), true);
+    if (node !== null && typeof node === "object" && (node as { flow?: boolean }).flow === true) return true;
+  }
+  return false;
 }
 
 /**
@@ -263,7 +268,7 @@ interface SplicePlan {
  * single-line scalars, so every byte outside the value (comments, alignment, blank lines) survives.
  * Anything else (new keys, deletions, collections, multi-line values, empty values) is structural.
  */
-function splicePlanFor(text: string, doc: ParsedDoc, edit: ConfigEdit): SplicePlan | undefined {
+function splicePlanFor(text: string, doc: ParsedDoc, edit: ConfigEdit): Splice | undefined {
   if (edit.value === undefined) return undefined;
   const node = doc.getIn(edit.path, true);
   if (!isScalar(node)) return undefined;
@@ -271,19 +276,130 @@ function splicePlanFor(text: string, doc: ParsedDoc, edit: ConfigEdit): SplicePl
   if (!range || range[1] <= range[0]) return undefined;
   const original = text.slice(range[0], range[1]);
   if (original.includes("\n")) return undefined;
-  const replacement = stringify(edit.value).replace(/\n$/, "");
-  if (replacement.includes("\n")) return undefined;
+  const replacement = scalarText(edit.value, inFlowContext(doc, edit.path));
+  if (replacement === undefined) return undefined;
   return { start: range[0], end: range[1], text: replacement };
 }
 
-/** Apply splices right-to-left so earlier ranges stay valid. */
-function spliceText(text: string, plans: SplicePlan[]): string {
-  const sorted = [...plans].sort((a, b) => b.start - a.start);
-  let out = text;
-  for (const plan of sorted) {
-    out = out.slice(0, plan.start) + plan.text + out.slice(plan.end);
+// ---------------------------------------------------------------------------
+// Plain-data application of edits (the expected result every candidate text must reproduce).
+// ---------------------------------------------------------------------------
+
+/** Deep copy of plain YAML-derived data (objects, arrays, primitives, Dates). */
+function plainCopy(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(plainCopy);
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return new Date(value.getTime());
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    out[key] = plainCopy((value as Record<string, unknown>)[key]);
   }
   return out;
+}
+
+function assignChild(container: unknown, segment: string, value: unknown): void {
+  if (Array.isArray(container)) {
+    const index = Number(segment);
+    if (Number.isInteger(index) && index >= 0) {
+      while (container.length < index) container.push(null);
+      container[index] = value;
+    }
+    return;
+  }
+  if (container !== null && typeof container === "object") {
+    (container as Record<string, unknown>)[segment] = value;
+  }
+}
+
+/** Set a key in plain data, replacing null or absent parents along the way with a mapping. */
+function setAtPath(root: unknown, path: string[], value: unknown): void {
+  if (path.length === 0) return;
+  let current: unknown = root;
+  for (let i = 0; i < path.length - 1; i++) {
+    const segment = path[i];
+    let next = valueAtPath(current, [segment]);
+    if (next === null || next === undefined || typeof next !== "object") {
+      next = {};
+      assignChild(current, segment, next);
+    }
+    current = next;
+  }
+  assignChild(current, path[path.length - 1], value);
+}
+
+/** Delete a key from plain data (own property, or an array element for numeric segments). */
+function deleteAtPath(root: unknown, path: string[]): void {
+  if (path.length === 0) return;
+  const parent = valueAtPath(root, path.slice(0, -1));
+  const last = path[path.length - 1];
+  if (parent === null || typeof parent !== "object") return;
+  if (Array.isArray(parent)) {
+    const index = Number(last);
+    if (Number.isInteger(index) && index >= 0 && index < parent.length) parent.splice(index, 1);
+    return;
+  }
+  delete (parent as Record<string, unknown>)[last];
+}
+
+/**
+ * Mirror of `pruneEmptySections` on plain data: after a delete, remove sections that became empty,
+ * walking up, unless they are flow maps or hold a comment of their own (read from the document).
+ */
+function prunePlain(expected: unknown, deletedPath: string[], doc: ParsedDoc): void {
+  for (let depth = deletedPath.length - 1; depth >= 1; depth--) {
+    const sectionPath = deletedPath.slice(0, depth);
+    const value = valueAtPath(expected, sectionPath);
+    if (value === null || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length > 0) {
+      return;
+    }
+    const node = doc.getIn(sectionPath, true);
+    if (!isMap(node) || node.flow === true) return;
+    if (sectionHoldsComments(doc, sectionPath)) return;
+    deleteAtPath(expected, sectionPath);
+  }
+}
+
+/**
+ * Prepare a `setIn` target: replace null scalar parents along the path with an empty block map
+ * (doc.setIn throws on those) and turn an empty flow map into a block map, so an added key is
+ * written in block style.
+ */
+function prepareForAdd(doc: ParsedDoc, path: string[]): void {
+  for (let depth = 1; depth < path.length; depth++) {
+    const node = doc.getIn(path.slice(0, depth), true);
+    if (node === undefined) return; // absent intermediates are created by setIn itself
+    if (isScalar(node) && node.value === null) {
+      doc.setIn(path.slice(0, depth), doc.createNode({}));
+    } else if (isMap(node) && node.flow === true && node.items.length === 0) {
+      node.flow = false;
+    }
+  }
+}
+
+/** True when `candidate` parses and holds exactly `expected` plain data. */
+function candidateDataMatches(candidate: string, expected: unknown): boolean {
+  let doc: ParsedDoc;
+  try {
+    doc = parseDocument(candidate);
+  } catch {
+    return false;
+  }
+  if (doc.errors.length > 0) return false;
+  return deepEqual(doc.contents === null ? null : doc.toJS(), expected);
+}
+
+/**
+ * Text to write for an already-edited document: a line-preserving rewrite of `originalText` when
+ * the untouched document's printing corresponds to it, else the edited document's own printing.
+ * The result is re-parsed and must hold the edited document's plain data, else BAD_CONFIG.
+ */
+export function documentText(file: string, originalText: string, untouchedText: string, edited: ParsedDoc): string {
+  const expected = docRaw(edited);
+  const n1 = edited.toString({ lineWidth: 0 });
+  for (const candidate of [linePreservingRewrite(originalText, untouchedText, n1), n1]) {
+    if (candidate !== undefined && candidateDataMatches(candidate, expected)) return candidate;
+  }
+  throw new HarnessError("BAD_CONFIG", `${file}: the edited config could not be written safely; the file was left unchanged.`);
 }
 
 /**
@@ -366,50 +482,71 @@ export function applyEdits(
       }
     }
 
-    // Classify edits: no-ops write nothing; single-line scalar replacements splice; rest rewrites.
-    const plans: SplicePlan[] = [];
-    let structural = false;
+    // Apply the edits to a copy of the plain data (the expected result) and decide each edit.
+    let expected: unknown = plainCopy(raw);
+    const decisions: { edit: ConfigEdit; apply: boolean }[] = [];
+    const plans: Splice[] = [];
+    let allSpliceable = true;
     let changed = 0;
     for (const edit of edits) {
-      const onDisk = valueAtPath(raw, edit.path);
+      const onDisk = valueAtPath(expected, edit.path);
       if (edit.value === undefined) {
-        if (onDisk === undefined) continue; // deleting an absent key is a no-op
-        changed++;
-        structural = true;
+        const apply = onDisk !== undefined; // deleting an absent key is a no-op
+        if (apply) {
+          changed++;
+          deleteAtPath(expected, edit.path);
+          prunePlain(expected, edit.path, doc);
+        }
+        decisions.push({ edit, apply });
         continue;
       }
-      if (deepEqual(onDisk, edit.value)) continue; // setting the current value is a no-op
-      changed++;
-      const plan = splicePlanFor(text, doc, edit);
-      if (plan) plans.push(plan);
-      else structural = true;
+      const apply = !deepEqual(onDisk, edit.value); // setting the current value is a no-op
+      if (apply) {
+        changed++;
+        const plan = splicePlanFor(text, doc, edit);
+        if (plan) plans.push(plan);
+        else allSpliceable = false;
+        // An empty document has no root mapping yet; adding a key starts one (as doc.setIn does).
+        if (expected === null || expected === undefined) expected = {};
+        setAtPath(expected, edit.path, edit.value);
+      }
+      decisions.push({ edit, apply });
     }
     if (changed === 0) return;
 
-    if (!structural) {
-      const spliced = spliceText(text, plans);
-      const splicedDoc = parseDocument(spliced);
-      if (splicedDoc.errors.length === 0) {
-        validateResult(splicedDoc.contents === null ? null : splicedDoc.toJS());
-        writeTarget(file, target, spliced);
-        return;
-      }
-      // The spliced text did not parse: fall through to the structural rewrite below.
-    }
+    // Validate the whole intended result before any text is produced.
+    validateResult(expected);
 
-    for (const edit of edits) {
-      const onDisk = valueAtPath(raw, edit.path);
+    // Apply the same edits to the document to print the edited document (the last-resort text).
+    const untouched = doc.toString({ lineWidth: 0 });
+    for (const { edit, apply } of decisions) {
+      if (!apply) continue;
       if (edit.value === undefined) {
-        if (onDisk === undefined) continue;
         doc.deleteIn(edit.path);
         pruneEmptySections(doc, edit.path);
       } else {
-        if (deepEqual(onDisk, edit.value)) continue;
+        prepareForAdd(doc, edit.path);
         doc.setIn(edit.path, edit.value);
       }
     }
-    validateResult(docRaw(doc));
-    writeTarget(file, target, doc.toString());
+    const n1 = doc.toString({ lineWidth: 0 });
+
+    // Write the first candidate that re-parses to exactly the expected data; splice first, then
+    // the line-preserving rewrite, then the edited document's own printing.
+    const candidates: (string | undefined)[] = [];
+    if (allSpliceable) candidates.push(applySplices(text, plans));
+    candidates.push(linePreservingRewrite(text, untouched, n1));
+    candidates.push(n1);
+    for (const candidate of candidates) {
+      if (candidate !== undefined && candidateDataMatches(candidate, expected)) {
+        writeTarget(file, target, candidate);
+        return;
+      }
+    }
+    throw new HarnessError(
+      "BAD_CONFIG",
+      `${file}: the edited config could not be written safely; the file was left unchanged.`,
+    );
   });
 }
 

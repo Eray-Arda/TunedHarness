@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 import { modelsFile, readSharedProfiles } from "../src/shared-models.js";
 import { applyEdits, readRaw } from "../src/config-editor.js";
+import { removeServer, upsertServer } from "../src/helper-mcp/config-edit.js";
 
 const dirs: string[] = [];
 
@@ -53,6 +54,22 @@ function codeOf(fn: () => unknown): HarnessError {
   throw new Error("expected throw");
 }
 
+/** Lines of `before` without `marker` must equal lines of `after` without `marker`, exactly and in order. */
+function expectUnchangedLinesExact(before: string[], after: string[], marker: string): void {
+  expect(after.filter((line) => !line.includes(marker))).toEqual(
+    before.filter((line) => !line.includes(marker)),
+  );
+}
+
+/** Every line of `before` must appear in `after`, in the same order (pure insertions allowed). */
+function expectOriginalLinesSurvive(before: string[], after: string[]): void {
+  let i = 0;
+  for (const line of after) {
+    if (i < before.length && line === before[i]) i++;
+  }
+  expect(i).toBe(before.length);
+}
+
 const BASE = `# top comment stays
 maxParallel: 2
 roles:
@@ -81,8 +98,37 @@ helper:
   mcpServers: {}
 
 verify:
-  command: "npm test -- --reporter=verbose --quiet"
+  command: "npm test -- --reporter=verbose --quiet --regression-flag-that-goes-past-eighty-columns"
 `;
+
+const BLOCK_SCALAR_CONFIG = `roles:
+  coder:
+    profile: go
+    instructions: keep
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`;
+
+const FLOW_SCALAR_CONFIG = `roles:
+  coder: { profile: go, instructions: keep }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+`;
+
+/** Values that a plain (unquoted) scalar would misread, especially inside a flow collection. */
+const SCALAR_VALUES: [string, unknown][] = [
+  ["comma", "do this, then that"],
+  ["braces", "{oops}"],
+  ["colon-space", "a: b"],
+  ["hash", "x # not a comment"],
+  ["star", "*alias"],
+  ["ampersand", "&anchor"],
+  ["bang", "!tag"],
+  ["yes", "yes"],
+  ["number-string", "123"],
+  ["empty", ""],
+  ["multiline", "line one\nline two"],
+];
 
 describe("config editor", () => {
   it("changes one key and keeps every other byte", () => {
@@ -466,5 +512,118 @@ profiles:
     );
     expect(e.code).toBe("CHANGED");
     expect(readText(configPath(repo))).toBe(before);
+  });
+
+  it.each(SCALAR_VALUES)("writes a %s value back exactly in a block map", (_name, value) => {
+    const repo = makeRepo(BLOCK_SCALAR_CONFIG);
+    const { env } = makeHome();
+    applyEdits("repo", repo, [{ path: ["roles", "coder", "instructions"], value }], env);
+    const raw = readRaw("repo", repo, env) as { roles: { coder: Record<string, unknown> } };
+    expect(raw.roles.coder).toEqual({ profile: "go", instructions: value });
+    expect(typeof raw.roles.coder.instructions).toBe(typeof value);
+  });
+
+  it.each(SCALAR_VALUES)("writes a %s value back exactly in a flow map", (_name, value) => {
+    const repo = makeRepo(FLOW_SCALAR_CONFIG);
+    const { env } = makeHome();
+    applyEdits("repo", repo, [{ path: ["roles", "coder", "instructions"], value }], env);
+    const raw = readRaw("repo", repo, env) as { roles: { coder: Record<string, unknown> } };
+    expect(raw.roles.coder).toEqual({ profile: "go", instructions: value });
+    expect(typeof raw.roles.coder.instructions).toBe(typeof value);
+  });
+
+  it("keeps untouched lines byte-identical for structural edits", () => {
+    const repo = makeRepo(HAND_FORMATTED);
+    const { env } = makeHome();
+    const commandLine = HAND_FORMATTED.split("\n").find((line) => line.includes("command:"))!;
+
+    // Add a key inside the aligned flow map (roles.coder.effort): the coder line changes, the rest is exact.
+    let before = readText(configPath(repo)).split("\n");
+    applyEdits("repo", repo, [{ path: ["roles", "coder", "effort"], value: "high" }], env);
+    let after = readText(configPath(repo)).split("\n");
+    expectUnchangedLinesExact(before, after, "coder:");
+    expect(loadConfig(repo, env).roles.coder!.effort).toBe("high");
+
+    // Add a key in a block map with trailing comments (profiles.go-deepseek.contextWindow).
+    before = readText(configPath(repo)).split("\n");
+    applyEdits("repo", repo, [{ path: ["profiles", "go-deepseek", "contextWindow"], value: 200000 }], env);
+    after = readText(configPath(repo)).split("\n");
+    expectUnchangedLinesExact(before, after, "contextWindow");
+    expect(loadConfig(repo, env).profiles["go-deepseek"]!.contextWindow).toBe(200000);
+
+    // Add a whole new role and a whole new profile.
+    before = readText(configPath(repo)).split("\n");
+    applyEdits("repo", repo, [
+      { path: ["roles", "reviewer"], value: { profile: "go-deepseek", readOnly: true } },
+      { path: ["profiles", "go-fast"], value: { backend: "opencode-go", model: "deepseek-v4.1-flash" } },
+    ], env);
+    after = readText(configPath(repo)).split("\n");
+    expectOriginalLinesSurvive(before, after);
+    expect(loadConfig(repo, env).roles.reviewer!.profile).toBe("go-deepseek");
+    expect(loadConfig(repo, env).profiles["go-fast"]!.model).toBe("deepseek-v4.1-flash");
+
+    // Delete a key inside a flow map (roles.explorer.readOnly).
+    before = readText(configPath(repo)).split("\n");
+    applyEdits("repo", repo, [{ path: ["roles", "explorer", "readOnly"], value: undefined }], env);
+    after = readText(configPath(repo)).split("\n");
+    expectUnchangedLinesExact(before, after, "explorer:");
+    expect(loadConfig(repo, env).roles.explorer!.readOnly).toBeUndefined();
+
+    // Delete a key in a block map (helper.timeoutMinutes).
+    before = readText(configPath(repo)).split("\n");
+    applyEdits("repo", repo, [{ path: ["helper", "timeoutMinutes"], value: undefined }], env);
+    after = readText(configPath(repo)).split("\n");
+    expectUnchangedLinesExact(before, after, "timeoutMinutes");
+    expect(loadConfig(repo, env).helper.timeoutMinutes).toBe(30);
+
+    // The long verify command is never folded.
+    expect(readText(configPath(repo))).toContain(commandLine);
+  });
+
+  it("adds profiles to a null, comment-only or empty-flow models.yaml in block style", () => {
+    // A null `profiles:` value accepts new profiles and keeps the file's comments.
+    const { env: e1 } = makeHome("# shared models\nprofiles:\n");
+    applyEdits("shared", undefined, [
+      { path: ["profiles", "x"], value: { backend: "opencode-go", model: "x" } },
+    ], e1);
+    const t1 = readText(modelsFile(e1));
+    expect(t1).toContain("# shared models");
+    expect(t1).toContain("profiles:");
+    expect(t1).toContain("  x:");
+    expect(t1).not.toContain("profiles: {");
+    expect(readSharedProfiles(e1).x!.model).toBe("x");
+
+    // A comment-only models.yaml keeps its comment and writes the new entry in block style.
+    const { env: e2 } = makeHome("# only a comment\n");
+    applyEdits("shared", undefined, [
+      { path: ["profiles", "x"], value: { backend: "opencode-go", model: "x" } },
+    ], e2);
+    const t2 = readText(modelsFile(e2));
+    expect(t2).toContain("# only a comment");
+    expect(t2).toContain("  x:");
+    expect(readSharedProfiles(e2).x!.model).toBe("x");
+
+    // An empty flow `profiles: {}` is turned into a block map when adding to it.
+    const { env: e3 } = makeHome("profiles: {}\n");
+    applyEdits("shared", undefined, [
+      { path: ["profiles", "x"], value: { backend: "opencode-go", model: "x" } },
+    ], e3);
+    const t3 = readText(modelsFile(e3));
+    expect(t3).toContain("profiles:");
+    expect(t3).toContain("  x:");
+    expect(t3).not.toContain("{}");
+    expect(readSharedProfiles(e3).x!.model).toBe("x");
+  });
+
+  it("MCP server edits keep untouched lines byte-identical", () => {
+    const repo = makeRepo(HAND_FORMATTED);
+    const before = readText(configPath(repo)).split("\n");
+    upsertServer(repo, "brave", { command: "npx", args: ["-y", "@brave/brave-search-mcp-server@2.2.0"] });
+    const after = readText(configPath(repo)).split("\n");
+    // The mcpServers line changes (a server is added); every other line keeps its bytes.
+    expectUnchangedLinesExact(before, after, "mcpServers");
+    expect(loadConfig(repo).helper.mcpServers.brave!.command).toBe("npx");
+    removeServer(repo, "brave");
+    expect(readText(configPath(repo))).toBe(HAND_FORMATTED);
   });
 });

@@ -3,6 +3,7 @@ import { parseConfig, type McpCacheConfig } from "../config.js";
 import {
   configFile,
   docRaw,
+  documentText,
   lockFileFor,
   parseYamlDoc,
   readConfigText,
@@ -140,9 +141,10 @@ export function upsertServer(
       // A YAML null document (~ or null) is an empty config; replace it with a mapping.
       (doc as unknown as { contents: null }).contents = null;
     }
+    const untouched = doc.toString({ lineWidth: 0 });
     doc.setIn(["helper", "mcpServers", name], doc.createNode(cleanEntry(entry)));
     parseConfig(docRaw(doc) ?? {}, file, shared);
-    writeAtomic(file, doc.toString());
+    writeAtomic(file, documentText(file, text, untouched, doc));
   });
 }
 
@@ -159,11 +161,12 @@ export function removeServer(repoRoot: string, name: string): void {
       assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
     }
+    const untouched = doc.toString({ lineWidth: 0 });
     doc.deleteIn(["helper", "mcpServers", name]);
     pruneEmptyBlockMap(doc, ["helper", "mcpServers"]);
     pruneEmptyBlockMap(doc, ["helper"]);
     parseConfig(docRaw(doc) ?? {}, file, shared);
-    writeAtomic(file, doc.toString());
+    writeAtomic(file, documentText(file, text, untouched, doc));
   });
 }
 
@@ -181,6 +184,7 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
       assertServerName(name);
       throw new HarnessError("NOT_FOUND", `MCP server '${name}' not found in ${file}.`);
     }
+    const untouched = doc.toString({ lineWidth: 0 });
     if (roles === undefined) {
       if (doc.getIn(["helper", "mcpServers", name, "roles"], true) === undefined) return;
       doc.deleteIn(["helper", "mcpServers", name, "roles"]);
@@ -190,6 +194,6 @@ export function setServerRoles(repoRoot: string, name: string, roles: string[] |
       doc.setIn(["helper", "mcpServers", name, "roles"], doc.createNode([...roles]));
     }
     parseConfig(docRaw(doc) ?? {}, file, shared);
-    writeAtomic(file, doc.toString());
+    writeAtomic(file, documentText(file, text, untouched, doc));
   });
 }
