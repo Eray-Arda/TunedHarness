@@ -6,6 +6,7 @@ import { removeServer, setServerRoles, upsertServer } from "../helper-mcp/config
 import { launchEnv, setKey, unsetKey } from "../helper-mcp/keys.js";
 import { listModels, testModel } from "../model-check.js";
 import { deleteModelKey, saveModelKey } from "../model-keys.js";
+import { applyMove, planMove } from "../model-move.js";
 import { truncate } from "../text.js";
 import { safeText } from "../watch-format.js";
 import type { AsyncResult, Effect } from "./types.js";
@@ -271,15 +272,28 @@ export function runEffectSync(effect: Effect, ctx: EffectContext): string | unde
       ctx.cancel(effect.id);
       return undefined;
 
-    case "planMove":
-      // Task 13 replaces this with the real move planner.
-      ctx.setStatus("info", "Moving this repo's models to shared is not available yet.");
+    case "planMove": {
+      const repoRoot = requireRepo(ctx.repoRoot);
+      // The process environment only (ctx.env), never launchEnvOf: the launch environment overlays
+      // MCP-store values, and a stored MCP key must not count as an environment key to import.
+      // importKey reads the same environment, and the inherited limits come from it too.
+      const plan = planMove(repoRoot, ctx.env);
+      ctx.deliver({ type: "movePlan", plan });
+      // It writes nothing, so it returns no done text: no "applies from the next helper" status.
       return undefined;
+    }
 
-    case "applyMove":
-      // Task 13 replaces this with the real move applier.
-      ctx.setStatus("info", "Moving this repo's models to shared is not available yet.");
-      return undefined;
+    case "applyMove": {
+      const repoRoot = requireRepo(ctx.repoRoot);
+      // Same process environment as planMove and importKey: never an MCP store value as a key.
+      const report = applyMove(
+        repoRoot,
+        { importKeys: effect.importKeys, storeLimits: effect.storeLimits, expect: effect.expect },
+        ctx.env,
+      );
+      ctx.deliver({ type: "moved", report });
+      return "Moved this repo's models to shared";
+    }
 
     case "mcp":
       return runMcpEffect(effect.effect, ctx);

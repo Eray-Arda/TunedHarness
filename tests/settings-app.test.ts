@@ -12,11 +12,20 @@ import { secretsFile } from "../src/helper-mcp/keys.js";
 import { probeServer } from "../src/helper-mcp/probe.js";
 import { HarnessError } from "../src/errors.js";
 import { getMode } from "../src/state.js";
+import { modelsFile } from "../src/shared-models.js";
 import type { ConfigEdit } from "../src/settings/types.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const FAKE = join(ROOT, "tests", "fixtures", "fake-mcp-server.mjs");
-const ENV_KEYS = ["HARNESS_HOME", "FAKE_PROBE_LEAK_SECRET", "FAKE_MCP_FAIL_LIST_ONCE", "BRAVE_API_KEY"];
+const ENV_KEYS = [
+  "HARNESS_HOME",
+  "FAKE_PROBE_LEAK_SECRET",
+  "FAKE_MCP_FAIL_LIST_ONCE",
+  "BRAVE_API_KEY",
+  "MOVE_KEY",
+  "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+];
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -1061,6 +1070,94 @@ helper:
     await promise;
     active.pop();
   }, 10000);
+});
+
+describe("moving a repo's models to shared through the app", () => {
+  it("moves the model into models.yaml, shows the report and never shows the key value", async () => {
+    process.env.MOVE_KEY = "sk-move-secret-value";
+    writeConfig(`maxParallel: 3
+roles:
+  coder: { profile: p }
+profiles:
+  p: { backend: custom, baseUrl: "http://h:8080", model: m, tokenEnv: MOVE_KEY }
+`);
+    const input = new FakeInput();
+    const output = makeOutput(100, 30);
+    const promise = runSettings({ cwd: repo, input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await waitFor(() => visible(output.chunks.join("")).includes("m  move this repo's models to shared"));
+    // The offer's key hint appears in the footer, and m opens the plan.
+    expect(visible(output.chunks.join(""))).toContain("m move");
+    input.emitData("m");
+    await waitFor(() => visible(output.chunks.join("")).includes("Move these models?"));
+    const planText = visible(output.chunks.join(""));
+    expect(planText).toContain("p  moves to shared");
+    expect(planText).toContain("save MOVE_KEY from the environment");
+    // Tick the environment key option, then confirm.
+    input.emitData(" ");
+    await sleep(10);
+    input.emitData("y");
+    await waitFor(() => visible(output.chunks.join("")).includes("Moved model 'p'"));
+    await waitFor(() => existsSync(modelsFile(process.env)));
+    const config = parseYaml(readFileSync(configFile(), "utf8"));
+    expect(config.profiles?.p).toBeUndefined();
+    const shared = parseYaml(readFileSync(modelsFile(process.env), "utf8"));
+    expect(shared.profiles?.p?.model).toBe("m");
+    expect(shared.profiles?.p?.tokenEnv).toBe("MOVE_KEY");
+    const text = visible(output.chunks.join(""));
+    expect(text).toContain("Moved model 'p' to the shared models file");
+    expect(text).toContain("Saved key MOVE_KEY");
+    expect(text).toContain("Moved this repo's models to shared");
+    // The key value appears nowhere on any screen.
+    expect(text).not.toContain("sk-move-secret-value");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+
+  it("moves nothing and shows the error when the config changes between plan and y", async () => {
+    writeFileSync(
+      modelsFile(process.env),
+      "profiles:\n  shared-p:\n    backend: anthropic\n    model: s\n",
+    );
+    writeConfig(`maxParallel: 3
+roles:
+  coder: { profile: p }
+profiles:
+  p: { backend: anthropic, model: m }
+`);
+    const input = new FakeInput();
+    const output = makeOutput(100, 30);
+    const promise = runSettings({ cwd: repo, input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await waitFor(() => visible(output.chunks.join("")).includes("m  move this repo's models to shared"));
+    input.emitData("m");
+    await waitFor(() => visible(output.chunks.join("")).includes("Move these models?"));
+    // Change the repo config behind the app's back: the new model makes the shown plan stale.
+    writeConfig(`maxParallel: 3
+roles:
+  coder: { profile: p }
+profiles:
+  p: { backend: anthropic, model: m }
+  q: { backend: anthropic, model: other }
+`);
+    input.emitData("y");
+    await waitFor(() => visible(output.chunks.join("")).includes("changed outside"));
+    const last = visible(output.chunks[output.chunks.length - 1] ?? "");
+    // Back on the list, with the error shown once by the shell (not repeated in the body).
+    expect(last).not.toContain("Move these models?");
+    expect(last).toContain("changed outside; nothing was written");
+    expect((last.match(/changed outside/g) ?? []).length).toBe(1);
+    const config = parseYaml(readFileSync(configFile(), "utf8"));
+    expect(config.profiles.p).toBeDefined();
+    expect(config.profiles.q).toBeDefined();
+    const shared = parseYaml(readFileSync(modelsFile(process.env), "utf8"));
+    expect(shared.profiles.p).toBeUndefined();
+    expect(shared.profiles["shared-p"]).toBeDefined();
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
 });
 
 describe("the render-fallback line", () => {

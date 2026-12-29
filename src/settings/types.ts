@@ -75,7 +75,7 @@ export type Effect =
   | { type: "testModel"; id: number; draft: ModelDraft }
   | { type: "cancel"; id: number }
   | { type: "planMove" }
-  | { type: "applyMove"; importKeys: boolean; storeLimits: boolean }
+  | { type: "applyMove"; importKeys: boolean; storeLimits: boolean; expect: MovePlan }
   /** The existing MCP console's effects, run by the shell unchanged. */
   | { type: "mcp"; effect: ConsoleEffect };
 
