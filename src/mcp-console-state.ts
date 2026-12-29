@@ -1,4 +1,4 @@
-import { isReservedMcpEnvName } from "./config.js";
+import { DEFAULT_CACHE_TTL_HOURS, isReservedMcpEnvName, type McpCacheConfig } from "./config.js";
 import { parseCommandLine } from "./helper-mcp/command-line.js";
 import { validServerName, type ServerEntry } from "./helper-mcp/config-edit.js";
 import { PRESETS, findPreset } from "./helper-mcp/presets.js";
@@ -41,6 +41,12 @@ export interface WizardState {
   cacheOn: boolean;
   /** Existing `cache` value preserved when editing with cache still on. */
   originalCache?: ServerEntry["cache"];
+  /** Cache lifetime in hours being typed; editable whenever caching is on. */
+  cacheHoursText: string;
+  /** False until the cache step is entered or a digit is typed; the first digit then replaces the prefilled number. */
+  cacheHoursTouched: boolean;
+  /** True when the cache was already a detailed config; the only case that writes {...detailed, ttlHours}. */
+  hadDetailedCache: boolean;
   error?: string;
 }
 
@@ -252,6 +258,25 @@ function cacheOffered(w: WizardState): boolean {
   return w.env.length > 0 || (w.originalCache !== undefined && w.originalCache !== false);
 }
 
+/** The detailed `cache` config being edited, or undefined when cache is off or absent. */
+function detailedCacheOf(w: WizardState): McpCacheConfig | undefined {
+  const c = w.originalCache;
+  return c !== undefined && c !== false && typeof c === "object" ? c : undefined;
+}
+
+/**
+ * The typed cache lifetime in hours, validated against `mcpCacheSchema` (non-negative, finite).
+ * Empty text or an out-of-range value is an error, not a silent fallback to the old value.
+ */
+function parseCacheHours(text: string): { hours?: number; error?: string } {
+  const trimmed = text.trim();
+  if (trimmed === "") return { error: "Cache lifetime cannot be empty; enter hours, for example 168." };
+  if (!/^\d+$/.test(trimmed)) return { error: "Cache lifetime must be a whole number of hours." };
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) return { error: "Cache lifetime must be zero or more." };
+  return { hours: n };
+}
+
 function freshWizard(flow: "add" | "edit", allRoles: string[]): WizardState {
   return {
     kind: "wizard",
@@ -267,6 +292,9 @@ function freshWizard(flow: "add" | "edit", allRoles: string[]): WizardState {
     ticked: [...allRoles],
     rolesCursor: 0,
     cacheOn: false,
+    cacheHoursText: String(DEFAULT_CACHE_TTL_HOURS),
+    cacheHoursTouched: false,
+    hadDetailedCache: false,
   };
 }
 
@@ -298,6 +326,11 @@ function startEdit(s: ConsoleState, sv: ConsoleServer): ConsoleState {
     rolesCursor: 0,
     originalCache: entry.cache,
     cacheOn: entry.cache !== undefined && entry.cache !== false,
+    cacheHoursText: entry.cache === undefined || entry.cache === false
+      ? String(DEFAULT_CACHE_TTL_HOURS)
+      : String(typeof entry.cache === "object" ? entry.cache.ttlHours ?? DEFAULT_CACHE_TTL_HOURS : DEFAULT_CACHE_TTL_HOURS),
+    cacheHoursTouched: false,
+    hadDetailedCache: entry.cache !== undefined && entry.cache !== false && typeof entry.cache === "object",
   };
   return { ...s, screen };
 }
@@ -324,6 +357,11 @@ function applyPreset(s: ConsoleState, w: WizardState, presetId: string): Console
     rolesCursor: 0,
     originalCache: entry.cache,
     cacheOn: entry.cache !== undefined && entry.cache !== false,
+    cacheHoursText: entry.cache === undefined || entry.cache === false
+      ? String(DEFAULT_CACHE_TTL_HOURS)
+      : String(typeof entry.cache === "object" ? entry.cache.ttlHours ?? DEFAULT_CACHE_TTL_HOURS : DEFAULT_CACHE_TTL_HOURS),
+    cacheHoursTouched: false,
+    hadDetailedCache: entry.cache !== undefined && entry.cache !== false && typeof entry.cache === "object",
   };
   return { ...s, screen };
 }
@@ -380,11 +418,21 @@ function buildEntry(s: ConsoleState, w: WizardState): ServerEntry {
   const roles = selectedRoles(w.ticked, s.roles);
   if (roles !== undefined) entry.roles = roles;
   if (w.cacheOn) {
-    const original = w.originalCache;
-    if (original !== undefined && original !== false && typeof original === "object") {
-      entry.cache = { ...original };
-    } else {
+    // The cache step already blocks an empty or out-of-range lifetime; this is the last line of
+    // defence so a damaged state never writes an invalid cache.
+    const parsed = parseCacheHours(w.cacheHoursText);
+    const hours = parsed.error !== undefined ? DEFAULT_CACHE_TTL_HOURS : parsed.hours!;
+    const detailed = detailedCacheOf(w);
+    if (w.hadDetailedCache && detailed !== undefined) {
+      // Editing an existing detailed cache: keep per-tool lifetimes and ignored-case arguments;
+      // only the lifetime in hours is edited.
+      entry.cache = { ...detailed, ttlHours: hours };
+    } else if (hours === DEFAULT_CACHE_TTL_HOURS) {
+      // No detailed cache and the default lifetime: keep writing `cache: true`.
       entry.cache = true;
+    } else {
+      // A non-default lifetime with no detailed cache; cleanEntry writes only the non-empty fields.
+      entry.cache = { ttlHours: hours, tools: {}, ignoreCaseArgs: [] };
     }
   }
   return entry;
@@ -433,7 +481,8 @@ function startTest(s: ConsoleState, name: string): { state: ConsoleState; effect
   return { state: { ...s, screen }, effects: [{ type: "probe", name }] };
 }
 
-function backToList(s: ConsoleState, preferred?: string): ConsoleState {
+/** Back to the list screen, keeping the selection (or `preferred` when it still exists). */
+export function backToList(s: ConsoleState, preferred?: string): ConsoleState {
   const selected = preferred !== undefined && s.servers.some((sv) => sv.name === preferred)
     ? preferred
     : s.selected;
@@ -457,7 +506,8 @@ function reduceWizard(s: ConsoleState, w: WizardState, k: Key, ctx: ConsoleConte
   if (isEscape(k)) {
     const back = backStep(w);
     if (back === "list") return { state: backToList(s), effects };
-    return { state: { ...s, screen: { ...w, step: back, error: undefined } }, effects };
+    // Re-arming on entry: the first digit typed on the cache step replaces the shown number.
+    return { state: { ...s, screen: { ...w, step: back, cacheHoursTouched: false, error: undefined } }, effects };
   }
 
   if (w.step === "preset") {
@@ -563,23 +613,43 @@ function reduceWizard(s: ConsoleState, w: WizardState, k: Key, ctx: ConsoleConte
           return { state: { ...s, screen: { ...w, error: "Select at least one role." } }, effects };
         }
         const step: WizardStep = cacheOffered(w) ? "cache" : "confirm";
-        return { state: { ...s, screen: { ...w, step, error: undefined } }, effects };
+        return { state: { ...s, screen: { ...w, step, cacheHoursTouched: false, error: undefined } }, effects };
       }
     }
     return { state: s, effects };
   }
 
   if (w.step === "cache") {
+    // The lifetime in hours is editable whenever caching is on; digits and backspace only work
+    // then, so the hint line only mentions digits while they do.
+    if (w.cacheOn) {
+      if (k.name === "char" && /[0-9]/.test(k.ch)) {
+        // The first digit typed after entering the step replaces the prefilled number.
+        const next = w.cacheHoursTouched ? w.cacheHoursText + k.ch : k.ch;
+        return { state: { ...s, screen: { ...w, cacheHoursText: next, cacheHoursTouched: true, error: undefined } }, effects };
+      }
+      if (k.name === "backspace") {
+        return { state: { ...s, screen: { ...w, cacheHoursText: backspaceText(w.cacheHoursText), error: undefined } }, effects };
+      }
+    }
     if (k.name === "char" && k.ch === "y") {
-      return { state: { ...s, screen: { ...w, cacheOn: true } }, effects };
+      return { state: { ...s, screen: { ...w, cacheOn: true, error: undefined } }, effects };
     }
     if (k.name === "char" && k.ch === "n") {
-      return { state: { ...s, screen: { ...w, cacheOn: false } }, effects };
+      return { state: { ...s, screen: { ...w, cacheOn: false, error: undefined } }, effects };
     }
     if ((k.name === "char" && k.ch === " ") || k.name === "up" || k.name === "down") {
-      return { state: { ...s, screen: { ...w, cacheOn: !w.cacheOn } }, effects };
+      return { state: { ...s, screen: { ...w, cacheOn: !w.cacheOn, error: undefined } }, effects };
     }
     if (isEnter(k)) {
+      // An empty or out-of-range lifetime is an error on the step, never a silent fallback;
+      // the hours only matter while caching is on.
+      if (w.cacheOn) {
+        const parsed = parseCacheHours(w.cacheHoursText);
+        if (parsed.error !== undefined) {
+          return { state: { ...s, screen: { ...w, error: parsed.error } }, effects };
+        }
+      }
       return { state: { ...s, screen: { ...w, step: "confirm", error: undefined } }, effects };
     }
     return { state: s, effects };
