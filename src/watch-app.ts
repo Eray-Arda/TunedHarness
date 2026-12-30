@@ -388,7 +388,7 @@ export async function runWatchApp(
   const stopJob = (jobId: string): void => {
     const before = lastJobs.find((j) => j.id === jobId);
     try {
-      const res = mgr.cancel(jobId);
+      const res = mgr.cancel(jobId, "user");
       if ((before && before.state !== "queued" && before.state !== "running") || res.state !== "cancelled") {
         setOutcomeNotice("already finished");
       } else {

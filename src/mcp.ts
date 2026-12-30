@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -19,6 +19,7 @@ import { repoRootOf } from "./git.js";
 import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
 import { listMessages, MESSAGE_PREVIEW_CHARS, messageLabel, type MessageFrom } from "./messages.js";
 import { getMode } from "./state.js";
+import { codexThread } from "./wake.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
@@ -31,7 +32,7 @@ function taskPreview(task: string): string {
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
 const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
-  "messages.js", "transcript.js", "text.js",
+  "messages.js", "transcript.js", "text.js", "notify.js", "wake.js",
   "runtime/binding.js", "runtime/native-launch.js",
   "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
   "helper-mcp/probe.js", "helper-mcp/probe-transport.js", "helper-mcp/redact.js", "helper-mcp/view.js",
@@ -85,7 +86,10 @@ export function shouldRefuse(env: NodeJS.ProcessEnv): boolean {
 
 export function createServer(
   repoRoot: string,
-  opts: JobManagerOptions & { /** Where the compiled modules live. */ codeDir?: string } = {},
+  opts: JobManagerOptions & {
+    /** Where the compiled modules live. */ codeDir?: string;
+    /** How often to check unfinished jobs without a tool call; defaults to 30 s. */ heartbeatMs?: number;
+  } = {},
 ): McpServer {
   const jobs = new JobManager(repoRoot, opts);
   // Best-effort stale cleanup once per server startup, deferred so creating/connecting the server is not
@@ -130,7 +134,40 @@ export function createServer(
       withMessages ? messageViews(job) : undefined,
     );
   };
-  const runWith = <A>(fn: (a: A) => object | Promise<object>) => (a: A) => run(() => fn(a))();
+  const runWith = <A>(fn: (a: A, meta?: unknown) => object | Promise<object>) =>
+    (a: A, extra?: { _meta?: unknown }) => run(() => fn(a, extra?._meta))();
+
+  // The orchestrator no longer polls, so nothing else would notice a crashed runner or restart a stuck queue.
+  let heartbeat: NodeJS.Timeout | undefined;
+  const watchUnfinished = () => {
+    if (heartbeat !== undefined) return;
+    heartbeat = setInterval(() => {
+      let unfinished = false;
+      try {
+        if (existsSync(jobsDir(repoRoot))) {
+          jobs.tickIfFree();
+          unfinished = jobs.listJobs().some((j) => j.state === "queued" || j.state === "running");
+        }
+      } catch { unfinished = true; /* try again next time */ }
+      if (!unfinished) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+    }, opts.heartbeatMs ?? 30_000);
+    heartbeat.unref();
+  };
+  /** Remember who to wake when the job ends. `wake: true` tells a Codex caller that it will be woken. */
+  const wakeCaller = (jobId: string, meta: unknown): { wake?: true } => {
+    const thread = codexThread(meta);
+    watchUnfinished();
+    // The job is already started: failing to note its session must not look like a failed call.
+    try {
+      const { state } = jobs.setCodexThread(jobId, thread);
+      return thread !== undefined && (state === "queued" || state === "running") ? { wake: true } : {};
+    } catch {
+      return {};
+    }
+  };
 
   server.registerTool(
     "dispatch",
@@ -139,7 +176,8 @@ export function createServer(
         "Start a helper on a task. Returns IMMEDIATELY with a jobId; the helper (a headless Claude Code on the role's " +
         "configured model) runs in the background in its own isolated git worktree and branch, so it never touches your " +
         "working tree. Dispatch several independent tasks to run them in parallel (extra jobs queue past maxParallel). " +
-        "Next: call `wait` with the jobId(s), then `result`, and READ the changes with `diff` before calling `merge`. " +
+        "Next: end your turn if you will be woken when the job ends (in Codex the reply then has `wake: true`; in Claude Code the " +
+        "orchestrate skill must be loaded), otherwise call `wait`. Then call `result`, and READ the changes with `diff` before calling `merge`. " +
         "Give the helper a self-contained task; it cannot see this conversation. " +
         "`goal` is an optional one-sentence reason the helper is started (what it is for); it is stored with the job and shown on `harness watch`. " +
         "`role` must be one of the roles in .harness/config.yaml; `baseRef` defaults to HEAD. " +
@@ -174,7 +212,10 @@ export function createServer(
     runWith(async (a: {
       role: string; task: string; baseRef?: string; dependsOn?: string[]; dependsOnMode?: "done" | "merged";
       effort?: "high" | "max"; goal?: string;
-    }) => jobs.dispatch(a)),
+    }, meta) => {
+      const r = await jobs.dispatch(a);
+      return { ...r, ...wakeCaller(r.jobId, meta) };
+    }),
   );
 
   server.registerTool(
@@ -184,7 +225,7 @@ export function createServer(
         "Continue a done or failed job by resuming (--resume) its helper session in the same worktree and branch; faster and cheaper " +
         "than a fresh helper because the model keeps its context. Use this to fix review feedback or a failed verification gate. " +
         "Only works when the job recorded a session id and its worktree still exists (not merged/cleaned). " +
-        "Next: call `wait`, then `result`; merge only after reading the updated diff. " +
+        "Next: as after `dispatch`, end your turn if you will be woken, otherwise call `wait`; then `result`. Merge only after reading the updated diff. " +
         "Helpers run at effort high by default; use \"max\" for more demanding tasks (design, hard debugging, changes across many modules).",
       inputSchema: {
         jobId: z.string().describe("Job id of a done or failed job to resume."),
@@ -194,7 +235,10 @@ export function createServer(
         ),
       },
     },
-    runWith(async (a: { jobId: string; task: string; effort?: "high" | "max" }) => jobs.followUp(a.jobId, a.task, a.effort)),
+    runWith(async (a: { jobId: string; task: string; effort?: "high" | "max" }, meta) => {
+      const r = await jobs.followUp(a.jobId, a.task, a.effort);
+      return { ...r, ...wakeCaller(r.jobId, meta) };
+    }),
   );
 
   server.registerTool(
@@ -242,8 +286,13 @@ export function createServer(
         ),
       },
     },
-    runWith(async (a: { jobId: string; text: string; interrupt?: boolean }) =>
-      jobs.message(a.jobId, "orchestrator", a.text, { interrupt: a.interrupt === true })),
+    runWith(async (a: { jobId: string; text: string; interrupt?: boolean }, meta) => {
+      const r = await jobs.message(a.jobId, "orchestrator", a.text, { interrupt: a.interrupt === true });
+      if (!r.ok) return r;
+      // A message to an unfinished job from another host leaves the session that started it in charge.
+      const restarted = r.delivery === "restarted" || r.delivery === "waiting_for_slot" || r.delivery === "waiting_for_keys";
+      return restarted || codexThread(meta) !== undefined ? { ...r, ...wakeCaller(a.jobId, meta) } : r;
+    }),
   );
 
   server.registerTool(
@@ -259,7 +308,7 @@ export function createServer(
         "When filtering or limiting hides jobs the response also carries `total` (jobs before filtering) and `shown` (jobs listed). " +
         "Both are ignored when jobId is given. " +
         "Each job also carries `messages` ([{from, label, text}], text cut to 200 chars) when messages were sent to it. " +
-        "Returns immediately; use `wait` to block until jobs finish.",
+        "Returns immediately. Do not call it in a loop to wait for jobs (see `dispatch`).",
       inputSchema: {
         jobId: z.string().optional().describe("A single job id; omit for all jobs."),
         state: z.enum(["queued", "running", "done", "failed", "cancelled", "merged"]).optional().describe(
@@ -296,6 +345,7 @@ export function createServer(
     {
       description:
         "Block until all the given jobs reach a final state or timeoutSec elapses (default 300, max 600). " +
+        "Not needed when you are woken as jobs end (see `dispatch`). " +
         "Returns the jobs, `timedOut`, `anyFailed` (whether any watched job is in state failed) and `stalled` " +
         "(ids of running jobs with lastActivityAt older than helper.stallMinutes); if timedOut is true the jobs are still running, so call `wait` again. " +
         "Set `returnOnProblem: true` to return as soon as any watched job has failed or looks stalled instead of waiting for all jobs: " +
