@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Packed past versions of this repository for the benchmark; never touch its bytes or show it as a diff.
+scripts/benchmark/snapshots.json.br binary linguist-generated

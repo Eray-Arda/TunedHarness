@@ -3,7 +3,7 @@
 // Part roles compares role instructions on DeepSeek and needs no qwen4 server; --jobs sets how many run at once.
 //   BENCH_QWEN_URL=http://host:port node scripts/benchmark/run.mjs --part pilot --out DIR [--reps N] [--widths 1,4] [--tasks N] [--until EPOCH] [--dry]
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runId } from "./run-one.mjs";
@@ -71,6 +71,15 @@ export function faultCounter(limit = 6) {
   return { note(lane, fault) { inRow[lane] = fault ? (inRow[lane] ?? 0) + 1 : 0; }, stop: (lane) => (inRow[lane] ?? 0) >= limit };
 }
 
+/** The version of the harness under test, for the records. Outside a git checkout (a ZIP download) it is "unknown". */
+export function benchCommit(root = ROOT) {
+  try {
+    const [top, commit] = git(root, ["rev-parse", "--show-toplevel", "--short", "HEAD"]).trim().split("\n");
+    // A copy inside some other repository must not be given that repository's commit.
+    return realpathSync(top) === realpathSync(root) && commit ? commit : "unknown";
+  } catch { return "unknown"; }
+}
+
 function runChild(run, out, commit) {
   const args = [join(ROOT, "scripts/benchmark/run-one.mjs"), "--task", run.task, "--setup", run.setup, "--rep", String(run.rep), "--out", out,
     ...(run.tag ? ["--tag", run.tag] : []), ...(run.context ? ["--context", String(run.context)] : []), ...(run.variant ? ["--variant", run.variant] : [])];
@@ -93,7 +102,7 @@ async function main() {
   const needsQwen = batches.some((b) => b.runs.some((r) => r.lane === "qwen"));
   if ((needsQwen && !process.env.BENCH_QWEN_URL) || !process.env.OPENCODE_API_KEY) throw new Error("BENCH_QWEN_URL and OPENCODE_API_KEY must be set");
   mkdirSync(out, { recursive: true });
-  const commit = git(ROOT, ["rev-parse", "--short", "HEAD"]).trim();
+  const commit = benchCommit();
   const log = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); appendFileSync(join(out, "progress.log"), l + "\n"); };
   let done = 0;
   const faults = faultCounter();

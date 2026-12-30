@@ -1,7 +1,7 @@
 // Six read-only investigations. Every question has a short answer that was checked against the code.
 import { PARCEL_FILES, RELAY_FILES } from "../fixtures/explore.mjs";
 
-const SNAPSHOT = "911c99d";
+const SNAPSHOT = "explorer/start";
 export function questions(intro, list) {
   return [intro, "", ...list.map((q, i) => `Q${i + 1}. ${q}`), "",
     "In your final message answer every question on its own line, starting with A1:, A2: and so on. Keep each answer",

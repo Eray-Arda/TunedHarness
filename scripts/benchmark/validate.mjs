@@ -1,21 +1,11 @@
 #!/usr/bin/env node
 // Checks every task before it is used: hidden tests must fail on the start and pass on the reference answer.
-import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { CODER_TASKS } from "./tasks/coder.mjs";
 import { REVIEWER_TASKS, plant } from "./tasks/reviewer.mjs";
 import { ROLE_TASKS } from "./tasks/roles.mjs";
-import { ROOT, git, makeBase, removeBase, runHidden, taskFiles, writeTree } from "./scratch.mjs";
+import { ROOT, makeBase, referenceFiles, removeBase, runHidden, taskFiles, writeTree } from "./scratch.mjs";
 const { runVerification } = await import(join(ROOT, "dist/verify.js"));
-
-export function referenceFiles(task) {
-  if (task.referenceCommit) {
-    const changed = git(ROOT, ["diff", "--name-only", task.snapshot, task.referenceCommit, "--", "src"]).split("\n").filter(Boolean);
-    return Object.fromEntries(changed.map((p) => [p, git(ROOT, ["show", `${task.referenceCommit}:${p}`])]));
-  }
-  const dir = join(ROOT, "scripts/benchmark/reference", task.id);
-  return existsSync(dir) ? Object.fromEntries(readdirSync(dir).map((f) => [`src/${f}`, readFileSync(join(dir, f), "utf8")])) : null;
-}
 
 async function check(task, base) {
   const start = taskFiles(task);
