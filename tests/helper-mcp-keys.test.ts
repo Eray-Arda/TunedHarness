@@ -189,7 +189,7 @@ describe("harness key store", () => {
   });
 });
 
-describe("harness key store locking", { timeout: 30_000 }, () => {
+describe("harness key store locking", () => {
   const WORKER_SOURCE = `
 import { existsSync, writeFileSync } from "node:fs";
 const [keysModule, home, id, iterationsRaw, readyPath, startPath] = process.argv.slice(1);

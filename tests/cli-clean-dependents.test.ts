@@ -118,7 +118,7 @@ afterEach(() => {
   }
 });
 
-describe("cleanCmd protects dependencies of queued/running jobs", { timeout: 20_000 }, () => {
+describe("cleanCmd protects dependencies of queued/running jobs", () => {
   it("keeps dependencies referenced in done, merged and running modes; removes unreferenced jobs", async () => {
     const repo = makeRepo();
     const byQueued = fakeJob(repo, "dep-queued", "merged");

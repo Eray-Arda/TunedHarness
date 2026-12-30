@@ -105,7 +105,7 @@ afterEach(async () => {
   }
 });
 
-describe("findings on jobs", { timeout: 30_000 }, () => {
+describe("findings on jobs", () => {
   it("a read-only role job stores findings and result exposes them with the readOnly note", async () => {
     process.env.FAKE_MODE = "findings";
     const repo = makeRepo();

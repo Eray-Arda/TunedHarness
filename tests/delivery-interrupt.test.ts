@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -38,16 +39,6 @@ function collect(stdin: PassThrough): Written[] {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(cond: () => boolean, ms = 1000): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (cond()) return true;
-    await sleep(5);
-  }
-  return cond();
-}
 
 function controlRequests(lines: Written[]): Written[] {
   return lines.filter((l) => l.json.type === "control_request");
@@ -224,6 +215,7 @@ describe("delivery interrupt", () => {
   });
 
   it("fallback sends held messages", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const stdin = new PassThrough();
     const lines = collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin, interruptFallbackMs: 50 });
@@ -234,7 +226,9 @@ describe("delivery interrupt", () => {
     await tick();
     expect(controlRequests(lines)).toHaveLength(1);
     expect(lines.filter((l) => l.json.type === "user")).toHaveLength(1);
-    expect(await until(() => listMessages(dir)[0].state === "sent")).toBe(true);
+    expect(listMessages(dir)[0].state).toBe("queued");
+    vi.advanceTimersByTime(50);
+    expect(listMessages(dir)[0].state).toBe("sent");
     await tick();
     const userLines = lines.filter((l) => l.json.type === "user");
     expect(userLines).toHaveLength(2);
@@ -244,6 +238,7 @@ describe("delivery interrupt", () => {
   });
 
   it("late result after fallback keeps stdin open", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const stdin = new PassThrough();
     const lines = collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin, interruptFallbackMs: 50 });
@@ -253,7 +248,9 @@ describe("delivery interrupt", () => {
     d.poll();
     await tick();
     expect(controlRequests(lines)).toHaveLength(1);
-    expect(await until(() => listMessages(dir)[0].state === "sent")).toBe(true);
+    expect(listMessages(dir)[0].state).toBe("queued");
+    vi.advanceTimersByTime(50);
+    expect(listMessages(dir)[0].state).toBe("sent");
     d.handle({ type: "result", subtype: "error_during_execution", is_error: true });
     await tick();
     expect(d.closed).toBe(false);

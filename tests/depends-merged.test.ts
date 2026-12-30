@@ -296,7 +296,7 @@ describe("mergeMainHead", () => {
   });
 });
 
-describe("dependsOnMode 'merged' through the runner", { timeout: 30_000 }, () => {
+describe("dependsOnMode 'merged' through the runner", () => {
   it("waits for the dependency to be merged, then starts from the current main HEAD", async () => {
     const repo = makeRepo();
     const m = mgr(repo);

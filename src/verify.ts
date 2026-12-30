@@ -354,7 +354,8 @@ export async function runVerification(input: {
       }
     });
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    // A process the command left behind can still be writing here: a failed cleanup must not replace the result.
+    try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
   }
 }
 

@@ -131,7 +131,7 @@ afterEach(async () => {
   }
 });
 
-describe("runner robustness", { timeout: 45_000 }, () => {
+describe("runner robustness", () => {
   it("does not spawn a helper when cancelled during worktree setup", async () => {
     const repo = makeRepo();
     const cfg = join(repo, ".harness", "config.yaml");

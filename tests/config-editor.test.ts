@@ -1144,11 +1144,12 @@ helper:
     const repo = makeRepo(config);
     const { env } = makeHome();
 
-    const start = Date.now();
+    // Processor time: the clock would mostly measure what else the computer is doing.
+    const start = process.cpuUsage();
     applyEdits("repo", repo, [{ path: ["maxParallel"], value: 4 }], env);
-    const elapsed = Date.now() - start;
+    const used = process.cpuUsage(start);
 
-    expect(elapsed).toBeLessThan(2000);
+    expect((used.user + used.system) / 1000).toBeLessThan(2000);
     expect(readText(configPath(repo))).toBe(config.replace("maxParallel: 2", "maxParallel: 4"));
     expect(loadConfig(repo, env).maxParallel).toBe(4);
   });

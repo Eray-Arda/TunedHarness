@@ -164,7 +164,7 @@ afterEach(async () => {
   }
 });
 
-describe("status filtering", { timeout: 30_000 }, () => {
+describe("status filtering", () => {
   it("exposes optional state and limit in the schema and description", async () => {
     const client = await connect(makeRepo());
     const { tools } = await client.listTools();

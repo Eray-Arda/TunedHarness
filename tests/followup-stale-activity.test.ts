@@ -196,7 +196,7 @@ describe("readCurrentActivity with stream offset", () => {
   });
 });
 
-describe("followUp current activity starts at the new run's stream offset", { timeout: 30_000 }, () => {
+describe("followUp current activity starts at the new run's stream offset", () => {
   it("records streamStartOffset at the second run start and shows only second-run actions", async () => {
     const repo = makeRepo();
     process.env.HARNESS_CLAUDE_BIN = writeFakeHelper(repo);

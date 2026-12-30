@@ -120,7 +120,7 @@ describe("native file tools", () => {
   });
 });
 
-describe.runIf(SANDBOX)("native tool queue", { timeout: 20_000 }, () => {
+describe.runIf(SANDBOX)("native tool queue", () => {
   it("runs a read issued during a shell command only after the command", async () => {
     const tools = createWorkspaceTools(config);
     const shell = tools.invoke("bash", { command: "sleep 0.5; echo done > marker" });
@@ -150,7 +150,7 @@ describe.runIf(SANDBOX)("native tool queue", { timeout: 20_000 }, () => {
   });
 });
 
-describe.runIf(MAC)("macOS shell signals", { timeout: 20_000 }, () => {
+describe.runIf(MAC)("macOS shell signals", () => {
   it("can signal its own children", async () => {
     const out = await createWorkspaceTools(config).invoke("bash", { command: "sleep 3 & kill $! && echo killed" });
     expect(out.ok && (out.value as { output: string }).output).toBe("killed");
@@ -164,7 +164,7 @@ describe("native web fetch", () => {
   });
 });
 
-describe("native bridge redaction", { timeout: 20_000 }, () => {
+describe("native bridge redaction", () => {
   it("redacts string values without corrupting frames or missing escaped keys", async () => {
     const root = resolve(import.meta.dirname, "..");
     const worktree = config.worktree;

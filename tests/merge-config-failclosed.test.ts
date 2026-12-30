@@ -68,7 +68,7 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-describe("merge fails closed when the config is unusable", { timeout: 20_000 }, () => {
+describe("merge fails closed when the config is unusable", () => {
   it("refuses a real merge when config is invalid or missing, changing nothing", async () => {
     for (const broken of ["invalid", "missing"] as const) {
       const repo = makeRepo();

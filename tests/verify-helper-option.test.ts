@@ -91,7 +91,7 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-describe("verifyCommit passes the loaded helper config", { timeout: 20_000 }, () => {
+describe("verifyCommit passes the loaded helper config", () => {
   it("passes cfg.helper explicitly to runConfiguredVerification", async () => {
     state.opts.length = 0;
     const repo = makeRepo();

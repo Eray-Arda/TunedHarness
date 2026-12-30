@@ -87,7 +87,7 @@ afterEach(() => {
   }
 });
 
-describe("result tool output", { timeout: 30_000 }, () => {
+describe("result tool output", () => {
   it("removes the duplicated findings block from summary and previews the task", async () => {
     process.env.FAKE_MODE = "findings";
     const repo = makeRepo();

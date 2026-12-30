@@ -148,7 +148,7 @@ afterEach(async () => {
   repos.length = 0;
 });
 
-describe("JobManager.followUp resets lastActivityAt", { timeout: 15_000 }, () => {
+describe("JobManager.followUp resets lastActivityAt", () => {
   it("clears an old lastActivityAt so the resumed job does not look stalled", async () => {
     const repo = makeRepo();
     const id = "fu-old-activity";

@@ -131,7 +131,7 @@ afterEach(async () => {
   }
 });
 
-describe("runner messages", { timeout: 30_000 }, () => {
+describe("runner messages", () => {
   it("gives a message sent right after a stop to the restarted run, not the dying helper", async () => {
     process.env.FAKE_MODE = "ignore-term";
     const repo = makeRepo();

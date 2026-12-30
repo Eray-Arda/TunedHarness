@@ -77,7 +77,7 @@ afterEach(() => {
   }
 });
 
-describe("peek and message MCP tools", { timeout: 30_000 }, () => {
+describe("peek and message MCP tools", () => {
   it("peek returns the transcript and a cursor; the cursor returns only new entries", async () => {
     const repo = makeRepo();
     const client = await connect(repo);
