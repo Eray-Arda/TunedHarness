@@ -9,7 +9,7 @@ import { modelsFile, readSharedProfiles } from "./shared-models.js";
 import { resolveModelKey } from "./model-keys.js";
 import { listModels } from "./model-check.js";
 import { HarnessError } from "./errors.js";
-import { deleteBranch, dirtyFiles, gitignoreState, isTracked, removeWorktree, repoRootOf } from "./git.js";
+import { assertNoShippedLinks, deleteBranch, dirtyFiles, gitignoreState, isTracked, removeWorktree, repoRootOf } from "./git.js";
 import {
   type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, protectedByDependentsOf, readJob, runTeardown,
 } from "./jobs.js";
@@ -194,6 +194,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   const root = repoRootOf(cwd);
   const tpl = template();
   const body = tpl.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+  assertNoShippedLinks(root, [".gitignore", ".harness/config.yaml", ...SETUP_IGNORES.map(([, , file]) => file)]);
   checkHostConfigs(root);
 
   const cfg = join(root, ".harness", "config.yaml");

@@ -23,8 +23,8 @@ An MCP server can be handed keys. Listing a variable name in its `env` gives it 
 
 Also check:
 
-- `worktree.copy` and `worktree.link`: they bring paths from your checkout to helpers and checks. `worktree.copy` follows symlinks, so a listed path can copy files from outside the repository into a worktree.
-- `.harness/jobs`: delete it if it came with the repository. The harness trusts these job records, and a record in them can start a helper without a `dispatch` from you.
+- `worktree.copy` and `worktree.link`: they bring paths from your checkout to helpers and checks. A link committed in the repository cannot make `worktree.copy` bring in files from outside it; links you made yourself are followed.
+- `.harness/jobs`, only if you unpacked the project from an archive instead of cloning it: delete it. The harness ignores job records that git tracks, but it cannot tell where untracked ones came from.
 - `.mcp.json`, `.claude/` and `.codex/config.toml`: your own host session (Claude Code or Codex) reads them under its own trust rules. `harness init` keeps an existing `harness` server entry, so check its command.
 
 ## What counts
@@ -35,6 +35,8 @@ Useful reports include:
 - a credential reaching a helper's shell, a log or a file in the repo
 - shell network access that the config does not allow
 - a repository's contents running code on your machine outside the sandbox, other than through the config keys above
+- a helper's branch running code outside the sandbox when it is merged or reverted, for example through a hook kept in the repository
+- a committed job record or link making the harness start a helper, or read or write files outside the repository
 - a Claude Code helper loading the repository's own Claude settings (`.claude/settings.json` or `settings.local.json`), for example running a hook committed there
 - a variable outside [the helper's fixed list](docs/REFERENCE.md#variables-a-helper-inherits) reaching a helper, unless you or the config's MCP servers named it
 - an environment variable being used as a model key for a server you did not choose. It may go only to OpenCode Go (`OPENCODE_API_KEY`), DeepSeek (`DEEPSEEK_API_KEY`), or a model in your own `$HARNESS_HOME/models.yaml` with the same variable and address
@@ -46,5 +48,6 @@ These are documented in the [reference](docs/REFERENCE.md#how-helpers-run-and-wh
 - The sandbox is a guard against mistakes, not a hard security boundary.
 - Helpers can write git objects and refs, because worktrees share the main `.git` directory.
 - `worktree.teardown` runs outside the sandbox in a worktree the helper has edited. Do not let it call scripts from that worktree.
+- Merges and reverts skip git hooks kept in the repository, but your own hooks in `.git/hooks` still run. If one of them calls a script or tool config from the repository, it runs the helper's version. The same is true of your next commit after a merge, so review the diff first.
 - MCP servers start in the helper's worktree, outside the sandbox. On a follow-up that worktree holds the helper's edits, so do not let a server run files from it.
 - The experimental native runtime is weaker on macOS: a helper's shell can read API keys from the environment of your other processes, and a process that detaches itself can outlive the job. See its [current limits](docs/NATIVE_RUNTIME.md#current-limits).

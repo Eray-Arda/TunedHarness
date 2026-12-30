@@ -3,9 +3,12 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse, stringify } from "smol-toml";
 import { HarnessError } from "./errors.js";
+import { assertNoShippedLinks } from "./git.js";
 import { ALWAYS_ALLOWED, HARNESS_TOOLS, type Mode } from "./state.js";
 
 const PREFIX = "mcp__harness__";
+const CLAUDE_SETTINGS = ".claude/settings.local.json";
+const CODEX_CONFIG = ".codex/config.toml";
 
 /** Write via a temp file and rename so a crash never leaves a truncated settings file. */
 function writeAtomic(file: string, text: string): void {
@@ -121,7 +124,8 @@ function withoutHarnessTables(text: string): string {
  * table-like lines in multi-line strings) are detected by re-parsing and rewritten in full.
  */
 export function writeCodexConfig(root: string, cfg: Record<string, any>): void {
-  const file = join(root, ".codex", "config.toml");
+  assertNoShippedLinks(root, [CODEX_CONFIG]);
+  const file = join(root, CODEX_CONFIG);
   const original = readText(file);
   const full = stringify(cfg) + "\n";
   const intended = parse(full);
@@ -145,6 +149,7 @@ export function writeCodexConfig(root: string, cfg: Record<string, any>): void {
 export function applyClaudePermissions(repoRoot: string, mode: Mode): void {
   const dir = join(repoRoot, ".claude");
   const file = join(dir, "settings.local.json");
+  assertNoShippedLinks(repoRoot, [CLAUDE_SETTINGS]);
   const settings = readClaudeSettings(repoRoot);
   const permissions = (settings.permissions ??= {});
   const kept = ((permissions.allow ?? []) as unknown[]).filter(
