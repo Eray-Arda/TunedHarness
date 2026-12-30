@@ -479,9 +479,7 @@ export const modelsTab: Tab<ModelsState> = {
       const draftName = wizardName(wizardDraft);
       if (data.models.some((r) => r.name === draftName)) wizardDraft = undefined;
     }
-    return wizardDraft === undefined
-      ? { ...state, screen: listScreen(next) }
-      : { ...state, screen: listScreen(next), wizardDraft };
+    return { ...state, screen: listScreen(next), wizardDraft };
   },
 
   reduce(state: ModelsState, key: Key, data: SettingsData): { state: ModelsState; effects: Effect[] } {
@@ -684,7 +682,10 @@ export const modelsTab: Tab<ModelsState> = {
   clearSecrets(state: ModelsState): ModelsState {
     let next = state;
     if (next.draft !== undefined) {
-      next = { ...next, draft: { ...next.draft, typedKey: undefined, keyInput: null } };
+      next = {
+        ...next,
+        draft: { ...next.draft, typedKey: undefined, typedKeyDestination: undefined, keyInput: null },
+      };
     }
     if (next.wizardDraft !== undefined) {
       next = { ...next, wizardDraft: clearWizardSecrets(next.wizardDraft) };
@@ -695,13 +696,23 @@ export const modelsTab: Tab<ModelsState> = {
         ...next,
         screen: {
           kind: "form",
-          form: { ...form, typedKey: undefined, keyInput: form.keyInput !== null ? { text: "" } : null },
+          form: {
+            ...form,
+            typedKey: undefined,
+            typedKeyDestination: undefined,
+            keyInput: form.keyInput !== null ? { text: "" } : null,
+          },
         },
       };
     } else if (next.screen.kind === "test") {
       const test = next.screen.test;
       const from = test.from !== "list"
-        ? { ...test.from, typedKey: undefined, keyInput: test.from.keyInput !== null ? { text: "" } : null }
+        ? {
+          ...test.from,
+          typedKey: undefined,
+          typedKeyDestination: undefined,
+          keyInput: test.from.keyInput !== null ? { text: "" } : null,
+        }
         : test.from;
       next = { ...next, screen: { kind: "test", test: { ...test, draft: { profile: test.draft.profile }, from } } };
     } else if (next.screen.kind === "wizard") {
@@ -717,8 +728,14 @@ export const modelsTab: Tab<ModelsState> = {
    * A failed effect: the shell shows the message. A submitted form or wizard comes back from its
    * draft with everything typed but without the secret; an open form stays open and drops the
    * secret. A submitted wizard whose model is already saved returns to the list on that model.
+   * A failed delete returns to the list so the next try reads the raw entry again. On CHANGED (the
+   * file changed outside) the edit form returns to the list with its selection, which shows the
+   * reloaded value instead of reopening stale typed text; the wizard keeps its recovery.
    */
-  failed(state: ModelsState, _message: string, data: SettingsData): ModelsState {
+  failed(state: ModelsState, _message: string, data: SettingsData, code?: string): ModelsState {
+    if (state.screen.kind === "delete") {
+      return { ...state, screen: listScreen(state.screen.del.name) };
+    }
     if (state.screen.kind === "move") {
       // The shell shows the failure once; the move screen returns to the list without repeating it.
       return {
@@ -744,13 +761,30 @@ export const modelsTab: Tab<ModelsState> = {
         screen: { kind: "wizard", wizard: restoreWizardAfterFailure(draft, data) },
       };
     }
+    if (code === "CHANGED") {
+      if (state.draft !== undefined) {
+        // refresh() already moved the selection on the list; only the stale draft is dropped.
+        return { ...state, draft: undefined };
+      }
+      if (state.screen.kind === "form") {
+        return { ...state, screen: listScreen(state.screen.form.rowName) };
+      }
+      return state;
+    }
     if (state.screen.kind === "form") {
       const form = state.screen.form;
       return {
         ...state,
         screen: {
           kind: "form",
-          form: { ...form, typedKey: undefined, keyInput: null, pickInput: null, askLeave: false },
+          form: {
+            ...form,
+            typedKey: undefined,
+            typedKeyDestination: undefined,
+            keyInput: null,
+            pickInput: null,
+            askLeave: false,
+          },
         },
       };
     }
@@ -761,7 +795,14 @@ export const modelsTab: Tab<ModelsState> = {
         draft: undefined,
         screen: {
           kind: "form",
-          form: { ...form, typedKey: undefined, keyInput: null, pickInput: null, askLeave: false },
+          form: {
+            ...form,
+            typedKey: undefined,
+            typedKeyDestination: undefined,
+            keyInput: null,
+            pickInput: null,
+            askLeave: false,
+          },
         },
       };
     }

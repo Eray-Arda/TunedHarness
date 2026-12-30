@@ -387,8 +387,9 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
         ? `Saved: ${saved.join("; ")}. Then failed: The file was changed outside; nothing was written.`
         : "The file was changed outside; nothing was written.";
       shellState = withShellStatus(shellState, "error", text);
-      // The tab recovers after the reload: a form stays open with everything typed.
-      shellState = failActiveTab(shellState, text, data);
+      // The tab recovers after the reload: the code lets a form return to its list with the
+      // reloaded value instead of reopening the stale typed text.
+      shellState = failActiveTab(shellState, text, data, code);
       return;
     }
     const message = errorText(e);
@@ -397,7 +398,7 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     reloadData();
     shellState = withShellStatus(shellState, "error", text);
     // The tab recovers after the reload: the MCP tab returns to its list screen.
-    shellState = failActiveTab(shellState, message, data);
+    shellState = failActiveTab(shellState, message, data, code);
   };
 
   /** The names of the servers an effect list writes (`helper.mcpServers`). */

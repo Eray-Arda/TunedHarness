@@ -1693,6 +1693,8 @@ function rolesView(state: WizardState, data: SettingsData, width: number, height
 
 function summaryView(state: WizardState, data: SettingsData, width: number, height: number): Line[] {
   const lines = headingLines(state, data, width);
+  // The error goes above the rows, so it is never cut off below a full screen of rows.
+  if (state.error !== undefined) pushWrapped(lines, state.error, width, "err", "", 3);
   lines.push([span(truncate("Saved for all repos", width), "dim")]);
   const rows: { label: string; value: string }[] = [];
   rows.push({ label: "name", value: safeText(state.name.trim()) });
@@ -1719,16 +1721,24 @@ function summaryView(state: WizardState, data: SettingsData, width: number, heig
   }
   const ticked = data.roles.map((r) => r.name).filter((r) => state.rolesTicked.includes(r));
   if (ticked.length > 0) rows.push({ label: "roles", value: safeText(ticked.join(", ")) });
+  const rowLines: Line[] = [];
   for (const row of rows) {
     const label = truncate(padRight(row.label, 8), width);
     const room = Math.max(0, width - displayWidth(label));
     if (room <= 0) {
-      lines.push([span(label, "dim")]);
+      rowLines.push([span(label, "dim")]);
     } else {
-      lines.push([span(label, "dim"), span(truncate(row.value, room))]);
+      rowLines.push([span(label, "dim"), span(truncate(row.value, room))]);
     }
   }
-  if (state.error !== undefined) pushWrapped(lines, state.error, width, "err", "", 3);
+  const budget = Math.max(0, height - lines.length);
+  if (rowLines.length <= budget) {
+    lines.push(...rowLines);
+  } else if (budget > 0) {
+    // The last visible line says how many rows did not fit, dimmed.
+    if (budget > 1) lines.push(...rowLines.slice(0, budget - 1));
+    lines.push([span(truncate(`… ${rowLines.length - Math.max(0, budget - 1)} more`, width), "dim")]);
+  }
   return lines.slice(0, height);
 }
 

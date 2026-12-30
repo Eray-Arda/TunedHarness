@@ -198,6 +198,72 @@ describe("outside a harness repo and with an invalid config", () => {
     expect(reduceShell(blockedRoles, escape, invalid).effects).toEqual([{ type: "quit" }]);
   });
 
+  it("opens the error screen on every tab for an invalid config, and writes nothing", () => {
+    const invalid = makeData({
+      config: undefined,
+      configError: true,
+      error: "/repo/.harness/config.yaml: invalid YAML at line 2: bad indent",
+    });
+    for (const active of ["models", "roles", "mcp", "keys", "limits"] as const) {
+      const state = initialShell(invalid, active);
+      const text = frame(state, invalid, 100, 20);
+      expect(text).toContain("Invalid config");
+      expect(text).toContain("config.yaml");
+      expect(text).toContain("bad indent");
+      expect(text).toContain("Nothing is written until the file is fixed.");
+      expect(text).toContain("tab next tab  esc quit");
+      // No tab action runs on the error screen, so nothing can be written.
+      for (const key of [ch("a"), enter, ch("k"), ch("d"), ch("y")]) {
+        const r = reduceShell(state, key, invalid);
+        expect(r.effects).toEqual([]);
+        expect(r.state).toBe(state);
+      }
+    }
+    // A broken models.yaml blocks Models and Keys the same way as a broken config.
+    const badShared = makeData({
+      config: undefined,
+      configError: true,
+      error: "/home/models.yaml: invalid YAML at line 1: bad",
+    });
+    for (const active of ["models", "keys"] as const) {
+      const state = initialShell(badShared, active);
+      const text = frame(state, badShared, 100, 20);
+      expect(text).toContain("Invalid config");
+      expect(text).toContain("models.yaml");
+      expect(reduceShell(state, ch("a"), badShared).effects).toEqual([]);
+      expect(reduceShell(state, ch("k"), badShared).effects).toEqual([]);
+      expect(reduceShell(state, ch("k"), badShared).state).toBe(state);
+    }
+    // Data built without the flag still blocks a harness repo whose config did not load.
+    const manual = makeData({ config: undefined, error: "/repo/.harness/config.yaml: bad" });
+    expect(frame(initialShell(manual, "models"), manual, 100, 20)).toContain("Invalid config");
+    expect(frame(initialShell(manual, "keys"), manual, 100, 20)).toContain("Invalid config");
+  });
+
+  it("outside a repo or in a repo without a harness config, Models and Keys keep working", () => {
+    const datas = [
+      makeData({ repoRoot: undefined, repoName: undefined, config: undefined }),
+      makeData({ repoRoot: "/repo", repoName: undefined, config: undefined }),
+    ];
+    for (const data of datas) {
+      const modelsText = frame(initialShell(data, "models"), data, 100, 20);
+      expect(modelsText).not.toContain("Invalid config");
+      expect(modelsText).not.toContain("harness init");
+      expect(modelsText).toContain("local-qwen");
+      const keysText = frame(initialShell(data, "keys"), data, 100, 20);
+      expect(keysText).not.toContain("Invalid config");
+      expect(keysText).not.toContain("harness init");
+      expect(keysText).toContain("BRAVE_API_KEY");
+      // The tabs themselves stay usable: a opens the add wizard and k opens the key form.
+      const add = reduceShell(initialShell(data, "models"), ch("a"), data);
+      expect((add.state.tabStates.models as { screen: { kind: string } }).screen.kind).toBe("wizard");
+      const set = reduceShell(initialShell(data, "keys"), ch("k"), data);
+      expect((set.state.tabStates.keys as { screen: string }).screen).toBe("form");
+      // A repo tab still shows the init screen.
+      expect(frame(initialShell(data, "roles"), data, 100, 20)).toContain("harness init");
+    }
+  });
+
   it("shows only the navigation hint in the footer while a repo tab is blocked", () => {
     const invalid = makeData({
       config: undefined,
@@ -327,6 +393,19 @@ describe("a failed effect reaches the active tab", () => {
     const failed = failActiveTab(running, "MCP server 'brave' not found.", gone);
     expect(mcpScreenKind(failed)).toBe("list");
     expect(frame(failed, gone, 100, 20)).not.toContain("Testing brave");
+  });
+
+  it("failActiveTab passes the error code to the active tab's failed()", () => {
+    const data = makeData();
+    let state = initialShell(data, "keys");
+    state = reduceShell(state, ch("k"), data).state; // masked input
+    state = reduceShell(state, ch("x"), data).state;
+    state = reduceShell(state, enter, data).state; // submitted save: list + sent "save"
+    // A plain failure reopens the key form; CHANGED returns to the list with the reloaded value.
+    const restored = failActiveTab(state, "boom", data);
+    expect((restored.tabStates.keys as { screen: string }).screen).toBe("form");
+    const changed = failActiveTab(state, "changed", data, "CHANGED");
+    expect((changed.tabStates.keys as { screen: string }).screen).toBe("list");
   });
 });
 

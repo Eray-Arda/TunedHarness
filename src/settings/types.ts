@@ -47,6 +47,12 @@ export interface SettingsData {
   repoName?: string;
   /** Invalid config: the file and the message. */
   error?: string;
+  /**
+   * True when the repo config or `models.yaml` could not be loaded. Every tab then shows the error
+   * screen and writes nothing until the file is fixed. Other errors (a damaged key store, for
+   * example) stay a banner above the tab.
+   */
+  configError?: boolean;
   models: ModelRow[];
   roles: { name: string; role: HarnessConfig["roles"][string] }[];
   servers: ConsoleServer[];
@@ -118,9 +124,11 @@ export interface Tab<S> {
   clearSecrets?(state: S): S;
   /**
    * Called on the active tab when one of its effects failed, after the reload: a form uses it to
-   * stay open with everything typed, or to go back to its list.
+   * stay open with everything typed, or to go back to its list. `code` is the HarnessError code
+   * when the failure came from one (`"CHANGED"` means the file changed outside: the reloaded value
+   * is shown instead of reopening the stale form).
    */
-  failed?(state: S, message: string, data: SettingsData): S;
+  failed?(state: S, message: string, data: SettingsData, code?: string): S;
 }
 
 // Re-exported so later tabs import one contract module.

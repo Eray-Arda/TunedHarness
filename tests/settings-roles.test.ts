@@ -783,6 +783,43 @@ describe("the tab contract", () => {
       expect(failed.open.pick.filter).toBe("alph");
     }
   });
+
+  it("on CHANGED returns to the list with the selection kept instead of reopening the stale form", () => {
+    const data = makeData(ROLES);
+    // Submitted instructions: the stale form would reopen on failure, but not on CHANGED.
+    let state = rolesTab.init(data);
+    state = openRoleAt(state, data, 4);                   // Instructions row
+    state = rolesTab.reduce(state, enter, data).state;    // instructions field
+    for (const c of "draft text") state = rolesTab.reduce(state, ch(c), data).state;
+    const submitted = rolesTab.reduce(state, enter, data);
+    expect(submitted.state.draft?.kind).toBe("instructions");
+    const reloaded = makeData({ coder: { profile: "alpha" }, explorer: { profile: "beta", readOnly: true, effort: "max" } });
+    const refreshed = rolesTab.refresh(submitted.state, reloaded);
+    const changed = rolesTab.failed!(refreshed, "The file was changed outside; nothing was written.", reloaded, "CHANGED");
+    expect(changed.open).toBeUndefined();
+    expect(changed.draft).toBeUndefined();
+    expect(changed.selected).toBe("coder");
+    expect(rolesTab.busy(changed)).toBe(false);
+    expect(render(changed, reloaded, 100, 20)).toContain("max");
+
+    // An open row form also returns to the list on CHANGED.
+    const edit = openRoleAt(rolesTab.init(data), data, 0);
+    const closed = rolesTab.failed!(edit, "changed", data, "CHANGED");
+    expect(closed.open).toBeUndefined();
+    expect(closed.selected).toBe("coder");
+
+    // The add flow's draft also closes to the list.
+    let add = rolesTab.init(data);
+    add = rolesTab.reduce(add, ch("a"), data).state;
+    for (const c of "writer") add = rolesTab.reduce(add, ch(c), data).state;
+    add = rolesTab.reduce(add, enter, data).state;        // add-model
+    for (const c of "alph") add = rolesTab.reduce(add, ch(c), data).state;
+    const chosen = rolesTab.reduce(add, enter, data);
+    expect(chosen.state.draft?.kind).toBe("add-model");
+    const changedAdd = rolesTab.failed!(rolesTab.refresh(chosen.state, data), "changed", data, "CHANGED");
+    expect(changedAdd.open).toBeUndefined();
+    expect(changedAdd.draft).toBeUndefined();
+  });
 });
 
 // ---------------------------------------------------------------------------

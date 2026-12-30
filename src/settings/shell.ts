@@ -29,7 +29,7 @@ interface AnyTab {
   view(state: unknown, data: SettingsData, size: { width: number; height: number }): Line[];
   hints(state: unknown, data: SettingsData): string[];
   clearSecrets?(state: unknown): unknown;
-  failed?(state: unknown, message: string, data: SettingsData): unknown;
+  failed?(state: unknown, message: string, data: SettingsData, code?: string): unknown;
 }
 
 /**
@@ -51,7 +51,7 @@ function eraseTab(tab: Tab<unknown>): AnyTab {
     view: (state, data, size) => tab.view(state, data, size),
     hints: (state, data) => tab.hints(state, data),
     clearSecrets: tab.clearSecrets === undefined ? undefined : (state) => tab.clearSecrets!(state),
-    failed: tab.failed === undefined ? undefined : (state, message, data) => tab.failed!(state, message, data),
+    failed: tab.failed === undefined ? undefined : (state, message, data, code) => tab.failed!(state, message, data, code),
   };
 }
 
@@ -77,13 +77,29 @@ function inHarnessRepo(data: SettingsData): boolean {
 }
 
 /**
- * True when the active tab is a repo tab that cannot work because no config loaded: the blocked
- * screen (invalid config in a harness repo, or the init screen outside one). The app reloads the
- * data on every key press and about every 2 s while this is true, so the tab shows as soon as the
- * file becomes valid.
+ * True when the config file or `models.yaml` is invalid: every tab shows the error screen and
+ * nothing may be written. Being outside a repo or in a repo without a harness config is not an
+ * error, so Models and Keys keep working there.
+ */
+export function configBlocked(data: SettingsData): boolean {
+  if (data.config !== undefined) return false;
+  if (data.configError !== undefined) return data.configError;
+  // Data built without the flag: a harness repo (its config file exists) whose config did not load.
+  return inHarnessRepo(data);
+}
+
+/** True when a tab shows a blocked screen instead of its body (error screen or init screen). */
+function tabBlocked(tab: AnyTab, data: SettingsData): boolean {
+  return configBlocked(data) || (tab.needsRepo && data.config === undefined);
+}
+
+/**
+ * True when the active tab shows a blocked screen (invalid config on any tab, or the init screen
+ * on a repo tab outside a harness repo). The app reloads the data on every key press and about
+ * every 2 s while this is true, so the tab shows as soon as the file becomes valid.
  */
 export function activeTabBlocked(state: ShellState, data: SettingsData): boolean {
-  return tabById(state.active).needsRepo && data.config === undefined;
+  return tabBlocked(tabById(state.active), data);
 }
 
 export function initialShell(data: SettingsData, active: TabId = "models"): ShellState {
@@ -215,7 +231,7 @@ export function reduceShell(
   const tab = tabById(state.active);
   const tabState = state.tabStates[state.active];
 
-  if (tab.needsRepo && data.config === undefined) {
+  if (tabBlocked(tab, data)) {
     // Blocked screen: the tab's own reduce is skipped, navigation and quitting are not.
     const nav = navigation(state, key, data);
     if (nav !== undefined) return nav;
@@ -245,11 +261,19 @@ export function reduceShell(
 }
 
 /** After a failed effect: the active tab decides how to recover (stay open with what is typed). */
-export function failActiveTab(state: ShellState, message: string, data: SettingsData): ShellState {
+export function failActiveTab(
+  state: ShellState,
+  message: string,
+  data: SettingsData,
+  code?: string,
+): ShellState {
   const tab = tabById(state.active);
   const current = state.tabStates[state.active];
   if (current === undefined || tab.failed === undefined) return state;
-  return { ...state, tabStates: { ...state.tabStates, [state.active]: tab.failed(current, message, data) } };
+  return {
+    ...state,
+    tabStates: { ...state.tabStates, [state.active]: tab.failed(current, message, data, code) },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -366,10 +390,14 @@ function errorBannerLines(error: string, width: number): Line[] {
 /** The body lines for the active tab, or the error / init screen for a repo tab that cannot work. */
 function bodyLines(state: ShellState, data: SettingsData, width: number, budget: number): Line[] {
   const tab = tabById(state.active);
-  if (tab.needsRepo && data.config === undefined) {
-    // No config loaded at all: outside a harness repo the init screen, else the invalid-config screen.
-    if (!inHarnessRepo(data)) return initScreenLines(width);
+  if (configBlocked(data)) {
+    // An invalid config file or models.yaml opens the error screen on every tab.
     return errorScreenLines(data.error ?? "This repo's config is unavailable.", width);
+  }
+  if (tab.needsRepo && data.config === undefined) {
+    // No config loaded at all and no config error: outside a harness repo (or a repo without a
+    // harness config) the repo tabs show the init screen.
+    return initScreenLines(width);
   }
   // Any other load error (a damaged key store, for example) shows as one red line above the body;
   // the tab stays usable.

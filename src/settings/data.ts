@@ -17,11 +17,12 @@ import type { KeyRow, ModelRow, SettingsData } from "./types.js";
 /**
  * Load everything the settings tabs show, in one pass, and never throw: a missing repo, a repo
  * without a config, an invalid config, an invalid `models.yaml` or a damaged model-key store all
- * produce data plus an error line, so the tabs that can still work keep working.
+ * produce data plus an error line.
  *
- * A broken repo config does not stop Models and Keys from working with the shared data; only a
- * broken `models.yaml` (or no data at all) leaves them without models. Key values are never read
- * into `SettingsData` — only names, destinations and states.
+ * `configError` marks an invalid repo config or `models.yaml`: the shell then shows the error
+ * screen on every tab and writes nothing until it is fixed. A damaged model-key store stays a
+ * banner above the tabs. Key values are never read into `SettingsData` — only names, destinations
+ * and states.
  */
 
 export interface LoadSettingsOptions {
@@ -70,15 +71,17 @@ export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
   // Shared models ($HARNESS_HOME/models.yaml). An invalid file is an error, not a crash.
   let shared: Record<string, Profile> = {};
   let sharedOk = true;
+  let configError = false;
   try {
     shared = readSharedProfiles(env);
   } catch (e) {
     sharedOk = false;
+    configError = true;
     errors.push(errorText(e));
   }
 
-  // The repo config, merged with the shared models. Skipped when the shared file is broken, so a
-  // broken repo config still leaves the shared models available to the Models and Keys tabs.
+  // The repo config, merged with the shared models. Skipped when the shared file is broken; the
+  // shared models still populate the data, though the shell blocks every tab while `configError`.
   let config: HarnessConfig | undefined;
   let sources: Record<string, ProfileSource> = {};
   if (repoRoot !== undefined && hasConfigFile && sharedOk) {
@@ -87,6 +90,7 @@ export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
       config = loaded.config;
       sources = loaded.sources;
     } catch (e) {
+      configError = true;
       errors.push(errorText(e));
     }
   }
@@ -150,6 +154,7 @@ export function loadSettingsData(o: LoadSettingsOptions): SettingsData {
     repoRoot,
     repoName,
     error: errors.length > 0 ? errors.join("; ") : undefined,
+    configError,
     models: modelRows,
     roles: config !== undefined
       ? Object.entries(config.roles).map(([name, role]) => ({ name, role }))

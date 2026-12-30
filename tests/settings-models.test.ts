@@ -11,6 +11,7 @@ import type { Key } from "../src/watch-state.js";
 import type { ModelRow, SettingsData } from "../src/settings/types.js";
 import { modelsTab, type ModelsState, type TestScreenState } from "../src/settings/tab-models.js";
 import {
+  THINKING_DEFAULT,
   generateKeyName,
   toEdits,
   visibleFields,
@@ -514,6 +515,125 @@ describe("the edit form", () => {
     expect(testOf(tested.state)?.draft.profile.baseUrl).toBe("http://other.test:9090");
   });
 
+  it("a typed key stays only for the destination it was typed for (key then address, and after another change)", () => {
+    const data = makeData();
+    // Key first, then address to another destination: the typed key is dropped and entering it
+    // again is required on Save and on Test.
+    let state = press(modelsTab.init(data), data, enter); // form on local-qwen
+    state = moveCursor(state, data, 2); // key row
+    state = press(state, data, enter); // masked input
+    for (const c of "typed-secret") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit key
+    expect(openForm(state).typedKey).toBe("typed-secret");
+    state = moveUp(state, data, 1); // address row
+    state = press(state, data, enter);
+    for (let i = 0; i < 24; i++) state = press(state, data, backspace);
+    for (const c of "http://other.test:9090") state = press(state, data, ch(c));
+    state = press(state, data, enter); // commit address
+    let form = openForm(state);
+    expect(form.typedKey).toBeUndefined();
+    expect(form.error).toContain("key again");
+    expect(form.fieldErrors.key).toBeDefined();
+    expect(renderView(state, data, 120, 24)).toContain("enter it again");
+    // Save is refused and writes nothing.
+    state = moveCursor(state, data, 6); // from the key row to the Save row
+    const blockedSave = modelsTab.reduce(state, enter, data);
+    expect(blockedSave.effects).toEqual([]);
+    expect(openForm(blockedSave.state).error).toContain("key again");
+    // Test is refused too.
+    state = moveCursor(blockedSave.state, data, 1); // Test row (below Save)
+    const blockedTest = modelsTab.reduce(state, enter, data);
+    expect(blockedTest.effects).toEqual([]);
+    expect(blockedTest.state.screen.kind).toBe("form");
+    expect(openForm(blockedTest.state).error).toContain("key again");
+
+    // Reverse order: address changed first, then a key typed for it, then the address changed
+    // again: the key is dropped, never saved or tested against the third destination.
+    let rev = press(modelsTab.init(data), data, enter);
+    rev = moveCursor(rev, data, 1); // address row
+    rev = press(rev, data, enter);
+    for (let i = 0; i < 24; i++) rev = press(rev, data, backspace);
+    for (const c of "http://second.test:9090") rev = press(rev, data, ch(c));
+    rev = press(rev, data, enter); // commit, cursor at the key row
+    rev = press(rev, data, enter); // masked input
+    for (const c of "second-secret") rev = press(rev, data, ch(c));
+    rev = press(rev, data, enter);
+    expect(openForm(rev).typedKey).toBe("second-secret");
+    rev = moveUp(rev, data, 1); // address row
+    rev = press(rev, data, enter);
+    for (let i = 0; i < "http://second.test:9090".length; i++) rev = press(rev, data, backspace);
+    for (const c of "http://third.test:9090") rev = press(rev, data, ch(c));
+    rev = press(rev, data, enter);
+    expect(openForm(rev).typedKey).toBeUndefined();
+    expect(openForm(rev).error).toContain("key again");
+    rev = moveCursor(rev, data, 6); // Save row
+    const revSave = modelsTab.reduce(rev, enter, data);
+    expect(revSave.effects).toEqual([]);
+    expect(openForm(revSave.state).error).toContain("key again");
+
+    // The same address written differently has the same destination: the key stays and is saved
+    // for that origin.
+    let same = press(modelsTab.init(data), data, enter);
+    same = moveCursor(same, data, 2); // key row
+    same = press(same, data, enter);
+    for (const c of "same-secret") same = press(same, data, ch(c));
+    same = press(same, data, enter);
+    same = moveUp(same, data, 1); // address row
+    same = press(same, data, enter);
+    for (let i = 0; i < 24; i++) same = press(same, data, backspace);
+    for (const c of "HTTP://192.168.3.43:8080/") same = press(same, data, ch(c));
+    same = press(same, data, enter);
+    expect(openForm(same).typedKey).toBe("same-secret");
+    expect(openForm(same).error).toBeUndefined();
+    same = moveCursor(same, data, 6); // Save row
+    const sameSave = modelsTab.reduce(same, enter, data);
+    expect(sameSave.effects.map((e) => e.type)).toEqual(["saveKey", "edit"]);
+    const sameKey = sameSave.effects[0]!;
+    if (sameKey.type === "saveKey") {
+      expect(sameKey.destination).toBe("http://192.168.3.43:8080");
+      expect(sameKey.value).toBe("same-secret");
+    }
+
+    // Typed for another destination and then changed back to the original: the key was dropped
+    // and must still be entered again (or "no key" chosen).
+    let back = press(modelsTab.init(data), data, enter);
+    back = moveCursor(back, data, 2); // key row
+    back = press(back, data, enter);
+    for (const c of "back-secret") back = press(back, data, ch(c));
+    back = press(back, data, enter);
+    back = moveUp(back, data, 1); // address row
+    back = press(back, data, enter);
+    for (let i = 0; i < 24; i++) back = press(back, data, backspace);
+    for (const c of "http://second.test:9090") back = press(back, data, ch(c));
+    back = press(back, data, enter); // drops the typed key
+    expect(openForm(back).typedKey).toBeUndefined();
+    back = moveUp(back, data, 1); // address row
+    back = press(back, data, enter);
+    for (let i = 0; i < "http://second.test:9090".length; i++) back = press(back, data, backspace);
+    for (const c of "http://192.168.3.43:8080") back = press(back, data, ch(c));
+    back = press(back, data, enter);
+    expect(openForm(back).typedKey).toBeUndefined();
+    expect(openForm(back).error).toContain("key again");
+    back = moveCursor(back, data, 6); // Save row
+    const backSave = modelsTab.reduce(back, enter, data);
+    expect(backSave.effects).toEqual([]);
+    expect(openForm(backSave.state).error).toContain("key again");
+  });
+
+  it("after switching the runtime to deepseek-harness the thinking format row shows the default, not blank", () => {
+    const data = makeData(); // local-qwen is custom, claude-code by default
+    let state = press(modelsTab.init(data), data, enter);
+    // rows: model(0) address(1) key(2) ctx(3) out(4) effort(5) runtime(6) saveTo(7) save(8) test(9)
+    state = moveCursor(state, data, 6); // runtime row
+    state = press(state, data, enter); // picker opens on claude-code
+    state = press(state, data, down); // deepseek-harness
+    const chosen = modelsTab.reduce(state, enter, data);
+    const form = openForm(chosen.state);
+    expect(form.visible).toContain("thinkingFormat");
+    expect(form.picks.thinkingFormat).toBe(THINKING_DEFAULT);
+    expect(renderView(chosen.state, data, 100, 24)).toContain(`thinking format${" ".repeat(2)}${THINKING_DEFAULT}`);
+  });
+
   it("moves cursor up with the up key", () => {
     const data = makeData();
     let state = press(modelsTab.init(data), data, enter);
@@ -734,6 +854,12 @@ describe("the edit form", () => {
     expect(submitted.effects.map((e) => e.type)).toEqual(["saveKey", "edit"]);
     expect(submitted.state.screen.kind).toBe("list");
     expect(submitted.state.draft).toBeDefined();
+    // The typed key is gone from the state right after submit; the effect carries the value.
+    expect(submitted.state.draft?.typedKey).toBeUndefined();
+    expect(submitted.state.draft?.typedKeyDestination).toBeUndefined();
+    expect(JSON.stringify(submitted.state)).not.toContain("s3cr3t");
+    const submittedKey = submitted.effects[0]!;
+    expect(submittedKey.type === "saveKey" ? submittedKey.value : undefined).toBe("s3cr3t");
     // The next key on the list drops the draft.
     const moved = modelsTab.reduce(submitted.state, down, data);
     expect(moved.state.draft).toBeUndefined();
@@ -750,6 +876,48 @@ describe("the edit form", () => {
     const asked = modelsTab.reduce(failed, escape, data);
     expect(asked.state.screen.kind).toBe("form");
     expect(openForm(asked.state).askLeave).toBe(true);
+  });
+
+  it("on CHANGED the edit form returns to the list showing the reloaded value; other failures restore the form", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, enter);
+    state = press(state, data, enter); // edit the model
+    state = press(state, data, ch("X"));
+    state = press(state, data, enter); // commit, cursor at the address row
+    state = moveCursor(state, data, 1); // key row
+    state = press(state, data, enter);
+    for (const c of "s3cr3t") state = press(state, data, ch(c));
+    state = press(state, data, enter);
+    state = moveCursor(state, data, 6); // Save row
+    const submitted = modelsTab.reduce(state, enter, data);
+    expect(submitted.state.draft).toBeDefined();
+    // The file changed outside; the reloaded data shows the new model id.
+    const reloaded = makeData({
+      models: [{ ...ROW_QWEN, profile: { ...QWEN, model: "qwen-reloaded" } }, ROW_GO, ROW_CLAUDE, ROW_OVR],
+      rawShared: {
+        profiles: {
+          "local-qwen": { ...RAW_SHARED.profiles["local-qwen"], model: "qwen-reloaded" },
+          "go-deepseek": RAW_SHARED.profiles["go-deepseek"],
+        },
+      },
+    });
+    const refreshed = modelsTab.refresh(submitted.state, reloaded);
+    const changed = modelsTab.failed(refreshed, "The file was changed outside; nothing was written.", reloaded, "CHANGED");
+    expect(changed.screen.kind).toBe("list");
+    expect(changed.draft).toBeUndefined();
+    expect(selectedName(changed)).toBe("local-qwen");
+    expect(renderView(changed, reloaded, 120, 20)).toContain("qwen-reloaded");
+    // Any other failure restores the form with everything typed, without the secret.
+    const other = modelsTab.failed(refreshed, "boom", data);
+    expect(other.screen.kind).toBe("form");
+    expect(openForm(other).texts.model).toBe("qwen4-35b-a3bX");
+    expect(openForm(other).typedKey).toBeUndefined();
+    expect(JSON.stringify(other)).not.toContain("s3cr3t");
+    // An open form on CHANGED also returns to the list on its model.
+    const open = press(modelsTab.init(data), data, enter);
+    const closed = modelsTab.failed(open, "changed", data, "CHANGED");
+    expect(closed.screen.kind).toBe("list");
+    expect(selectedName(closed)).toBe("local-qwen");
   });
 
   it("does not write back fields the user did not change after the file moved on", () => {
@@ -1183,6 +1351,37 @@ describe("deleting", () => {
       expect(edit.edits[0]!.value).toBeUndefined();
       // The whole entry is deleted with the raw entry as expect; the key is untouched.
       expect(edit.edits[0]!.expect).toEqual({ value: RAW_SHARED.profiles["go-deepseek"] });
+    }
+  });
+
+  it("after a failed delete the screen returns to the list and the next delete uses the reloaded entry", () => {
+    const data = makeData();
+    let state = press(modelsTab.init(data), data, down); // go-deepseek: no roles use it
+    const asked = modelsTab.reduce(state, ch("d"), data);
+    expect(asked.state.screen.kind).toBe("delete");
+    // The file changed on disk while the question was open: the failure returns to the list.
+    const rawAfter = {
+      profiles: {
+        ...RAW_SHARED.profiles,
+        "go-deepseek": { backend: "opencode-go" as const, model: "deepseek-v4.1-flash-new" },
+      },
+    };
+    const dataAfter = makeData({ rawShared: rawAfter });
+    const back = modelsTab.failed(asked.state, "The file was changed outside; nothing was written.", dataAfter, "CHANGED");
+    expect(back.screen.kind).toBe("list");
+    expect(selectedName(back)).toBe("go-deepseek");
+    // A plain failure also returns to the list (never keeps a stale rawEntry).
+    const plainBack = modelsTab.failed(asked.state, "boom", dataAfter);
+    expect(plainBack.screen.kind).toBe("list");
+    expect(selectedName(plainBack)).toBe("go-deepseek");
+    // Deleting again reads the reloaded raw entry as `expect`.
+    const again = modelsTab.reduce(back, ch("d"), dataAfter);
+    expect(again.state.screen.kind).toBe("delete");
+    const deleted = modelsTab.reduce(again.state, ch("y"), dataAfter);
+    const edit = deleted.effects[0]!;
+    expect(edit.type).toBe("edit");
+    if (edit.type === "edit") {
+      expect(edit.edits[0]!.expect).toEqual({ value: rawAfter.profiles["go-deepseek"] });
     }
   });
 });
