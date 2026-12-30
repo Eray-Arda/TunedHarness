@@ -139,6 +139,8 @@ export type MessageResult =
   | {
     ok: true; messageId: string; state: JobState;
     delivery: "queued" | "with_task" | "restarted" | "waiting_for_slot" | "waiting_for_keys" | "interrupting";
+    /** The message restarted an ended job; `waiting_for_keys` alone also covers one that was already queued. */
+    restarted?: true;
     missing?: string[];
   }
   | {
@@ -1336,15 +1338,15 @@ export class JobManager {
     const messageId = outcome.messageId!;
     const missing = this.missingFor(id);
     if (missing.length > 0) {
-      return { ok: true, messageId, state: this.stateOf(id), delivery: "waiting_for_keys", missing };
+      return { ok: true, messageId, state: this.stateOf(id), delivery: "waiting_for_keys", restarted: true, missing };
     }
     if (o.startOnly) this.startIfFree(id);
     else this.tick();
     const state = this.stateOf(id);
     if (state === "queued") {
-      return { ok: true, messageId, state, delivery: "waiting_for_slot" };
+      return { ok: true, messageId, state, delivery: "waiting_for_slot", restarted: true };
     }
-    return { ok: true, messageId, state, delivery: "restarted" };
+    return { ok: true, messageId, state, delivery: "restarted", restarted: true };
   }
 
   status(id?: string): Job[] {

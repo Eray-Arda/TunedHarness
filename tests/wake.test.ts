@@ -203,12 +203,16 @@ describe("the MCP server", { timeout: 40_000 }, () => {
     await until(() => calls().length === 2, 20_000);
     expect(calls()[1][2]).toBe(OTHER);
 
+    const m = await call("message", { jobId: d.jobId, text: "one more thing" }, codexMeta());
+    expect(m).toMatchObject({ restarted: true, wake: true });
+    await until(() => calls().length === 3, 20_000);
+
     // A followUp from another host must not wake the old Codex session.
     const g = await call("followUp", { jobId: d.jobId, task: "again" });
     expect(g.wake).toBeUndefined();
     await until(() => readJob(jobDir(repo, d.jobId)).state === "done", 20_000);
     await sleep(300);
-    expect(calls()).toHaveLength(2);
+    expect(calls()).toHaveLength(3);
   });
 
   it("does not promise a wake-up when the job ended before its session was stored", async () => {
@@ -270,11 +274,24 @@ describe("wakeHook (Claude Code)", { timeout: 20_000 }, () => {
   it("watches a restarted job but not a message to a job that is already watched", async () => {
     const repo = makeRepo();
     writeJob(repo, "j1", { state: "failed" });
-    const msg = (delivery: string, ok = true) => input(repo, "message", { jobId: "j1" }, { ok, delivery });
-    expect(await wakeHook(msg("restarted"), fast)).toContain("Job j1 failed.");
-    expect(await wakeHook(msg("waiting_for_slot"), fast)).toContain("Job j1 failed.");
-    for (const d of ["queued", "with_task", "interrupting"]) expect(await wakeHook(msg(d), fast)).toBeUndefined();
-    expect(await wakeHook(msg("restarted", false), fast)).toBeUndefined();
+    const msg = (delivery: string, over: object = { restarted: true }) =>
+      input(repo, "message", { jobId: "j1" }, { ok: true, delivery, ...over });
+    for (const d of ["restarted", "waiting_for_slot", "waiting_for_keys"]) {
+      expect(await wakeHook(msg(d), fast)).toContain("Job j1 failed.");
+    }
+    for (const d of ["queued", "with_task", "interrupting", "waiting_for_keys"]) {
+      expect(await wakeHook(msg(d, {}), fast)).toBeUndefined();
+    }
+    expect(await wakeHook(msg("restarted", { ok: false }), fast)).toBeUndefined();
+  });
+
+  it("a message to a job that already waits for a key is not a restart", async () => {
+    delete process.env.OPENCODE_API_KEY;
+    const repo = makeRepo();
+    writeJob(repo, "j1", { state: "queued" });
+    const r = await new JobManager(repo).message("j1", "orchestrator", "hello");
+    expect(r).toMatchObject({ ok: true, delivery: "waiting_for_keys" });
+    expect(r).not.toHaveProperty("restarted");
   });
 
   it("does nothing for odd input, unknown jobs, a failed dispatch and helper worktrees", async () => {
