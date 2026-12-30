@@ -4,12 +4,13 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { CODER_TASKS } from "./tasks/coder.mjs";
 import { REVIEWER_TASKS, plant } from "./tasks/reviewer.mjs";
+import { ROLE_TASKS } from "./tasks/roles.mjs";
 import { ROOT, git, makeBase, removeBase, runHidden, taskFiles, writeTree } from "./scratch.mjs";
 const { runVerification } = await import(join(ROOT, "dist/verify.js"));
 
 export function referenceFiles(task) {
   if (task.referenceCommit) {
-    const changed = git(ROOT, ["diff", "--name-only", `${task.referenceCommit}^`, task.referenceCommit, "--", "src"]).split("\n").filter(Boolean);
+    const changed = git(ROOT, ["diff", "--name-only", task.snapshot, task.referenceCommit, "--", "src"]).split("\n").filter(Boolean);
     return Object.fromEntries(changed.map((p) => [p, git(ROOT, ["show", `${task.referenceCommit}:${p}`])]));
   }
   const dir = join(ROOT, "scripts/benchmark/reference", task.id);
@@ -55,7 +56,7 @@ async function checkReview(task, base) {
 const only = process.argv.slice(2);
 const base = makeBase();
 try {
-  const queue = [...CODER_TASKS, ...REVIEWER_TASKS].filter((t) => only.length === 0 || only.includes(t.id) || only.includes(t.source) || only.includes(t.role));
+  const queue = [...CODER_TASKS, ...REVIEWER_TASKS, ...ROLE_TASKS.filter((t) => t.role === "coder" && !CODER_TASKS.some((c) => `r-${c.id}` === t.id))].filter((t) => only.length === 0 || only.includes(t.id) || only.includes(t.source) || only.includes(t.role));
   let bad = 0;
   await Promise.all([0, 1, 2].map(async () => { for (let t; (t = queue.shift());) if (!(await (t.role === "reviewer" ? checkReview : check)(t, base))) bad++; }));
   process.exitCode = bad ? 1 : 0;

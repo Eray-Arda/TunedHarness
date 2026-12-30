@@ -37,14 +37,15 @@ function profile(setup, { qwenUrl, contextWindow }) {
 
 /** JSON is valid YAML, so the config needs no YAML writer. */
 export function configYaml(setup, {
-  qwenUrl, verify, web = false, contextWindow = LIMITS.qwenContext, maxParallel = 1, link = [], mcpServers = {},
+  qwenUrl, verify, web = false, contextWindow = LIMITS.qwenContext, maxParallel = 1, link = [], mcpServers = {}, instructions = {},
 }) {
+  const text = (role) => (instructions[role] ? { instructions: instructions[role] } : {});
   return JSON.stringify({
     maxParallel,
     roles: {
-      coder: { profile: "bench" },
-      explorer: { profile: "bench", readOnly: true },
-      reviewer: { profile: "bench", readOnly: true },
+      coder: { profile: "bench", ...text("coder") },
+      explorer: { profile: "bench", readOnly: true, ...text("explorer") },
+      reviewer: { profile: "bench", readOnly: true, ...text("reviewer") },
     },
     profiles: { bench: profile(setup, { qwenUrl, contextWindow }) },
     helper: { web, timeoutMinutes: LIMITS.timeoutMinutes, stallMinutes: 15, mcpServers },
