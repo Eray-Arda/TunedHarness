@@ -9,6 +9,7 @@ import { envModelKey, modelKeyError } from "../model-keys.js";
 import { harnessHome } from "../paths.js";
 import type { HelperLaunch } from "../profiles.js";
 import type { McpCacheProxyConfig } from "../mcp-cache.js";
+import { VERSION } from "../version.js";
 
 export const NATIVE_VERSION = "0.3.0-rc.4";
 const GO_URL = "https://opencode.ai/inference/go/openai/v1";
@@ -145,7 +146,7 @@ export function createNativeComposition(config: {
     id: "tuned-go", name: "@deepseek-ai/dsh-llm-pi-ai",
     config: { providers: { [RUNTIME_PROVIDER]: {
       apiKeyEnv: "OPENCODE_API_KEY", api: "openai-completions", baseURL: GO_URL,
-      headers: { "x-opencode-session": config.sessionId, "user-agent": "TunedHarness/0.1.0" },
+      headers: { "x-opencode-session": config.sessionId, "user-agent": `TunedHarness/${VERSION}` },
       compat: { thinkingFormat: "deepseek" },
       models: [{ id: config.model, contextWindow: config.contextWindow, maxTokens: config.maxOutputTokens,
         reasoningEfforts: { high: "high", max: "max" } }],

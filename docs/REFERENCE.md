@@ -67,6 +67,7 @@ harness revert <jobId>             undo a merged job with git revert (a new comm
 harness logs <jobId>               readable activity log of a job
 harness watch [--all] [--interval <ms>] [--once]   helper jobs in a terminal panel beside the chat: open, message, stop
 harness clean [--done] [--stale]   remove worktrees/branches/job dirs of merged, cancelled and failed jobs, plus unmerged done unless --done; --stale prunes stale state instead
+harness --version                  print the installed version
 harness doctor                     check config, tokens, tool binaries, sandbox and host setup
 harness cache stats                show helper search cache hits and misses per day, entries and size
 harness cache clear [--expired]    remove cached entries (only expired or unreadable with --expired) and stale locks; stats are kept

@@ -21,6 +21,7 @@ import { listMessages, MESSAGE_PREVIEW_CHARS, messageLabel, type MessageFrom } f
 import { getMode } from "./state.js";
 import { secondRunNote } from "./verify.js";
 import { codexThread } from "./wake.js";
+import { VERSION } from "./version.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
@@ -107,7 +108,7 @@ export function createServer(
     stale: "The harness was rebuilt after this server started, so it still runs the old code. "
       + "Ask the user to reconnect it (in Claude Code: /mcp, harness, Reconnect).",
   };
-  const server = new McpServer({ name: "harness", version: "0.1.0" });
+  const server = new McpServer({ name: "harness", version: VERSION });
 
   const reply = (body: object, isError = false): ToolResult => ({
     content: [{ type: "text", text: JSON.stringify({ ...body, mode: getMode(repoRoot), ...staleNote() }, null, 2) }],

@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please do not open a public issue. Use **Report a vulnerability** on this repository's [Security tab](https://github.com/Eray-Arda/TunedHarness/security/advisories/new). Include the version or commit, your operating system, and steps to reproduce.
+Please do not open a public issue. Use **Report a vulnerability** on this repository's [Security tab](https://github.com/Eray-Arda/TunedHarness/security/advisories/new). Include the version (`harness --version`) or commit, your operating system, and steps to reproduce.
 
 This is a small project maintained in spare time, so there is no guaranteed response time. Only the latest commit on `main` gets fixes.
 

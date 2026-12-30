@@ -27,6 +27,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { HarnessError } from "../errors.js";
+import { VERSION } from "../version.js";
 
 /** Trusted per-run configuration; the server never takes a workspace/root path from tool calls. */
 export interface NativeToolsConfig {
@@ -1978,7 +1979,7 @@ function callResult(outcome: ToolCallOutcome): CallToolResult {
 /** Create the trusted stdio-mountable MCP server exposing workspace tools for one worktree. */
 export function createWorkspaceToolServer(input: NativeToolsConfig): McpServer {
   const toolkit = createWorkspaceTools(input);
-  const server = new McpServer({ name: "tuned_workspace", version: "0.1.0" });
+  const server = new McpServer({ name: "tuned_workspace", version: VERSION });
   const handle = async (name: string, args: unknown, extra: unknown): Promise<CallToolResult> => {
     const signal = (extra as { signal?: AbortSignal } | undefined)?.signal;
     return callResult(await toolkit.invoke(name, args, { signal }));

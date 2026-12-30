@@ -23,6 +23,6 @@ body:
   - type: input
     id: env
     attributes:
-      label: Operating system, Node version and host (Claude Code or Codex)
+      label: TunedHarness version (`harness --version`), operating system, Node version and host (Claude Code or Codex)
     validations:
       required: true

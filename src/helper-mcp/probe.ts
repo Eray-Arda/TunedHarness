@@ -3,6 +3,7 @@ import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js
 import type { Readable } from "node:stream";
 import { ProbeStdioTransport } from "./probe-transport.js";
 import { redactEnvValues } from "./redact.js";
+import { VERSION } from "../version.js";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_LIMIT = 2000;
@@ -162,7 +163,7 @@ async function runProbeServer(
     env: buildChildEnv(entry, env),
     cwd: opts?.cwd,
   });
-  const client = new Client({ name: "harness-mcp-probe", version: "0.1.0" });
+  const client = new Client({ name: "harness-mcp-probe", version: VERSION });
 
   // Keep enough beyond the tail that the longest key is still whole when redacted.
   const keep = STDERR_TAIL_LIMIT + Math.max(0, ...(entry.env ?? []).map((name) => env[name]?.length ?? 0));

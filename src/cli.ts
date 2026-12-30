@@ -34,6 +34,7 @@ import {
 } from "./helper-mcp/cli-commands.js";
 import { PRESETS } from "./helper-mcp/presets.js";
 import { runSettings } from "./settings/app.js";
+import { VERSION } from "./version.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -616,7 +617,8 @@ function collect(value: string, previous: string[]): string[] {
 }
 
 export function buildProgram(): Command {
-  const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees");
+  const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees")
+    .version(VERSION, "-V, --version", "print the version");
   const run = (fn: () => Promise<void>) => fn().catch((e) => {
     console.error(e instanceof HarnessError ? `Error: ${e.message} (${e.code})` : e);
     process.exitCode = 1;
