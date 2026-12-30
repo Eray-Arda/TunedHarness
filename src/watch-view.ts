@@ -19,6 +19,13 @@ export interface HelperRow {
   filesRead: number;
   /** Running usage, which may include estimates from streamed model output. */
   liveTokens?: { total: number; estimated: boolean };
+  /** Generation speed in tokens per second for a running helper; undefined until measured. */
+  tokensPerSecond?: number;
+  /**
+   * Context window tokens in use by the latest message of the main conversation (not the running
+   * token total); undefined before the first message or when the stream lacks usage events.
+   */
+  contextTokens?: number;
   changes?: Changes;
   /** Ids of unmet dependencies for a queued job. */
   blocked?: string[];
@@ -177,6 +184,42 @@ function formatTokens(n: number): string {
   return String(Math.round(n));
 }
 
+/** Speed as "52 tok/s" (whole from ten up, one decimal below), or "" when unusable or rounding to zero. */
+function formatSpeed(n: number | undefined): string {
+  if (n === undefined || !Number.isFinite(n) || n <= 0) return "";
+  const text = n >= 10 ? String(Math.round(n)) : n.toFixed(1);
+  if (Number(text) <= 0) return "";
+  return `${text} tok/s`;
+}
+
+/**
+ * The recorded context window limit of the job, or undefined when the record lacks it or carries
+ * a wrong type (old records and tampered ones stay valid; the field is only checked here).
+ */
+function contextLimitOf(job: Job): number | undefined {
+  const limit = job.contextLimit;
+  return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : undefined;
+}
+
+/**
+ * Context use of the latest message: `context 83k / 524k (16%)`, or `context 83k` without a known
+ * limit; `short` gives the narrow `ctx 16%` / `ctx 83k` form. The percent is floored and capped
+ * at 100. Normal below 80%, warning style from 80%, error style from 95%; without a limit, plain.
+ */
+function formatContext(tokens: number, limit: number | undefined, short: boolean): { text: string; style?: Style } {
+  if (limit === undefined) {
+    return short
+      ? { text: `ctx ${formatTokens(tokens)}` }
+      : { text: `context ${formatTokens(tokens)}` };
+  }
+  const pct = Math.min(100, Math.floor((tokens / limit) * 100));
+  const style: Style | undefined = pct >= 95 ? "err" : pct >= 80 ? "warn" : undefined;
+  const text = short
+    ? `ctx ${pct}%`
+    : `context ${formatTokens(tokens)} / ${formatTokens(limit)} (${pct}%)`;
+  return style === undefined ? { text } : { text, style };
+}
+
 function tokenUsage(row: HelperRow): { total: number; estimated: boolean } | undefined {
   if (row.liveTokens) return row.liveTokens;
   const t = row.job.tokens;
@@ -193,7 +236,7 @@ function factsOf(row: HelperRow): string {
 
 function buildRow(
   row: HelperRow,
-  o: { selected: boolean; pos?: string; width: number; now: number; stallMs: number },
+  o: { selected: boolean; pos?: string; width: number; now: number; stallMs: number; open: boolean },
 ): Line {
   const job = row.job;
   const width = o.width;
@@ -259,11 +302,29 @@ function buildRow(
     job.state === "merged" || job.state === "failed" || job.state === "cancelled" ? job.state : "";
   const usage = tokenUsage(row);
   const tokens = usage ? `${usage.estimated ? "~" : ""}${formatTokens(usage.total)} tok` : "";
+  const speed = job.state === "running" ? formatSpeed(row.tokensPerSecond) : "";
 
-  const right = (includeFacts: boolean, includeTokens: boolean): Line => {
+  // Context use of the opened helper: only the selected row of the detail view shows it. The user
+  // asked for it, so on narrow terminals it is shortened (full, then short) and kept while speed,
+  // facts, tokens and the role are dropped around it; it goes last.
+  let contextFull: { text: string; style?: Style } | undefined;
+  let contextShort: { text: string; style?: Style } | undefined;
+  if (o.open === true && o.selected && row.contextTokens !== undefined && Number.isFinite(row.contextTokens)) {
+    const limit = contextLimitOf(job);
+    contextFull = formatContext(row.contextTokens, limit, false);
+    contextShort = formatContext(row.contextTokens, limit, true);
+  }
+
+  const right = (includeFacts: boolean, includeTokens: boolean, includeSpeed: boolean, ctx: "full" | "short" | "none"): Line => {
     const parts: Line = [];
-    const factsText = [includeFacts ? statusWord : "", includeTokens ? tokens : "", includeFacts ? facts : ""].filter(Boolean).join(" · ");
+    const tokenText = [includeTokens ? tokens : "", includeSpeed ? speed : ""].filter(Boolean).join(" · ");
+    const factsText = [includeFacts ? statusWord : "", tokenText, includeFacts ? facts : ""].filter(Boolean).join(" · ");
     if (factsText) parts.push(span(factsText, "dim"));
+    const ctxPart = ctx === "full" ? contextFull : ctx === "short" ? contextShort : undefined;
+    if (ctxPart !== undefined) {
+      if (parts.length > 0) parts.push(span(" · "));
+      parts.push(span(ctxPart.text, ctxPart.style));
+    }
     if (o.pos) {
       if (parts.length > 0) parts.push(span("  "));
       parts.push(span(o.pos, "dim"));
@@ -288,11 +349,29 @@ function buildRow(
     return rw > 0 ? [...l, span(" ".repeat(width - widthOf(l) - rw)), ...r] : l;
   };
 
-  return tryFit(true, right(true, true))
-    ?? tryFit(true, right(false, true))
-    ?? tryFit(false, right(false, true))
-    ?? tryFit(true, right(false, false))
-    ?? tryFit(false, right(false, false))
+  // Narrow fallbacks. A row showing context keeps it to the end: everything with the full text,
+  // everything with the short text, then speed, facts, tokens and the role are dropped one by
+  // one while the short text stays, and only after the context is gone does the row fall back
+  // to today's order. Rows without context keep exactly today's order.
+  const tries: Array<[boolean, Line]> = [];
+  if (contextFull !== undefined && contextShort !== undefined) {
+    tries.push(
+      [true, right(true, true, true, "full")],
+      [true, right(true, true, true, "short")],
+      [true, right(true, true, false, "short")],
+      [true, right(false, true, false, "short")],
+      [true, right(false, false, false, "short")],
+      [false, right(false, false, false, "short")],
+    );
+  }
+  tries.push([true, right(true, true, true, "none")], [true, right(true, true, false, "none")], [true, right(false, true, false, "none")]);
+  for (const [withRole, line] of tries) {
+    const fitted = tryFit(withRole, line);
+    if (fitted) return fitted;
+  }
+  return tryFit(false, right(false, true, false, "none"))
+    ?? tryFit(true, right(false, false, false, "none"))
+    ?? tryFit(false, right(false, false, false, "none"))
     ?? left(false, whole);
 }
 
@@ -383,7 +462,7 @@ function helperRegion(
   for (let i = start; i < end; i++) {
     const row = rows[i];
     const selected = row.job.id === input.selected;
-    out.push(buildRow(row, { selected, width: o.width, now: input.now, stallMs: input.stallMs }));
+    out.push(buildRow(row, { selected, width: o.width, now: input.now, stallMs: input.stallMs, open: input.open === true }));
     helperHits.push(row.job.id);
     if (whyIndices.has(i)) {
       out.push(buildWhyLine(goalOf(row.job), o.width, selected));
@@ -619,6 +698,7 @@ function compute(input: ViewInput): Computed {
       width: topWidth,
       now: input.now,
       stallMs: input.stallMs,
+      open: true,
     })];
     const selWhy = goalOf(selectedRow.job);
     if (selWhy) helperLines.push(buildWhyLine(selWhy, width, true));
@@ -644,6 +724,7 @@ function compute(input: ViewInput): Computed {
     width: topWidth,
     now: input.now,
     stallMs: input.stallMs,
+    open: true,
   })];
   return {
     ...base,

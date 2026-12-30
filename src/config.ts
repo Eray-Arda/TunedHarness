@@ -3,6 +3,7 @@ import { join, posix } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
+import { readSharedProfiles } from "./shared-models.js";
 
 export const BACKENDS = ["opencode-go", "anthropic", "custom", "deepseek"] as const;
 export type Backend = (typeof BACKENDS)[number];
@@ -11,6 +12,12 @@ export type Runtime = (typeof RUNTIMES)[number];
 export const DEFAULT_RUNTIME: Runtime = "claude-code";
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 49_152;
+/** Ways the pinned DeepSeek runtime can ask an OpenAI-compatible server to think. */
+export const THINKING_FORMATS = [
+  "openai", "deepseek", "openrouter", "together", "baseten", "zai", "qwen", "chat-template",
+  "qwen-chat-template", "string-thinking", "ant-ling",
+] as const;
+export type ThinkingFormat = (typeof THINKING_FORMATS)[number];
 export type NotifyEvent = "done" | "failed" | "stalled";
 export const EFFORT_LEVELS = ["high", "max"] as const;
 export type Effort = (typeof EFFORT_LEVELS)[number];
@@ -30,6 +37,8 @@ export interface NativeConfig {
   contextWindow: number;
   /** Native deepseek-harness runtime: max output tokens (default 49,152); must not exceed contextWindow. */
   maxOutputTokens: number;
+  /** Custom servers only: how to switch thinking on. Unset sends no switch and keeps the server's default. */
+  thinkingFormat?: ThinkingFormat;
 }
 
 export interface Profile {
@@ -43,6 +52,24 @@ export interface Profile {
   effort?: Effort;
   /** Native deepseek-harness runtime only; rejected on the claude-code runtime. */
   native?: NativeConfig;
+  /** Max context tokens for this model. claude-code: sets CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: folded into native.contextWindow when parsed. */
+  contextWindow?: number;
+  /** Max output tokens, must not exceed contextWindow. claude-code: sets CLAUDE_CODE_MAX_OUTPUT_TOKENS; deepseek-harness: folded into native.maxOutputTokens when parsed. */
+  maxOutputTokens?: number;
+}
+
+/** Placeholder token sent to a custom server that declares no credential (no `tokenEnv`). */
+export const NO_KEY_TOKEN = "no-key";
+
+/**
+ * The environment variable carrying this profile's credential, or undefined when the backend needs no
+ * key: `OPENCODE_API_KEY` for opencode-go, undefined for anthropic and for custom without tokenEnv,
+ * else the profile's tokenEnv.
+ */
+export function credentialName(profile: Profile): string | undefined {
+  if (profile.backend === "opencode-go") return "OPENCODE_API_KEY";
+  if (profile.backend === "anthropic") return undefined;
+  return profile.tokenEnv || undefined;
 }
 
 export interface McpCacheConfig {
@@ -193,6 +220,7 @@ const nativeConfigSchema = z
   .object({
     contextWindow: z.number().int().positive().optional(),
     maxOutputTokens: z.number().int().positive().optional(),
+    thinkingFormat: z.enum(THINKING_FORMATS).optional(),
   })
   .optional();
 
@@ -204,14 +232,16 @@ const profileSchema = z
     baseUrl: z.string().optional(),
     tokenEnv: z.string().optional(),
     effort: z.enum(EFFORT_LEVELS).optional(),
+    contextWindow: z.number().int().positive().optional(),
+    maxOutputTokens: z.number().int().positive().optional(),
     native: nativeConfigSchema,
   })
   .superRefine((p, ctx) => {
-    if (p.backend === "custom" && (!p.baseUrl || !p.tokenEnv)) {
+    if (p.backend === "custom" && !p.baseUrl) {
       ctx.addIssue({
         code: "custom",
         path: ["backend"],
-        message: "backend 'custom' requires both baseUrl and tokenEnv",
+        message: "backend 'custom' requires baseUrl",
       });
     }
     if (p.backend === "deepseek" && !(p.tokenEnv && p.tokenEnv.trim() !== "")) {
@@ -236,16 +266,44 @@ const profileSchema = z
           message: "native config is only supported with runtime 'deepseek-harness' (not 'claude-code')",
         });
       }
+      if (p.contextWindow !== undefined && p.maxOutputTokens !== undefined && p.maxOutputTokens > p.contextWindow) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["maxOutputTokens"],
+          message: `maxOutputTokens must be <= contextWindow (${p.maxOutputTokens} > ${p.contextWindow})`,
+        });
+      }
     } else {
-      if (p.backend === "anthropic" || p.backend === "custom") {
+      if (p.backend === "anthropic") {
         ctx.addIssue({
           code: "custom",
           path: ["backend"],
           message: `runtime 'deepseek-harness' does not support backend '${p.backend}' yet`,
         });
       }
-      const contextWindow = p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
-      const maxOutputTokens = p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+      if (p.native?.thinkingFormat !== undefined && p.backend !== "custom") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["native", "thinkingFormat"],
+          message: `thinkingFormat is only supported with backend 'custom' (not '${p.backend}')`,
+        });
+      }
+      if (p.contextWindow !== undefined && p.native?.contextWindow !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["contextWindow"],
+          message: "contextWindow is set at the top level and under native; keep only one",
+        });
+      }
+      if (p.maxOutputTokens !== undefined && p.native?.maxOutputTokens !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["maxOutputTokens"],
+          message: "maxOutputTokens is set at the top level and under native; keep only one",
+        });
+      }
+      const contextWindow = p.contextWindow ?? p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+      const maxOutputTokens = p.maxOutputTokens ?? p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
       if (maxOutputTokens > contextWindow) {
         ctx.addIssue({
           code: "custom",
@@ -260,14 +318,20 @@ const profileSchema = z
       const { native: _native, ...legacy } = p;
       return legacy;
     }
+    // Top-level limits mean the same as the native ones on this runtime; fold them in and drop them.
+    const { contextWindow: topContextWindow, maxOutputTokens: topMaxOutputTokens, ...rest } = p;
     return {
-      ...p,
+      ...rest,
       native: {
-        contextWindow: p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-        maxOutputTokens: p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        contextWindow: topContextWindow ?? p.native?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        maxOutputTokens: topMaxOutputTokens ?? p.native?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        ...(p.native?.thinkingFormat ? { thinkingFormat: p.native.thinkingFormat } : {}),
       },
     };
   });
+
+/** The `profiles:` mapping, shared by repo configs and `$HARNESS_HOME/models.yaml`. */
+const profilesRecordSchema = z.record(z.string(), profileSchema);
 
 /**
  * A `worktree.link` entry, normalised to `a/b` form: a trailing slash or leading `./` would keep the
@@ -285,7 +349,8 @@ const linkPath = z.string().transform((value, ctx) => {
   return path;
 });
 
-const configSchema = z.object({
+/** The whole repo config schema. Exported so the Limits tab's coverage test can walk it. */
+export const configSchema = z.object({
   maxParallel: z.number().int().positive().default(3),
   roles: z
     .record(z.string(), z.object({
@@ -326,7 +391,7 @@ const configSchema = z.object({
       allowLocalBinding: false,
       mcpServers: {},
     }),
-  profiles: z.record(z.string(), profileSchema).default({}),
+  profiles: profilesRecordSchema.default({}),
   notify: z
     .object({
       command: z.string().trim().min(1),
@@ -353,7 +418,43 @@ const configSchema = z.object({
     .default({ link: [] }),
 });
 
-export function loadConfig(repoRoot: string): HarnessConfig {
+/** Where a profile came from when repo and shared `models.yaml` are merged. */
+export type ProfileSource = "shared" | "repo" | "repo-override";
+
+/**
+ * Validate the `profiles` mapping of a `$HARNESS_HOME/models.yaml` document. The file allows exactly
+ * one top-level key, `profiles`; a null document (empty or comment-only) or a null `profiles` value
+ * means no shared models. Any other invalidity is BAD_CONFIG naming `file`.
+ */
+export function parseProfiles(raw: unknown, file: string): Record<string, Profile> {
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new HarnessError("BAD_CONFIG", `${file}: expected a mapping with an optional \`profiles\` key`);
+  }
+  const extra = Object.keys(raw).filter((key) => key !== "profiles");
+  if (extra.length > 0) {
+    throw new HarnessError(
+      "BAD_CONFIG",
+      `${file}: unknown top-level key${extra.length > 1 ? "s" : ""} '${extra.join("', '")}'; models.yaml allows only \`profiles\``,
+    );
+  }
+  const profiles = (raw as { profiles?: unknown }).profiles;
+  if (profiles === null || profiles === undefined) return {};
+  const parsed = profilesRecordSchema.safeParse(profiles);
+  if (!parsed.success) {
+    const detail = parsed.error.issues
+      .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
+      .join("; ");
+    throw new HarnessError("BAD_CONFIG", `${file}: ${detail}`);
+  }
+  return parsed.data;
+}
+
+/** Read the repo config and merge `$HARNESS_HOME/models.yaml` into it, reporting each profile's source. */
+export function loadConfigWithSources(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { config: HarnessConfig; sources: Record<string, ProfileSource> } {
   const file = join(repoRoot, ".harness", "config.yaml");
   let text: string;
   try {
@@ -367,11 +468,26 @@ export function loadConfig(repoRoot: string): HarnessConfig {
   } catch (e) {
     throw new HarnessError("BAD_CONFIG", `${file}: invalid YAML: ${(e as Error).message}`);
   }
-  return parseConfig(raw, file);
+  const shared = readSharedProfiles(env);
+  const cfg = parseConfig(raw, file, shared);
+  const sources: Record<string, ProfileSource> = {};
+  for (const name of Object.keys(shared)) sources[name] = "shared";
+  for (const name of Object.keys(cfg.profiles)) {
+    sources[name] = Object.hasOwn(shared, name) ? "repo-override" : "repo";
+  }
+  return { config: { ...cfg, profiles: { ...shared, ...cfg.profiles } }, sources };
 }
 
-/** Validate an already-parsed config document (schema, role/profile links and MCP server roles). */
-export function parseConfig(raw: unknown, file: string): HarnessConfig {
+export function loadConfig(repoRoot: string, env: NodeJS.ProcessEnv = process.env): HarnessConfig {
+  return loadConfigWithSources(repoRoot, env).config;
+}
+
+/**
+ * Validate an already-parsed config document (schema, role/profile links and MCP server roles).
+ * `shared` (profiles from `$HARNESS_HOME/models.yaml`) joins the repo profiles when roles are
+ * checked; the returned config keeps only the repo's own profiles.
+ */
+export function parseConfig(raw: unknown, file: string, shared: Record<string, Profile> = {}): HarnessConfig {
   const parsed = configSchema.safeParse(raw);
   if (!parsed.success) {
     const detail = parsed.error.issues
@@ -380,11 +496,12 @@ export function parseConfig(raw: unknown, file: string): HarnessConfig {
     throw new HarnessError("BAD_CONFIG", `${file}: ${detail}`);
   }
   const cfg = parsed.data as HarnessConfig;
+  const known = { ...shared, ...cfg.profiles };
   for (const [role, { profile }] of Object.entries(cfg.roles)) {
-    if (!cfg.profiles[profile]) {
+    if (!known[profile]) {
       throw new HarnessError(
         "BAD_CONFIG",
-        `${file}: role '${role}' refers to unknown profile '${profile}' (profiles: ${Object.keys(cfg.profiles).join(", ") || "none"})`,
+        `${file}: role '${role}' refers to unknown profile '${profile}' (profiles: ${Object.keys(known).join(", ") || "none"}); add it with \`harness settings\``,
       );
     }
   }
@@ -434,20 +551,47 @@ export function resolveRole(
   return { profileName: entry.profile, profile: cfg.profiles[entry.profile] };
 }
 
-export const DEFAULT_CONFIG_YAML = `maxParallel: 3
-roles:                      # what the orchestrator asks for
-  coder:    { profile: go-deepseek }
-  explorer: { profile: go-deepseek, readOnly: true }
-  reviewer: { profile: go-deepseek, readOnly: true }
-# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
-#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
-#   and effort: high|max (overrides the profile's effort)
-profiles:                   # how a helper is run
+/**
+ * Quote a value for YAML when it is not a safe plain scalar: plain scalars start with a letter
+ * and contain only letters, digits, '.', '_', '/' and '-'; anything else (a trailing space, ',',
+ * ':', '#', hex/octal or decimal numbers, ...) would be misread or trimmed, so it is quoted.
+ * Reserved words stay quoted whatever their shape.
+ */
+function yamlScalar(value: string): string {
+  const plain = /^[A-Za-z][A-Za-z0-9._\/-]*$/.test(value)
+    && !/^(?:true|false|yes|no|on|off|null|y|n)$/i.test(value);
+  return plain ? value : JSON.stringify(value);
+}
+
+/**
+ * The config text `harness init` writes. Without `sharedModel` it writes the default config with
+ * the template comments below; the settings it sets are unchanged (only comments in the template
+ * changed). With one, the config has no `profiles` section (models are shared and managed with
+ * `harness settings`) and its three roles use the given shared model name.
+ */
+export function defaultConfigYaml(sharedModel?: string): string {
+  const model = sharedModel === undefined ? "go-deepseek" : yamlScalar(sharedModel);
+  const profiles = sharedModel === undefined
+    ? `profiles:                   # how a helper is run; edit with \`harness settings\` (shared models live in $HARNESS_HOME/models.yaml)
   go-deepseek:              # DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
     model: deepseek-v4.1-flash
     # effort: high           # --effort high|max; role.effort and dispatch effort override; default high
-# helper:
+    # contextWindow: 1000000 # max context tokens for this model (claude-code: CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: native.contextWindow)
+    # maxOutputTokens: 49152 # max output tokens, at most contextWindow
+`
+    : `# Models are shared: they live in $HARNESS_HOME/models.yaml and are managed with \`harness settings\`.
+`;
+  return `# Change these settings with \`harness settings\` in a terminal.
+maxParallel: 3
+roles:                      # what the orchestrator asks for
+  coder:    { profile: ${model} }
+  explorer: { profile: ${model}, readOnly: true }
+  reviewer: { profile: ${model}, readOnly: true }
+# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
+#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
+#   and effort: high|max (overrides the profile's effort)
+${profiles}# helper:
 #   timeoutMinutes: 30      # kill a helper that runs longer
 #   stallMinutes: 15        # kill a helper that prints nothing for this long (hung process); long silent tool calls count
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
@@ -455,11 +599,11 @@ profiles:                   # how a helper is run
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch (and WebSearch on the anthropic backend only); false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
-#   mcpServers:             # extra MCP servers given to every helper; manage with harness mcp / harness mcp add ...; env lists variable NAMES
+#   mcpServers:             # extra MCP servers given to every helper; manage with harness settings or harness mcp / harness mcp add ...; env lists variable NAMES
 #     brave:                # tools appear to the helper as mcp__brave__*; optional roles: [explorer, reviewer] limits it (absent = every role)
 #       command: npx
 #       args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
-#       env: [BRAVE_API_KEY] # values come from harness mcp key set BRAVE_API_KEY ($HARNESS_HOME/secrets.env) or the environment
+#       env: [BRAVE_API_KEY] # values come from harness settings (Keys tab), harness mcp key set BRAVE_API_KEY ($HARNESS_HOME/secrets.env) or the environment
 #       cache:                 # optional; answer repeated searches from a machine-wide cache
 #         ttlHours: 168        # default cache lifetime in hours for this server's tools
 #         tools:               # optional per-tool overrides (0 = never cache)
@@ -482,3 +626,6 @@ profiles:                   # how a helper is run
 #   link: [node_modules]    # paths symlinked from the main tree
 #   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;
+}
+
+export const DEFAULT_CONFIG_YAML = defaultConfigYaml();

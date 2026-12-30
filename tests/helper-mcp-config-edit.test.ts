@@ -356,6 +356,82 @@ profiles: {}
     expect(readFileSync(configPath(repo), "utf8")).toBe(COMMENTED_CONFIG);
   });
 
+  it("keeps a commented section when its last server is removed, and it still loads", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper: # my helper settings
+  mcpServers: # the user's servers
+    brave:
+      command: npx
+`;
+    const repo = makeRepo(config);
+
+    removeServer(repo, "brave");
+
+    const text = readFileSync(configPath(repo), "utf8");
+    // Both comments and the section keys stay; the emptied mcpServers is not null but {}.
+    expect(text).toContain("my helper settings");
+    expect(text).toContain("the user's servers");
+    expect(text).toContain("mcpServers:");
+    expect(text).not.toContain("brave");
+    const cfg = loadConfig(repo);
+    expect(cfg.helper.mcpServers).toEqual({});
+    expect(cfg.helper.timeoutMinutes).toBe(30);
+    expect(existsSync(lockPath(repo))).toBe(false);
+  });
+
+  it("keeps the comments of the entries before and after a removed server", () => {
+    const config = `maxParallel: 2
+roles:
+  coder: { profile: go }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+helper:
+  mcpServers:
+    # before comment
+    first:
+      command: npx
+    # middle comment
+    middle:
+      command: node
+    # after comment
+    last:
+      command: npm
+`;
+    const repo = makeRepo(config);
+
+    removeServer(repo, "middle");
+
+    // The removed entry and its comment are gone; every other byte, including the comments of
+    // the entries before and after it, is kept.
+    expect(readFileSync(configPath(repo), "utf8")).toBe(
+      config.replace("    # middle comment\n    middle:\n      command: node\n", ""),
+    );
+    expect(loadConfig(repo).helper.mcpServers).toEqual({
+      first: { command: "npx" },
+      last: { command: "npm" },
+    });
+  });
+
+  it("throws NO_CONFIG for a missing config without creating directories", () => {
+    const parent = mkdtempSync(join(tmpdir(), "harness-mcp-edit-"));
+    dirs.push(parent);
+    const repo = join(parent, "repo");
+
+    for (const fn of [
+      () => upsertServer(repo, "x", { command: "npx" }),
+      () => removeServer(repo, "x"),
+      () => setServerRoles(repo, "x", ["coder"]),
+    ]) {
+      expect(codeOf(fn).code).toBe("NO_CONFIG");
+    }
+    expect(existsSync(repo)).toBe(false); // not even the repo directory was created
+    expect(existsSync(join(repo, ".harness"))).toBe(false);
+  });
+
   it("listServers returns names and entries in file order", () => {
     const repo = makeRepo(COMMENTED_CONFIG);
     upsertServer(repo, "brave", findPreset("brave")!.entry);

@@ -202,6 +202,13 @@ describe("buildHelperLaunch", () => {
     ]);
   });
 
+  it("custom: shows every tool at once, because tool search needs a server that expands tool references", () => {
+    const custom = { backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "MY_TOK" } as const;
+    expect(build(custom, { MY_TOK: "secret9" }).env.ENABLE_TOOL_SEARCH).toBe("false");
+    expect(build(custom, { MY_TOK: "secret9", ENABLE_TOOL_SEARCH: "auto" }).env.ENABLE_TOOL_SEARCH).toBe("auto");
+    expect(build({ backend: "opencode-go", model: "m" }, { OPENCODE_API_KEY: "k" }).env.ENABLE_TOOL_SEARCH).toBeUndefined();
+  });
+
   it("custom tokenEnv equal to a default credential var is not duplicated", () => {
     const l = build(
       { backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "ANTHROPIC_API_KEY" },

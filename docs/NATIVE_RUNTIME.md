@@ -40,7 +40,29 @@ profiles:
 
 A native Go job uses the OpenAI-compatible Go route with the same `OPENCODE_API_KEY` as the Claude runtime. It sends a stable per-session `x-opencode-session` header and TunedHarness user agent. An optional direct DeepSeek route uses `backend: deepseek` with an explicit `tokenEnv: DEEPSEEK_API_KEY`; the model ID must exist on that provider.
 
+`contextWindow` and `maxOutputTokens` can also be written at the top level of a profile instead of under `native`; they mean the same. Setting the same limit in both places is rejected by validation. See [Per-model limits](REFERENCE.md#per-model-limits-contextwindow-and-maxoutputtokens) for both runtimes.
+
 The native runtime uses a private, job-owned DeepSeek home that persists until cleanup. A job resumes only with its original runtime/model/provider and compatible role policy. Use a new job to switch runtimes, or restore the previous profile before following up on an existing job. Effort overrides remain available on follow-up.
+
+## Custom servers
+
+A `custom` profile can use this runtime too, for example with a model served on your own network:
+
+```yaml
+profiles:
+  local-native:
+    runtime: deepseek-harness
+    backend: custom
+    baseUrl: http://192.168.1.10:8080   # server root, as on Claude Code; /v1 is added when missing
+    # tokenEnv: LOCAL_LLM_TOKEN         # optional; omit for a server that needs no key (the harness sends "no-key")
+    model: my-model
+    native:
+      contextWindow: 262144          # set this to what the server really accepts
+      maxOutputTokens: 32768
+      thinkingFormat: qwen           # optional; how to switch thinking on
+```
+
+The server must offer streaming OpenAI chat completions with tool calls. The defaults above (1,000,000 context tokens) suit DeepSeek, so set `contextWindow` for any other model. `contextWindow` and `maxOutputTokens` may be set at the top level of the profile instead of under `native`; they mean the same, and setting the same limit in both places is rejected. `tokenEnv` is optional for a custom server that needs no key. `thinkingFormat` accepts `openai`, `deepseek`, `openrouter`, `together`, `baseten`, `zai`, `qwen`, `chat-template`, `qwen-chat-template`, `string-thinking` or `ant-ling`; when it is unset no thinking switch is sent and the server's default applies. Claude Code uses the Anthropic format on the same `baseUrl`, so one server needs both formats to serve both runtimes.
 
 ## Live smoke test
 
@@ -72,7 +94,7 @@ Smoke-test limits: it makes live model requests and can take several minutes; it
 ## Current limits
 
 - **Runtime pin and platform.** The native runtime is pinned to DeepSeek Harness `0.3.0-rc.4` and requires Node `24.22.3` or `26.13.1+`. It is available on macOS (with `/usr/bin/sandbox-exec`) and Linux (with `bwrap`); other platforms fail before launch. Claude-only installations do not need the runtime or Node version.
-- **Providers.** Native profiles support `opencode-go` (using `OPENCODE_API_KEY`) and direct `deepseek` (with an explicit `tokenEnv`). The `anthropic` and `custom` backends are rejected by configuration validation.
+- **Providers.** Native profiles support `opencode-go` (using `OPENCODE_API_KEY`), direct `deepseek` (with an explicit `tokenEnv`) and `custom` OpenAI-compatible servers (with `baseUrl`; leave out `tokenEnv` when the server needs no key). The `anthropic` backend is rejected by configuration validation.
 - **Policy.** The native shell requires an empty `helper.allowedDomains` list and `helper.allowLocalBinding: false`; profiles that cannot be confined are refused. A configured `helper.maxBudgetUsd` is rejected because subscription spend is not available as a reliable monetary cap. `helper.maxTurns` limits model steps before they run.
 - **Tools and confinement.** Native helpers get a restricted workspace tool server: read/glob/grep and sandboxed Bash, plus write/edit only for writable roles. Read-only roles cannot expose write/edit and Bash rejects Git mutations. The shell has no network, can read/write only its worktree (read-only for read-only roles) and a private temp directory, and the sandbox denies it the files holding credentials, the primary checkout and the job runtime config. On Linux it also cannot see other processes; on macOS it can read their environment (see the next item). Approval and host requests from the runtime are rejected. No native team/subagent, background-job, worktree-switch, or arbitrary plugin tools are mounted.
 - **macOS: API keys are readable from the shell.** A helper's shell can read the environment of other processes belonging to the same user, including API keys (the native runtime itself, the harness, your own terminals). The sandbox profile cannot prevent this, and the command filter is not a security boundary. Do not use the native runtime on macOS with untrusted code or prompts. This applies to read-only roles too. Linux runs the shell in its own PID namespace and is not affected.
@@ -81,7 +103,7 @@ Smoke-test limits: it makes live model requests and can take several minutes; it
 - **Search.** `grep` matches only the first 10,000 characters of each line and stops with an error after 5 seconds of regular expression execution.
 - **Network capabilities.** Role-scoped MCP servers are mounted with explicit credential references and optional caching; TunedHarness's own orchestration MCP server is never mounted in helpers. Optional native public web fetch supports only public IPv4 HTTP(S) URLs on standard ports and is off when `helper.web: false`.
 - **Usage and billing.** Native results report provider-supplied input, output, and cache-read tokens when available, with session binding and per-run telemetry reset on resume. Actual Go subscription cost is not inferred, so `costUsd` is omitted. Do not treat list-price dollar estimates as actual spend, and do not configure `maxBudgetUsd` for native profiles.
-- **Sessions and resume.** Native sessions are bound to the profile's runtime, provider, model, and read-only policy. Changing any of those makes follow-up fail with a binding mismatch; restore the original binding or dispatch a new job. Effort `high`/`max` overrides are allowed on follow-up. Native and Claude sessions are not interchangeable, and a new runtime does not inherit the previous session's conversation memory. Native session state lives in a private per-job directory and remains until job cleanup.
+- **Sessions and resume.** Native sessions are bound to the profile's runtime, provider, model, and read-only policy. Changing any of those makes follow-up fail with a binding mismatch; restore the original binding or dispatch a new job. Changing `contextWindow` or `maxOutputTokens` does not block a resume. Effort `high`/`max` overrides are allowed on follow-up. Native and Claude sessions are not interchangeable, and a new runtime does not inherit the previous session's conversation memory. Native session state lives in a private per-job directory and remains until job cleanup.
 - **Prompt and workflow.** Native helpers receive the task as a user message and role guidance as a system prompt. The runner still owns leftover commits for writable roles, verifies read-only integrity, enforces timeouts/stalls/cancellation, parses findings when enabled, and gates merges. Native-specific guidance covers `read_file`, `write_file`, `edit_file`, and `bash` rather than Claude tool names.
 
 ## Usage and mixed-runtime comparisons

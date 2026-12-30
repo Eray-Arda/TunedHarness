@@ -19,13 +19,13 @@ For active harness development you can instead use `npm link`, which points the 
 
 After installing a newer version, reconnect the server (in Claude Code: `/mcp`, `harness`, Reconnect) and run `harness init` again in each project. That refreshes the orchestration instructions and the host permission entries for the current mode, so new tools are covered (`harness mode supervised` or `harness mode autonomous` rewrites the permission entries alone).
 
-Put your OpenCode Go key in your shell profile (never in a file in a repo):
+Save your OpenCode Go key with `harness settings` (in the Models add flow or the Keys tab), or export it in your shell profile:
 
 ```sh
 export OPENCODE_API_KEY=...
 ```
 
-The key is passed to helpers through their process environment only, and hidden from their shell commands. Nothing writes it to disk. Helper MCP server keys are separate: they live in the harness key store (see Helper MCP servers below).
+A saved key is kept in `$HARNESS_HOME/model-keys.json` (mode 0600), bound to the server address it was entered for. It wins over the environment, is never shown, and is passed only to helpers that use that model, never to their shell commands. Never put a key in a file in a repo. Helper MCP server keys use a separate store (`$HARNESS_HOME/secrets.env`; see Helper MCP servers below).
 
 ## Set up a project
 
@@ -34,7 +34,7 @@ cd your-repo            # must be a git repo with at least one commit
 harness init
 ```
 
-`harness init` writes `.harness/config.yaml`, adds `.harness/jobs/`, `.harness/worktrees/`, `.claude/settings.local.json` and `.codex/config.toml` to `.gitignore`, registers the server in `.mcp.json` (Claude Code) and `.codex/config.toml` (Codex), installs the orchestration instructions (`.claude/skills/orchestrate/SKILL.md` and a marked section in `AGENTS.md`), writes the host permission entries for the current mode, and, if `OPENCODE_API_KEY` is set, lists the live Go model ids. Re-running it is safe: an existing `harness` entry keeps its `command`, `args`, `env` and other fields (only missing ones are filled in), and in `.codex/config.toml` only the `[mcp_servers.harness]` tables are rewritten, so your comments and formatting elsewhere stay. Comments inside those tables can be lost when they change, and a layout that cannot be edited in place (inline table, dotted keys) is rewritten whole, without comments. If `.mcp.json`, `.codex/config.toml` or `.claude/settings.local.json` cannot be parsed, `init` names the file and writes nothing. `.claude/settings.local.json` and `.codex/config.toml` are personal (mode approvals live there) and are gitignored. **Commit `.gitignore`, `.harness/config.yaml`, `.mcp.json`, `AGENTS.md` and the skill after init** (before dispatching jobs); otherwise the first `merge` is refused `DIRTY` because `.gitignore` is a tracked uncommitted change.
+`harness init` writes `.harness/config.yaml`, adds `.harness/jobs/`, `.harness/worktrees/`, `.claude/settings.local.json` and `.codex/config.toml` to `.gitignore`, registers the server in `.mcp.json` (Claude Code) and `.codex/config.toml` (Codex), installs the orchestration instructions (`.claude/skills/orchestrate/SKILL.md` and a marked section in `AGENTS.md`), writes the host permission entries for the current mode, and, if an OpenCode Go key is saved or set, lists the live Go model ids. With shared models in `$HARNESS_HOME/models.yaml`, the new config has no `profiles` section and its roles use the first shared model, which init prints. Re-running it is safe: an existing `harness` entry keeps its `command`, `args`, `env` and other fields (only missing ones are filled in), and in `.codex/config.toml` only the `[mcp_servers.harness]` tables are rewritten, so your comments and formatting elsewhere stay. Comments inside those tables can be lost when they change, and a layout that cannot be edited in place (inline table, dotted keys) is rewritten whole, without comments. If `.mcp.json`, `.codex/config.toml` or `.claude/settings.local.json` cannot be parsed, `init` names the file and writes nothing. `.claude/settings.local.json` and `.codex/config.toml` are personal (mode approvals live there) and are gitignored. **Commit `.gitignore`, `.harness/config.yaml`, `.mcp.json`, `AGENTS.md` and the skill after init** (before dispatching jobs); otherwise the first `merge` is refused `DIRTY` because `.gitignore` is a tracked uncommitted change.
 
 Start the orchestrator in that repo:
 
@@ -56,7 +56,8 @@ harness clean [--done] [--stale]   remove worktrees/branches/job dirs of merged,
 harness doctor                     check config, tokens, tool binaries, sandbox and host setup
 harness cache stats                show helper search cache hits and misses per day, entries and size
 harness cache clear [--expired]    remove cached entries (only expired or unreadable with --expired) and stale locks; stats are kept
-harness mcp                        interactive console in a terminal (list when not a TTY)
+harness settings                   interactive screen for models, keys, roles, MCP servers and limits
+harness mcp                        interactive console in a terminal (opens settings on the MCP servers tab; list when not a TTY)
 harness mcp list [--json]          list helper MCP servers, roles, key status and cache
 harness mcp add <name> [--preset <id>] [--env NAME]... [--role R]... [--cache] [--force] [-- cmd args...]
 harness mcp remove <name>          remove a helper MCP server
@@ -66,11 +67,167 @@ harness mcp key set <NAME>         store a key value (hidden prompt on a TTY, el
 harness mcp key unset <NAME>       remove a key from the key store
 ```
 
+## Settings screen
+
+`harness settings` opens a full-screen terminal screen for models, roles, MCP servers, keys and limits. The header shows the repo name when there is one. The tab bar has five tabs: Models, Roles, MCP servers, Keys and Limits. `harness mcp` opens the same screen on the MCP servers tab. Without a terminal, `harness settings` prints a plain summary of models, roles, MCP servers and key states (never values) and exits.
+
+| Key | Does |
+|---|---|
+| Tab / Shift+Tab | next / previous tab on a list screen |
+| 1 to 5 | open a tab on a list screen |
+| up / down | move in a list, form or picker |
+| Enter | open, choose or edit the selected item |
+| Esc | go back one step; on a list, quit |
+| Ctrl+C | quit |
+
+Inside a form, Tab does nothing and digits are typed as text. The MCP servers tab keeps its own keys, including `q` to quit. Long lists scroll. On a narrow terminal the least important columns are dropped first.
+
+Outside a repo with a harness config, Models and Keys work and the other tabs say to run `harness init`. An invalid config file or `models.yaml` opens an error screen on every tab naming the file and the problem. Nothing is written until the file is fixed, and the screen recovers by itself once the file is valid again.
+
+### Models
+
+The Models tab lists each model from `$HARNESS_HOME/models.yaml` and this repo's `.harness/config.yaml` merged: name, model id, server address, key state (`key saved`, `key from environment`, `key not needed`, `Claude login`, `key missing`) and where it is defined (`shared`, `this repo`, `this repo (over shared)`). The selected row also shows the roles in this repo that use it.
+
+| Key | Does |
+|---|---|
+| `a` | add a model |
+| Enter | edit the selected model |
+| `t` | test the selected model |
+| `d` | delete the model, or remove this repo's override |
+| `m` | move this repo's models to shared (only when this repo defines models of its own) |
+
+**Adding a model (`a`).** One question per screen:
+
+1. Preset: OpenCode Go, Claude (your Claude login), DeepSeek (official API), or custom server.
+2. Custom only: address. A pasted `/v1` or `/v1/messages` ending is removed, and the result is shown.
+3. Key: masked input, use the one already saved, or for custom no key needed. Skipped for Claude.
+4. Model: a searchable list fetched from the server, with typing a name always available. If the list cannot be fetched, it says why and goes to typing.
+5. Limits: context and output, prefilled when the server reports them, else blank for the runtime's default.
+6. Name: suggested from the model, checked for uniqueness.
+7. Test (optional): `y` runs the test, `s` or `n` skips it.
+8. Roles: tick which of this repo's roles use the new model. None is fine.
+9. Summary, then save. Nothing is written before this step, the key included. New models are shared.
+
+**Editing.** Enter opens a form with the current values. The backend is shown, not edited. The form edits:
+
+- model
+- address (custom servers only)
+- key (masked; all backends except Claude). On a custom server, `n` on this row chooses no key.
+- context limit and output limit (empty means the runtime's default)
+- effort (`high` or `max`)
+- runtime (`claude-code` or `deepseek-harness`)
+- thinking format (custom servers on the deepseek-harness runtime only)
+- Save to: `shared (all repos)`, or `only this repo` to write an override into `.harness/config.yaml`; for a repo model the choice is `this repo`
+
+Below the fields are Save, Test and, for a repo override, Remove the override. Changing the address to another destination requires the key to be entered again, because the destination changed: a key typed in the form belongs to the destination it was entered for, so changing to another destination drops it; the same address written differently has the same origin and keeps the key. Removing the override makes the shared model apply again. A form with unsaved changes asks `y` to leave or `n` to stay.
+
+**Testing.** Test sends one small streamed request with one simple tool defined and reports each step: runtime installed or Claude login, reachable, key accepted, model found, stream, tool call, and time to first output. It says the request may cost a fraction of a cent. Timeout is 60 seconds and Esc cancels. For Claude it only checks the login status and sends nothing. For the deepseek-harness runtime it also checks that the runtime is installed and shows the install command when it is not; it never installs it. From the list (`t`) or the edit form's Test row, Enter starts the test; in the add flow the test question uses `y` to test and `s` or `n` to skip. Esc goes back.
+
+**Deleting.** Deleting a model is refused while a role in this repo uses it, naming the roles. For a shared model it warns that other repos may use it. For a repo override, `d` removes the override instead, even if a role uses it, and the shared model applies again. Confirm with `y`; `n` or Esc goes back. The key stays until it is deleted in the Keys tab.
+
+### Roles
+
+The Roles tab lists this repo's roles: name, model, effort, read-only and findings. Enter opens a form that edits model, effort, read-only, findings and instructions. `a` adds a role: type a name, then pick a model from the merged list. `d` deletes the role after a `y` / `n` confirmation. Delete is refused for the last role and for a role an MCP server is limited to, until that server is changed.
+
+In the role form, up / down moves, Enter or space changes a row, and Esc goes back. `x` on effort, read-only or findings clears the key so the inherited value applies again. The model picker lists shared and repo models and filters as you type. Effort choices are `high`, `max` and `from the model`. Instructions is a single-line field: Enter saves and an empty value removes the key. Multiline instructions are shown but edited in the file.
+
+### MCP servers
+
+The MCP servers tab is the existing `harness mcp` console inside the screen. It lists this repo's helper MCP servers with their command, roles, key status and cache. Keys: `a` add, `t` test, `e` edit, `r` roles, `k` set key, `d` delete, `q` quit. The add and edit flow also sets the cache lifetime in hours (`ttlHours`, default 168). Per-tool cache lifetimes and ignored-case arguments are noted in the flow but edited in `.harness/config.yaml`. The `harness mcp` subcommands (`list`, `add`, `remove`, `test`, `roles`, `key`) are unchanged.
+
+### Keys
+
+The Keys tab lists every model key and MCP key the configuration in use names, plus saved keys nothing here uses:
+
+```
+  OPENCODE_API_KEY   model   OpenCode Go       saved
+  BRAVE_API_KEY      MCP     brave             saved
+  OLD_TOKEN          model   192.168.1.10:8080 from environment
+```
+
+Columns are the variable name, kind (`model` or `MCP`), what it is for, and state (`saved`, `from environment`, `missing`, or `not used here` for a saved key nothing names). Keys: up / down select, `k` sets or replaces a value, `d` deletes a saved value after a `y` / `n` confirmation, and `i` saves the current value of a key found only in the environment after a confirmation. In the value input, Enter saves and Esc goes back.
+
+A key value is never shown, not even in part; the input shows bullets only and the typed value leaves the screen state as soon as it is saved. Reserved MCP key names such as `ANTHROPIC_*` and `OPENCODE_API_KEY` cannot be stored in the MCP key store and say so before the input opens. A model key row whose model has no valid address has no destination: `k` and `i` say `Fix this model's address first.` and open nothing until the address is fixed. Models that need no key and Claude login models have no row in this tab.
+
+### Limits
+
+The Limits tab groups the repo config's scalar keys. Enter edits a row in place; space toggles a yes / no row. An emptied field deletes the key and returns to its default. Removing `verify.command` or `notify.command` asks first because it removes the whole section; other rows of that section (including before merge, after merge and cache) need a command first. A list field takes comma-separated values; notify events are ticked. Time limits and days to keep accept decimal values; parallel helpers and turn cap are whole numbers. Commands stored with multiple lines are shown read-only (enter or Esc goes back) and edited in the file. Commands that run outside the sandbox (`notify`, `teardown`) say so next to the field.
+
+| Group | Rows and config keys |
+|---|---|
+| Helpers | parallel helpers (`maxParallel`), time limit (`helper.timeoutMinutes`), stall limit (`helper.stallMinutes`), turn cap (`helper.maxTurns`), budget cap (`helper.maxBudgetUsd`), web access (`helper.web`), allowed domains (`helper.allowedDomains`), local ports (`helper.allowLocalBinding`) |
+| Checks | command (`verify.command`), time limit (`verify.timeoutMinutes`), before merge (`verify.preMerge`), after merge (`verify.postMerge`), cache (`verify.cache`) |
+| Notifications | command (`notify.command`), events (`notify.on`), time limit (`notify.timeoutSeconds`) |
+| Worktrees | setup (`worktree.setup`), teardown (`worktree.teardown`), linked paths (`worktree.link`), days to keep (`worktree.retainDays`) |
+| Mode | mode (not a config key). Runs the same code as `harness mode` after a confirmation that says what changes |
+
+A few values stay in the file: an existing model's backend and `tokenEnv` name, per-tool cache lifetimes and ignored-case arguments in `helper.mcpServers.<name>.cache`, list values containing a comma, multiline commands, and multiline role instructions.
+
+### Saving
+
+Each confirmed edit is saved at once. There is no separate save step. Every write takes the file's lock, re-reads the file, changes only the edited keys, validates the whole merged result and replaces the file atomically. Comments and unrelated keys are kept. Because only edited keys are written, a change made in an editor meanwhile is kept. If the edited key itself changed on disk, nothing is written: the form returns to its list showing the reloaded value (the add-model flow keeps its summary), and the status line says what happened.
+
+Adding a model touches up to three files, in order: the key, the shared model, then roles. Each step is valid alone. If a later step fails, the earlier ones stay and the message says what was and was not saved. After a save the status line says it applies from the next helper. Running helpers are unaffected.
+
+### Shared models (`$HARNESS_HOME/models.yaml`)
+
+Models added with `harness settings` are saved once for the user in `$HARNESS_HOME/models.yaml` (default `~/.harness`, directory 0700, file 0600). The file allows only one top-level key, `profiles:`, with the same schema as the `profiles` map in a repo config:
+
+```yaml
+profiles:
+  local-qwen:
+    backend: custom
+    model: qwen4-35b-a3b
+    baseUrl: http://192.168.1.10:8080
+    contextWindow: 262144
+    maxOutputTokens: 32768
+  go-deepseek:
+    backend: opencode-go
+    model: deepseek-v4.1-flash
+```
+
+`loadConfig` merges the shared profiles with the repo's `profiles`. A repo entry with the same name wins over the shared entry and replaces it as a whole; fields are not merged. That is how a repo overrides a shared model. Roles are checked against the merged set. A missing file, an empty file, or a file with only comments means no shared models. An invalid file is `BAD_CONFIG` naming that file. Only `profiles` is allowed at the top level. The file is written atomically with comments kept, and the screen is the main way to edit it. When shared models exist, `harness init` writes no `profiles` section and its roles use the first shared model, which it prints.
+
+### Model keys (`$HARNESS_HOME/model-keys.json`)
+
+A saved model key is identified by its credential variable name (the profile's `tokenEnv`, or `OPENCODE_API_KEY` for `opencode-go`) and its destination. The destination is the backend for the fixed-address backends (`opencode-go`, `deepseek`), or the server address origin (scheme, host and port) of `baseUrl` for a `custom` server.
+
+A launch uses a saved key only when both its variable name and its destination match. Otherwise it falls back to the environment variable, as before. When both exist, the saved key wins over the environment. Two entries can share a name and differ in destination. The same address written differently (`HTTP://Host:80/` and `http://host`) has the same origin, so a saved key still matches it.
+
+Keys live in `$HARNESS_HOME/model-keys.json` (directory 0700, file 0600, JSON, version 1) and are replaced atomically under a lock. The file is read at each launch, so a saved key applies from the next helper launch without a restart. Its value goes only into the launch of the helper that uses that model. It is not put into the environment of verify or notify commands or of helpers on other models. A key value is never shown (not even in part), never logged, never put in an error message, written to a repo file or returned by a tool. Manage the store with the Keys tab or the Models add flow, not by hand.
+
+### Servers that need no key
+
+A `custom` profile can leave out `tokenEnv` when its server needs no key. The harness then sends the fixed placeholder `no-key` as the token on both runtimes. The Models tab shows `key not needed` and the Keys tab has no row for it. An `anthropic` profile uses your Claude login and stores no key. A helper MCP server whose `env` list is empty needs no key.
+
+### Per-model limits (`contextWindow` and `maxOutputTokens`)
+
+A profile may set `contextWindow` and `maxOutputTokens` (positive integers; output may not be larger than context). They work on both runtimes.
+
+- `claude-code`: they set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` for that helper, replacing inherited values. When a limit is unset, inherited values pass through as before.
+- `deepseek-harness`: they mean the same as `native.contextWindow` and `native.maxOutputTokens`. They can be written at the top level of the profile or under `native`. Setting the same limit in both places is `BAD_CONFIG`. Defaults are 1,000,000 context tokens and 49,152 output tokens.
+
+The edit form keeps a limit where the entry already has it (top level or under `native`) and writes a new one at the top level. The two environment variables are not scrubbed or reserved, so existing configs that rely on them are unaffected. Changing a limit does not stop a finished job from being resumed: job route bindings leave the two limits out and accept jobs recorded with the old binding.
+
+### Moving models to shared
+
+When the Models tab opens and this repo's config defines models of its own, one line offers `m` to move this repo's models to shared. It never runs by itself.
+
+`m` shows a plan first. For each model in this repo:
+
+- not shared yet: moved to `$HARNESS_HOME/models.yaml` with its comments, and removed from the repo config;
+- identical to the shared model of the same name, or different only because the shared one stores the limits this repo's model inherits from the environment: removed from the repo config;
+- different under the same name: left in the repo as an override, and the plan says so.
+
+Up / down walk through the models and then the options below them; a long plan says how many rows are hidden above and below. Space ticks an option, `y` moves, and `n` or Esc goes back without changing anything.
+
+If the key of a model that is moved or already shared is only in the environment, it offers to save that key. If inherited `CLAUDE_CODE_MAX_CONTEXT_TOKENS` or `CLAUDE_CODE_MAX_OUTPUT_TOKENS` values apply, it offers to store them on the moved models. At the end it lists what you may now remove by hand, such as a LaunchAgent, without touching it; up / down walk through that report. If the repo config cannot be written after the models were shared, nothing is lost: run the move again and it finishes and offers the key again.
+
 ## Helper MCP servers (`harness mcp`)
 
-Helpers can be given extra stdio MCP servers (for example a search server). Manage them with `harness mcp` instead of hand-editing `.harness/config.yaml`:
+Helpers can be given extra stdio MCP servers (for example a search server). Manage them with `harness settings` (MCP servers tab) or `harness mcp` instead of hand-editing `.harness/config.yaml`:
 
-- `harness mcp` in a terminal opens the interactive console (list, add, edit, test, delete, roles and keys); when input is not a terminal it prints the list.
+- `harness mcp` in a terminal opens the interactive console on the MCP servers tab of `harness settings` (list, add, edit, test, delete, roles and keys); when input is not a terminal it prints the list.
 - `harness mcp list [--json]` shows each server: name, command and args, roles (`all roles` when unset), each env key name with `set (store)` or `set (env)` or `missing`, and cache on/off. Values are never shown.
 - `harness mcp add <name> --preset brave` (built-in presets: `brave`, `context7`), or `harness mcp add <name> [--env NAME]... [--role R]... [--cache] -- <command> [args...]`. It refuses an existing name unless `--force` is given and prints the `harness mcp key set <NAME>` line for each missing key.
 - `harness mcp remove <name>`, `harness mcp roles <name> [roles...]` (no roles = every role), `harness mcp test <name>` (starts the server, lists its tools and stops it; exit 1 on failure).
@@ -78,13 +235,15 @@ Helpers can be given extra stdio MCP servers (for example a search server). Mana
 
 **Roles.** A server entry without `roles` goes to every helper role (current behaviour); `roles: [explorer, reviewer]` limits it to those configured roles. Generated helper MCP config files are per profile and role: `$HARNESS_HOME/profiles/<profile>.<role>.mcp.json`. Roles must exist in `.harness/config.yaml` (`BAD_CONFIG` otherwise); an empty roles list is invalid.
 
-**Key store.** Key values are kept in `$HARNESS_HOME/secrets.env` (directory `0700`, file `0600`, `NAME=value` lines, written atomically) or come from the environment of the process running the server. A stored value wins over `process.env` for names listed by any configured server and takes effect from the next helper launch — no shell profile, LaunchAgent or host restart needed. Reserved names (`ANTHROPIC_*`, `OPENCODE_API_KEY`, etc.) are never stored. Key values are never printed by `list`, the console, `test`, logs or any MCP tool; only the user enters them (`harness mcp key set` or the console). Helpers' sandboxed Bash still cannot read these variables: every listed env name is on the sandbox credential deny list, while the MCP server process receives it.
+**Key store.** MCP key values are kept in `$HARNESS_HOME/secrets.env` (directory `0700`, file `0600`, `NAME=value` lines, written atomically) or come from the environment of the process running the server. A stored value wins over `process.env` for names listed by any configured server and takes effect from the next helper launch with no shell profile, LaunchAgent or host restart needed. Reserved names (`ANTHROPIC_*`, `OPENCODE_API_KEY`, etc.) are never stored. Model keys use a separate store (`$HARNESS_HOME/model-keys.json`, see Settings screen). Key values are never printed by `list`, the console, `test`, logs or any MCP tool; only the user enters them (`harness mcp key set`, the MCP servers tab, or the Keys tab). Helpers' sandboxed Bash still cannot read these variables: every listed env name is on the sandbox credential deny list, while the MCP server process receives it.
 
 **Orchestrator tools.** `harness-mcp` gives the orchestrator `mcpList`, `mcpAdd`, `mcpRemove`, `mcpRoles` and `mcpTest`. No tool accepts or returns a key value; `mcpAdd` returns `missingKeys` and a hint with the exact `harness mcp key set <NAME>` lines for the user to run. Changes apply from the next helper launch; running helpers keep what they started with.
 
 ## Watching and messaging helpers
 
 `harness watch` in a terminal is interactive and opens on the helper list: a header with job counts, reported token usage and the selected helper's model, and a row per helper (state, id, role, elapsed, what it is doing, reported tokens and file changes or files read). Click a helper or select it with the arrow keys and press Enter to open its transcript, input line and key hint beneath the helper rows. Token counts refresh while helpers run. Counts marked `~` combine reported usage with estimated usage from the unfinished turn, then reconcile to the provider’s reported total when the result arrives. It redraws to fit a wide, short or tiny panel (`--all` also shows merged and old finished jobs). With `--once`, or when input or output is not a terminal, it prints a plain list and changes nothing.
+
+The opened helper's row also shows context use, like `context 83k / 524k (16%)`: the tokens now occupying the model's context window (the latest message's prompt plus its output so far). This is separate from the token total, which adds up every request of the job and so reaches millions. The limit comes from the job's launch (`CLAUDE_CODE_MAX_CONTEXT_TOKENS` for claude-code, `native.contextWindow` for deepseek-harness), set by the model's `contextWindow`, and is recorded on the job; without a known limit only the used tokens show, and a stream that reports no per-message usage shows nothing. Claude Code compacts automatically as it nears the limit, after which the context figure drops to the smaller compacted prompt.
 
 In the list:
 
@@ -110,7 +269,7 @@ In an open helper:
 | Esc | cancel a pending stop; else back to the list (the draft is kept) |
 | ctrl+c | quit (exit code 130) |
 
-Each helper keeps its own draft, so switching helpers never sends text to the wrong one. Opening a helper resets the scroll; `q` is ordinary text. The selected helper stays selected even after its job ages out of the list; only a removed job record moves the selection to a neighbour. While a helper is running its row shows file changes (with `+added −removed`) when there are any, else how many files it has read; finished rows show total tokens (`226k tok`), and merged, failed and cancelled rows prefix their state.
+Each helper keeps its own draft, so switching helpers never sends text to the wrong one. Opening a helper resets the scroll; `q` is ordinary text. Finished helpers leave the list after 10 minutes, unless one is open or has an unsent draft; a removed job record moves the selection to a neighbour. While a helper is running its row shows file changes (with `+added −removed`) when there are any, else how many files it has read; finished rows show total tokens (`226k tok`), running rows also show the generation speed in tok/s, measured by the harness for any provider, and merged, failed and cancelled rows prefix their state.
 
 Watching never starts queued work by itself and never reads more than new transcript bytes on each redraw. Stopping a job makes queued jobs that depend on it fail; the confirmation says how many.
 
@@ -132,7 +291,7 @@ To reach a running helper at once, pass `interrupt: true` to the `message` tool,
 
 `clean` removes worktrees, branches and job dirs of merged, cancelled and failed jobs (running `worktree.teardown` inside each worktree first); without `--done` it also removes jobs that finished (`done`) but were not merged. With `--done` those unmerged `done` jobs are kept and only merged, cancelled and failed jobs are removed. Queued and running jobs are always kept. If a worktree or branch cannot be removed, the job record is kept so you can retry. `clean --stale` instead runs `JobManager.pruneStale()` once and prints what it removed: `git worktree prune`, leftover throwaway `.harness/worktrees/verify-*` worktrees (skipped while a live merge holds the merge lock), stale lock/temp files (`*.stale.*` and `*.tmp` older than one hour, and lock files whose owner pid is dead — never by age), and, when `worktree.retainDays` is set, old merged/cancelled/failed jobs (skipped while a live merge holds the merge lock). The same prune also runs deferred (fire-and-forget) when the MCP server starts. It is idempotent and safe next to a live runner; it never touches queued/running/`done` jobs.
 
-`doctor` is read-only: it reports the repo/config/mode, configured roles (including `readOnly`, `findings` and `instructions`), whether each profile's token variable is set (never its value), verify-sandbox availability, whether `notify` is configured (without running it), `.mcp.json`/`.codex/config.toml`/skill/AGENTS setup, the `claude`/`codex` binaries (`HARNESS_CLAUDE_BIN` if set) and that `claude` binary's login status. It exits 1 when there are failures (for example a broken config).
+`doctor` is read-only: it reports the repo/config/mode, each model with where it is defined (`shared`, `this repo` or `this repo, overrides shared`) and its key state (`key saved`, `key from environment`, `key not needed`, `uses your Claude login` or `key missing`; never a value), configured roles (including `readOnly`, `findings` and `instructions`), verify-sandbox availability, whether `notify` is configured (without running it), `.mcp.json`/`.codex/config.toml`/skill/AGENTS setup, the `claude`/`codex` binaries (`HARNESS_CLAUDE_BIN` if set) and that `claude` binary's login status. It exits 1 when there are failures (for example a broken config).
 
 ## Modes
 
@@ -161,11 +320,13 @@ roles:                      # what the orchestrator asks for
   coder:    { profile: go-deepseek }                 # findings defaults to false for writable roles
   explorer: { profile: go-deepseek, readOnly: true } # findings defaults to true for readOnly roles
   reviewer: { profile: go-deepseek, readOnly: true, instructions: "Report findings by severity with file paths and line numbers.", findings: true }
-profiles:                   # how a helper is run
+profiles:                   # how a helper is run; add or edit models with `harness settings`
   go-deepseek:              # default: every helper runs DeepSeek V4.1 Flash 1214
     backend: opencode-go    # opencode-go | anthropic | custom
     model: deepseek-v4.1-flash
     # effort: high          # --effort high|max for helpers (optional; default high; role.effort and dispatch effort override)
+    # contextWindow: 1000000 # optional per-model limit (claude-code: CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: native.contextWindow)
+    # maxOutputTokens: 49152 # optional per-model limit, at most contextWindow
   # examples of other profiles you could add:
   claude-sonnet:
     backend: anthropic
@@ -183,11 +344,11 @@ helper:                     # limits and confinement for every helper
   allowedDomains: []        # hosts sandboxed Bash may reach; empty means no network
   web: true                 # WebFetch (and WebSearch on the anthropic backend); false keeps helpers offline
   allowLocalBinding: false  # true lets sandboxed Bash use localhost (dev servers/tests)
-  # mcpServers:            # manage with `harness mcp` / `harness mcp add`; YAML shape shown for reference
+  # mcpServers:            # manage with `harness settings` (MCP servers tab), `harness mcp` / `harness mcp add`; YAML shape shown for reference
   #   brave:               # tools appear to helpers as mcp__brave__*
   #     command: npx
   #     args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
-  #     env: [BRAVE_API_KEY] # variable NAMES only; values come from `harness mcp key set` ($HARNESS_HOME/secrets.env) or the environment
+  #     env: [BRAVE_API_KEY] # variable NAMES only; values come from `harness settings` (Keys tab), `harness mcp key set` ($HARNESS_HOME/secrets.env) or the environment
   #     roles: [explorer, reviewer] # optional; absent = every role
   #     cache:               # optional; answer repeated searches from a machine-wide cache
   #       ttlHours: 168      # default cache lifetime in hours for this server's tools
@@ -222,11 +383,12 @@ worktree:
 - **pruneStale()** (`JobManager.pruneStale()`, `harness clean --stale`, and deferred at MCP server startup) is best-effort, never throws and returns `{removedJobs, prunedWorktrees, removedLocks, removedVerifyWorktrees}`. It runs `git worktree prune`; removes leftover `.harness/worktrees/verify-*` directories when no live merge holds the merge lock (a live merge skips that step); removes stale lock/temp files under `.harness/jobs` (`*.stale.*` and `*.tmp` older than 1 hour, and `*.lock` files whose owner pid is dead — lock staleness is never based on age); and applies `worktree.retainDays` under the merge lock. It is idempotent and safe alongside a live runner.
 - **backends**:
   - `opencode-go`: base URL `https://opencode.ai/inference/go/anthropic`, token from `OPENCODE_API_KEY`.
-  - `custom`: needs `baseUrl` and `tokenEnv` (the name of the env var holding the token).
+  - `custom`: needs `baseUrl` and, when the server requires a key, `tokenEnv` (the name of the env var holding the token). Omit `tokenEnv` for a server that needs no key; the harness sends `no-key`. Works with both runtimes; see [NATIVE_RUNTIME.md](NATIVE_RUNTIME.md#custom-servers) for the DeepSeek runtime. On Claude Code its tool search is switched off (`ENABLE_TOOL_SEARCH=false`, unless you set the variable yourself), because servers that do not expand `tool_reference` blocks would never show the helper WebFetch and MCP tools.
+  - `deepseek`: the official DeepSeek API. Requires `runtime: deepseek-harness` and `tokenEnv`; see [NATIVE_RUNTIME.md](NATIVE_RUNTIME.md).
   - `anthropic`: uses your own Claude login and quota. It scrubs `ANTHROPIC_API_KEY` from the helper's environment, so it bills your Claude subscription, not an API key you happen to have exported. It is not in any default role.
 - For every backend, the helper's environment has exactly these inherited variables removed: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` and every `ANTHROPIC_DEFAULT_*_MODEL`. Everything else is inherited. Non-`anthropic` backends then set their own base URL, token and config dir.
-- A profile whose token variable is unset fails the dispatch immediately with a message naming the variable; no worktree or branch is left behind.
-- Model ids change over time. They live only in config; `harness init` prints the live list when the key is set.
+- A profile whose token variable is unset and has no saved key for its address fails the dispatch immediately with a message naming the variable (with a hint to save it with `harness settings`); no worktree or branch is left behind.
+- Model ids change over time. They live only in config; `harness init` prints the live list when the key is saved or set.
 - The server writes per-profile helper settings to `$HARNESS_HOME/profiles/<name>.json` (no secrets) and gives non-`anthropic` helpers their own `CLAUDE_CONFIG_DIR` under `$HARNESS_HOME/claude-home/<name>/`, so helpers never see your Claude login and you never have to `/logout`.
 
 ### Shared search cache for helper MCP servers
@@ -309,8 +471,8 @@ Other:
 - **Follow-up errors**: `NOT_FOLLOWABLE` means the job is running/queued/merged; `NO_SESSION` means it ended before a session id was recorded (dispatch with `baseRef: "harness/<jobId>"`); `WORKTREE_DIRTY` means commit/remove leftovers in the worktree first; `NO_WORKTREE` means it was merged/cleaned, so dispatch from the branch instead.
 - **Codex `exec` cannot prompt in supervised mode**: use interactive `codex` or `harness mode autonomous` for `codex exec`. For headless trust, use a temporary `CODEX_HOME` instead of `codex --trust`.
 - **Codex orchestrator's own `npm test` fails with `listen EPERM`**: Codex's `workspace-write` sandbox blocks binding localhost. The helper `verify` gate still runs tests in its own sandbox (localhost allowed), so rely on the job's `verification` result, allow localhost in Codex's sandbox, or run the final test command yourself outside Codex's sandbox.
-- **`MISSING_MCP_ENV` on dispatch**: a variable listed in `helper.mcpServers.<name>.env` (for example `BRAVE_API_KEY`) for the job's role is unset or empty in the key store and in the environment of the process that started the server. Set it with `harness mcp key set BRAVE_API_KEY` (or open `harness mcp`); it applies from the next helper launch with no shell profile, LaunchAgent or host restart. You can also export it in the environment of the process that started the server, or remove the server with `harness mcp remove <name>`.
-- **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not in the environment of the process that started the server. Hosts start the server from their own environment: start the host from a shell that has the variable. Codex in particular passes a restricted environment to MCP servers (see Smoke test); `harness init` writes `env_vars = ["OPENCODE_API_KEY", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", ...]` (variable names only, never values) and `tool_timeout_sec = 660` under `[mcp_servers.harness]` in `.codex/config.toml`, so Codex forwards those variables from its own environment and does not cut `wait` off at its 60 s default. It also adds the `tokenEnv` of every custom profile; after adding a custom profile, re-run `harness init`. Existing `env_vars` entries are kept.
+- **`MISSING_MCP_ENV` on dispatch**: a variable listed in `helper.mcpServers.<name>.env` (for example `BRAVE_API_KEY`) for the job's role is unset or empty in the key store and in the environment of the process that started the server. Set it with `harness settings` (Keys tab), `harness mcp key set BRAVE_API_KEY`, or open `harness mcp`; it applies from the next helper launch with no shell profile, LaunchAgent or host restart. You can also export it in the environment of the process that started the server, or remove the server with `harness mcp remove <name>`.
+- **`MISSING_TOKEN` on dispatch**: `OPENCODE_API_KEY` (or the profile's `tokenEnv`) is not saved in `$HARNESS_HOME/model-keys.json` for this model's address and is not in the environment of the process that started the server. Save it with `harness settings` (Models add flow or Keys tab), or start the host from a shell that has the variable. A saved key does not match after the custom server's address changes; enter the key again for the new address. Hosts start the server from their own environment: Codex in particular passes a restricted environment to MCP servers (see Smoke test); `harness init` writes `env_vars = ["OPENCODE_API_KEY", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", ...]` (variable names only, never values) and `tool_timeout_sec = 660` under `[mcp_servers.harness]` in `.codex/config.toml`, so Codex forwards those variables from its own environment and does not cut `wait` off at its 60 s default. It also adds the `tokenEnv` of every custom profile; after adding a custom profile, re-run `harness init`. Existing `env_vars` entries are kept.
 - **Server in a non-git directory or a repo with no commits**: exits with a clear message; run it from a repo with at least one commit.
 - **`stale` warning in tool responses**: the harness was rebuilt after this server started, so it still runs the old code. Reconnect the server (in Claude Code: `/mcp`, `harness`, Reconnect).
 - **A rebuild changes every project at once**: if you installed the harness with `npm link`, all projects run the same checkout. `npm run build` or `npm test` in the harness checkout changes the running harness in every project at once (and triggers the `stale` warning until each server reconnects). Prefer `npm run install:copy` for normal use.

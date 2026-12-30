@@ -16,6 +16,7 @@ const saved: Record<string, string | undefined> = {};
 const ENV_KEYS = [
   "FAKE_SIDE_DIR", "HARNESS_HOME", "HARNESS_CLAUDE_BIN", "OPENCODE_API_KEY",
   "FAKE_MODE", "FAKE_SLEEP_SEC", "FAKE_RESULT_TEXT", "FAKE_STRUCTURED_OUTPUT",
+  "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
 ];
 const NOTE = "read-only role: no commits expected; see summary/findings";
 
@@ -42,8 +43,10 @@ function makeRepo(): string {
 roles:
   coder: { profile: go }
   reviewer: { profile: go, readOnly: true }
+  capped: { profile: capped }
 profiles:
   go: { backend: opencode-go, model: m1 }
+  capped: { backend: opencode-go, model: m1, contextWindow: 200000 }
 `,
   );
   git(r, "add", "-A");
@@ -82,6 +85,8 @@ beforeEach(() => {
   process.env.FAKE_SLEEP_SEC = "20";
   delete process.env.FAKE_RESULT_TEXT;
   delete process.env.FAKE_STRUCTURED_OUTPUT;
+  // An inherited limit would pass through into a launch whose profile declares none.
+  delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
 });
 
 afterEach(async () => {
@@ -213,5 +218,46 @@ describe("findings on jobs", { timeout: 30_000 }, () => {
     expect(res.job.findingsError).toBeUndefined();
     expect(res.readOnly).toBe(true);
     expect(res.note).toBe(NOTE);
+  });
+
+  it("the runner records the launch context window limit on the job record", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const capped = await m.dispatch({ role: "capped", task: "do work" });
+    const w1 = await m.wait([capped.jobId], 20);
+    expect(w1.jobs[0].state).toBe("done");
+    expect(w1.jobs[0].contextLimit).toBe(200000);
+
+    // A profile without a context window records no limit.
+    const plain = await m.dispatch({ role: "coder", task: "do work" });
+    const w2 = await m.wait([plain.jobId], 20);
+    expect(w2.jobs[0].state).toBe("done");
+    expect(w2.jobs[0].contextLimit).toBeUndefined();
+  });
+
+  it("a follow-up launch refreshes the recorded context limit and removes it when unknown", async () => {
+    const repo = makeRepo();
+    const m = mgr(repo);
+    const { jobId } = await m.dispatch({ role: "capped", task: "do work" });
+    expect((await m.wait([jobId], 20)).jobs[0].contextLimit).toBe(200000);
+
+    // The follow-up re-reads the config: without a context window the launch records no limit.
+    writeFileSync(
+      join(repo, ".harness", "config.yaml"),
+      `maxParallel: 3
+roles:
+  coder: { profile: go }
+  reviewer: { profile: go, readOnly: true }
+  capped: { profile: capped }
+profiles:
+  go: { backend: opencode-go, model: m1 }
+  capped: { backend: opencode-go, model: m1 }
+`,
+    );
+    const f = await m.followUp(jobId, "look again");
+    expect(f.jobId).toBe(jobId);
+    const w = await m.wait([jobId], 20);
+    expect(w.jobs[0].state).toBe("done");
+    expect(w.jobs[0].contextLimit).toBeUndefined();
   });
 });

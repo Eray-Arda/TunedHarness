@@ -22,6 +22,7 @@ import {
 } from "./messages.js";
 import { notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
+import { resolveModelKey } from "./model-keys.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
 import { assertRuntimeBinding, bindRuntime, type RuntimeBinding } from "./runtime/binding.js";
 import { peekPage } from "./transcript.js";
@@ -90,6 +91,12 @@ export interface Job extends RuntimeBinding {
   streamStartOffset?: number;
   costUsd?: number;
   tokens?: { input: number; output: number; cacheRead: number };
+  /**
+   * Context window token limit the helper was launched with (claude-code: the launch's
+   * CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: the profile's native.contextWindow).
+   * Absent when the limit was unknown at launch and on old job records.
+   */
+  contextLimit?: number;
   /** Agentic turns and wall duration reported by Claude Code's result event. */
   numTurns?: number;
   durationMs?: number;
@@ -654,9 +661,12 @@ export class JobManager {
     const { profileName, profile } = resolveRole(cfg, i.role);
     const effort = resolveEffort(cfg.roles[i.role], profile, i.effort);
     // Fail fast on a missing token, before any worktree exists. Nothing is written: the runner
-    // rebuilds and owns the per-launch runtime config from its own inherited environment.
+    // rebuilds and owns the per-launch runtime config from its own inherited environment. A saved
+    // model key counts as a token; it is passed separately so it never enters the shared launch env.
+    const baseEnv = launchEnv(cfg.helper);
     buildHelperLaunch({
-      profileName, profile, worktree: this.repoRoot, prompt: i.task, role: i.role, env: launchEnv(cfg.helper),
+      profileName, profile, worktree: this.repoRoot, prompt: i.task, role: i.role, env: baseEnv,
+      modelKey: resolveModelKey(profile, baseEnv),
       helper: cfg.helper, readOnly: cfg.roles[i.role].readOnly,
       findings: roleFindings(cfg.roles[i.role]),
       roleInstructions: cfg.roles[i.role].instructions,
@@ -742,8 +752,10 @@ export class JobManager {
           const cfg = loadConfig(this.repoRoot);
           const { profileName, profile } = resolveRole(cfg, job.role);
           assertRuntimeBinding(job, profileName, profile, cfg.roles[job.role].readOnly === true);
+          const baseEnv = launchEnv(cfg.helper);
           buildHelperLaunch({
-            profileName, profile, worktree: job.worktree, prompt: task, role: job.role, env: launchEnv(cfg.helper),
+            profileName, profile, worktree: job.worktree, prompt: task, role: job.role, env: baseEnv,
+            modelKey: resolveModelKey(profile, baseEnv),
             helper: cfg.helper, readOnly: cfg.roles[job.role].readOnly,
             findings: roleFindings(cfg.roles[job.role]),
             roleInstructions: cfg.roles[job.role].instructions,

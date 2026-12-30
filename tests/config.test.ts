@@ -3,9 +3,9 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  loadConfig, resolveEffort, resolveRole, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
+  loadConfig, resolveEffort, resolveRole, credentialName, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
   CREDENTIAL_ENV_NAMES, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_RUNTIME, RUNTIMES,
-  isReservedMcpEnvName, resolveRuntime,
+  isReservedMcpEnvName, resolveRuntime, defaultConfigYaml,
 } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 
@@ -160,16 +160,47 @@ describe("loadConfig", () => {
     }
   });
 
-  it("rejects unsupported anthropic and custom backends for deepseek-harness runtime", () => {
-    for (const profile of [
-      "{ backend: anthropic, model: m, runtime: deepseek-harness }",
-      "{ backend: custom, model: m, runtime: deepseek-harness, baseUrl: 'https://x.example/api', tokenEnv: MY_TOK }",
-    ]) {
-      write(`roles: {}\nprofiles:\n  p: ${profile}\n`);
+  it("rejects the anthropic backend for deepseek-harness runtime", () => {
+    write("roles: {}\nprofiles:\n  p: { backend: anthropic, model: m, runtime: deepseek-harness }\n");
+    const e = codeOf(() => loadConfig(repo));
+    expect(e.code).toBe("BAD_CONFIG");
+    expect(e.message).toContain("deepseek-harness");
+    expect(e.message).toContain("backend");
+  });
+
+  it("accepts a custom server for deepseek-harness runtime and requires only baseUrl", () => {
+    const custom = (extra: string) =>
+      `roles: {}\nprofiles:\n  p: { backend: custom, model: m, runtime: deepseek-harness${extra} }\n`;
+    write(custom(", baseUrl: 'http://x.example:8080', tokenEnv: MY_TOK"));
+    const p = loadConfig(repo).profiles.p;
+    expect(p.baseUrl).toBe("http://x.example:8080");
+    expect(p.native).toStrictEqual({ contextWindow: 1000000, maxOutputTokens: 49152 });
+    // Without tokenEnv the server needs no key: no credential name, so launches send the placeholder.
+    write(custom(", baseUrl: 'http://x.example:8080'"));
+    const noKey = loadConfig(repo).profiles.p;
+    expect(noKey.tokenEnv).toBeUndefined();
+    expect(credentialName(noKey)).toBeUndefined();
+    for (const bad of ["", ", tokenEnv: MY_TOK"]) {
+      write(custom(bad));
       const e = codeOf(() => loadConfig(repo));
-      expect(e.code).toBe("BAD_CONFIG");
-      expect(e.message).toContain("deepseek-harness");
-      expect(e.message).toContain("backend");
+      expect(e.code, bad).toBe("BAD_CONFIG");
+      expect(e.message).toContain("baseUrl");
+    }
+  });
+
+  it("accepts a known native.thinkingFormat only for custom servers", () => {
+    const profile = (backend: string, format: string) =>
+      `roles: {}\nprofiles:\n  p: { ${backend}, model: m, runtime: deepseek-harness, native: { thinkingFormat: ${format} } }\n`;
+    const custom = "backend: custom, baseUrl: 'http://x.example', tokenEnv: MY_TOK";
+    write(profile(custom, "qwen"));
+    expect(loadConfig(repo).profiles.p.native?.thinkingFormat).toBe("qwen");
+    write(profile(custom, "bogus"));
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    for (const backend of ["backend: opencode-go", "backend: deepseek, tokenEnv: DEEPSEEK_API_KEY"]) {
+      write(profile(backend, "qwen"));
+      const e = codeOf(() => loadConfig(repo));
+      expect(e.code, backend).toBe("BAD_CONFIG");
+      expect(e.message).toContain("thinkingFormat");
     }
   });
 
@@ -257,9 +288,13 @@ describe("loadConfig", () => {
     expect(e.message).toContain("ghost");
   });
 
-  it("custom without tokenEnv", () => {
+  it("custom without tokenEnv means the server needs no key", () => {
     write("roles:\n  coder: { profile: c }\nprofiles:\n  c: { backend: custom, model: m, baseUrl: 'http://x' }\n");
-    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    const c = loadConfig(repo).profiles.c;
+    expect(c.tokenEnv).toBeUndefined();
+    expect(credentialName(c)).toBeUndefined();
+    expect(credentialName({ backend: "anthropic", model: "m" })).toBeUndefined();
+    expect(credentialName({ backend: "opencode-go", model: "m" })).toBe("OPENCODE_API_KEY");
   });
 
   it("parses verify.command with a default timeout and rejects an empty command", () => {
@@ -312,6 +347,18 @@ describe("loadConfig", () => {
     write("mode: autonomous\n" + DEFAULT_CONFIG_YAML);
     const cfg = loadConfig(repo);
     expect(cfg).not.toHaveProperty("mode");
+  });
+});
+
+describe("defaultConfigYaml", () => {
+  it("writes the default template without a shared model and a shared-only config with one", () => {
+    expect(defaultConfigYaml()).toBe(DEFAULT_CONFIG_YAML);
+    write(DEFAULT_CONFIG_YAML);
+    expect(loadConfig(repo).profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
+    const shared = defaultConfigYaml("weird: name");
+    expect(shared).not.toContain("profiles:");
+    expect(shared).toContain('profile: "weird: name"');
+    expect(shared).toContain("# Models are shared");
   });
 });
 

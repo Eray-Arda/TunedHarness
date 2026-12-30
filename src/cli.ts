@@ -4,7 +4,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { Command } from "commander";
-import { DEFAULT_CONFIG_YAML, loadConfig, mcpEnvNames } from "./config.js";
+import { defaultConfigYaml, loadConfig, mcpEnvNames } from "./config.js";
+import { modelsFile, readSharedProfiles } from "./shared-models.js";
+import { resolveModelKey } from "./model-keys.js";
+import { listModels } from "./model-check.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import {
@@ -30,14 +33,13 @@ import {
   mcpTestCmd,
 } from "./helper-mcp/cli-commands.js";
 import { PRESETS } from "./helper-mcp/presets.js";
-import { runMcpConsole } from "./mcp-console-app.js";
+import { runSettings } from "./settings/app.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
 
 const START = "<!-- harness:start -->";
 const END = "<!-- harness:end -->";
-const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
 
 /** Sanitize untrusted text for one line of terminal output: drop escapes/control/bidi and collapse whitespace. */
 function oneLine(value: unknown): string {
@@ -135,25 +137,36 @@ function writeAgentsSection(root: string, body: string): void {
   writeIfChanged(file, text);
 }
 
-async function probeModels(out: Out): Promise<void> {
-  const key = process.env.OPENCODE_API_KEY;
+async function probeModels(out: Out, root: string): Promise<void> {
+  // The OpenCode Go hint only matters when the resulting config actually uses an opencode-go model.
+  let usesOpencodeGo = false;
+  try {
+    usesOpencodeGo = Object.values(loadConfig(root).profiles).some((p) => p.backend === "opencode-go");
+  } catch { /* config unreadable: keep the hint off */ }
+  // The saved OpenCode Go key wins over the environment; a damaged key store must not fail init.
+  let key: string | undefined;
+  try {
+    key = resolveModelKey({ backend: "opencode-go", model: "probe" });
+  } catch (e) {
+    out(`Could not read saved model keys (${e instanceof Error ? e.message : String(e)}); model probe skipped.`);
+    return;
+  }
   if (!key) {
-    out("Hint: set OPENCODE_API_KEY (your OpenCode Go key) in your shell environment so helpers can authenticate.");
+    if (usesOpencodeGo) {
+      out("Hint: set OPENCODE_API_KEY (your OpenCode Go key) in your shell environment, or save it with `harness settings`, so helpers can authenticate.");
+    }
     return;
   }
   if (process.env.HARNESS_SKIP_MODEL_PROBE === "1") return;
-  try {
-    const res = await fetch(MODELS_URL, {
-      headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = (await res.json()) as { data?: { id?: string }[] };
-    const ids = (body.data ?? []).map((m) => m.id).filter((x): x is string => !!x);
+  const result = await listModels(
+    { profile: { backend: "opencode-go", model: "probe" } },
+    { signal: AbortSignal.timeout(5000) },
+  );
+  if (result.ok) {
+    const ids = result.models.map((m) => m.id);
     out(ids.length ? `OpenCode Go models: ${ids.join(", ")}` : "OpenCode Go models endpoint returned no models.");
-  } catch (e) {
-    const msg = String((e as Error).message ?? e).split(key).join("***");
-    out(`Could not list OpenCode Go models (${msg}). Check OPENCODE_API_KEY and your network; model ids in .harness/config.yaml are used as written.`);
+  } else {
+    out(`Could not list OpenCode Go models (${result.message}). Check OPENCODE_API_KEY and your network; model ids in .harness/config.yaml are used as written.`);
   }
 }
 
@@ -165,9 +178,15 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
 
   const cfg = join(root, ".harness", "config.yaml");
   if (!existsSync(cfg)) {
+    // Read shared models only now: an invalid models.yaml must stop init before anything is written.
+    const shared = readSharedProfiles();
+    const first = Object.keys(shared)[0];
     mkdirSync(dirname(cfg), { recursive: true });
-    writeFileSync(cfg, DEFAULT_CONFIG_YAML);
+    writeFileSync(cfg, defaultConfigYaml(first));
     out("Wrote .harness/config.yaml");
+    if (first !== undefined) {
+      out(`Roles use the shared model '${first}' (${modelsFile()}); change models and keys with \`harness settings\`.`);
+    }
   }
   ensureGitignore(root);
   const claudeCommand = mergeMcpJson(root);
@@ -186,7 +205,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; run \`npm run install:copy\` in the TunedHarness checkout so it is on PATH" : ""}).`);
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
   out("Next: commit .gitignore, .harness/config.yaml, .mcp.json, AGENTS.md and .claude/skills/orchestrate/SKILL.md before merging helper jobs. .claude/settings.local.json and .codex/config.toml are personal and gitignored.");
-  await probeModels(out);
+  await probeModels(out, root);
 }
 
 /** The committed project settings can open the harness tools regardless of mode. */
@@ -555,10 +574,10 @@ export async function cacheClearCmd(expiredOnly: boolean, out: Out = console.log
   out(skippedLocked > 0 ? `${removedText}; kept ${skippedLocked} in use` : removedText);
 }
 
-/** Bare `harness mcp`: the interactive console in a terminal, otherwise the plain list. */
+/** Bare `harness mcp`: the settings screen on the MCP servers tab in a terminal, otherwise the plain list. */
 export async function mcpConsoleOrList(): Promise<void> {
   if (process.stdin.isTTY && process.stdout.isTTY) {
-    await runMcpConsole({ repoRoot: repoRootOf(process.cwd()) });
+    await runSettings({ cwd: process.cwd(), tab: "mcp" });
     return;
   }
   await mcpListCmd(process.cwd(), {}, console.log);
@@ -600,6 +619,8 @@ export function buildProgram(): Command {
       const r = doctorCmd(process.cwd(), console.log);
       if (r.failures > 0) process.exitCode = 1;
     }));
+  p.command("settings").description("change models, keys, roles, MCP servers and limits (interactive in a terminal)")
+    .action(() => run(() => runSettings({ cwd: process.cwd() })));
   const cache = p.command("cache").description("inspect or clear the shared helper MCP search cache");
   cache.command("stats").description("show hits and misses per day (last 30 days), entries and size")
     .action(() => run(() => cacheStatsCmd(console.log)));

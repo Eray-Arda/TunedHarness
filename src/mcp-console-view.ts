@@ -244,7 +244,7 @@ function wizardBody(s: ConsoleState, w: WizardState, width: number): Line[] {
       else lines.push(...checkboxLines(s.roles, w.ticked, w.rolesCursor));
       pushError();
       break;
-    case "cache":
+    case "cache": {
       lines.push([span("Cache results?", "bold")]);
       lines.push([
         span(w.cacheOn ? "● " : "○ ", w.cacheOn ? "accent" : "dim"),
@@ -253,8 +253,30 @@ function wizardBody(s: ConsoleState, w: WizardState, width: number): Line[] {
         span(!w.cacheOn ? "● " : "○ ", !w.cacheOn ? "accent" : "dim"),
         span("no", !w.cacheOn ? "bold" : undefined),
       ]);
-      lines.push([span("y / n or space to change; detailed cache settings stay in YAML.", "dim")]);
+      const original = w.originalCache;
+      const detailed = original !== undefined && original !== false && typeof original === "object"
+        ? original
+        : undefined;
+      if (w.cacheOn) {
+        // The lifetime is editable whenever caching is on; the default hours are shown.
+        lines.push([
+          span("Lifetime (hours): ", "dim"),
+          span(w.cacheHoursText === "" ? "(none)" : safeText(w.cacheHoursText)),
+        ]);
+        if (detailed !== undefined) {
+          const hasTools = detailed.tools !== undefined && Object.keys(detailed.tools).length > 0;
+          const hasIgnoreCase = detailed.ignoreCaseArgs !== undefined && detailed.ignoreCaseArgs.length > 0;
+          if (hasTools || hasIgnoreCase) {
+            lines.push([span("Per-tool lifetimes and ignored-case arguments are edited in the file.", "dim")]);
+          }
+        }
+        lines.push([span("y / n or space to change; digits edit the lifetime in hours.", "dim")]);
+      } else {
+        lines.push([span("y / n or space to change.", "dim")]);
+      }
+      pushError();
       break;
+    }
     case "confirm": {
       lines.push([span(`Save server '${safeText(w.name)}'?`, "bold")]);
       lines.push([]);
@@ -432,7 +454,10 @@ function screenHints(s: ConsoleState): string[] {
         case "roles":
           return ["↑↓ move  space toggle  enter next  esc back", "space toggle  enter  esc back", "esc back"];
         case "cache":
-          return ["y/n or space  enter next  esc back", "enter next  esc back", "esc back"];
+          // Digits edit the lifetime only while caching is on; the hint follows.
+          return sc.cacheOn
+            ? ["y/n or space  digits lifetime  enter next  esc back", "y/n or space  enter next  esc back", "enter next  esc back", "esc back"]
+            : ["y/n or space  enter next  esc back", "enter next  esc back", "esc back"];
         case "confirm":
           return ["enter save  esc back", "esc back"];
         default:
@@ -496,4 +521,30 @@ export function renderConsoleView(input: ConsoleViewInput): string[] {
   const out = lines.slice(0, height).map((line) => renderLine(line, width, color));
   while (out.length < height) out.push("");
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pieces the settings tab composes: the shell draws the app header, tab bar and footer, so the tab
+// supplies the console's own title, body, status and hints as lines.
+// ---------------------------------------------------------------------------
+
+/** The console's screen-title line (its old header), as the first line of the tab body. */
+export function consoleTitleLine(s: ConsoleState, width: number): Line {
+  return headerLine(s, width);
+}
+
+/** The console body lines for the tab, fitted to `budget` lines. */
+export function consoleBodyLines(s: ConsoleState, width: number, budget: number): Line[] {
+  return fitBody(bodyLines(s, width, budget), budget);
+}
+
+/** The console's status line (error or info) when one is set, else undefined. */
+export function consoleStatusLine(s: ConsoleState): Line | undefined {
+  if (s.status === undefined) return undefined;
+  return [span(safeText(s.status.text), s.status.kind === "error" ? "err" : "ok")];
+}
+
+/** The console's footer hints, longest first. */
+export function consoleHints(s: ConsoleState): string[] {
+  return screenHints(s);
 }
