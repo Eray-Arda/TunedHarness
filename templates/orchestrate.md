@@ -1,6 +1,14 @@
 ---
 name: orchestrate
 description: Use when planning coding work that can be split into independent tasks and parallelised across headless helper agents via the harness MCP tools (dispatch, followUp, status, wait, result, diff, merge, revert, cancel, peek, message, get_mode, mcpList, mcpAdd, mcpRemove, mcpRoles, mcpTest).
+hooks:
+  PostToolUse:
+    - matcher: "mcp__harness__(dispatch|followUp|message)"
+      hooks:
+        - type: command
+          command: "exec harness-wake-hook"
+          asyncRewake: true
+          timeout: 21600
 ---
 
 # Orchestrating work with TunedHarness helpers
@@ -58,16 +66,20 @@ before the first dispatch. In autonomous mode you may proceed directly.
 If the harness tools are not loaded (only listed as deferred tools), load them with the host's tool search first, e.g. in Claude Code `ToolSearch` with `select:mcp__harness__dispatch,mcp__harness__followUp,mcp__harness__status,mcp__harness__wait,mcp__harness__result,mcp__harness__diff,mcp__harness__merge,mcp__harness__revert,mcp__harness__cancel,mcp__harness__peek,mcp__harness__message,mcp__harness__get_mode,mcp__harness__mcpList,mcp__harness__mcpAdd,mcp__harness__mcpRemove,mcp__harness__mcpRoles,mcp__harness__mcpTest`.
 
 1. `dispatch` every independent task first (they run in parallel, up to the configured limit). After the first dispatch, mention to the user that `harness watch` in a terminal panel beside the chat shows live helper activity.
-2. Call `wait` on the job ids; use `status` to check progress (queued jobs show `queuePosition`;
-   `totals` sums states, tokens and cost; `logs` via CLI if needed). Running jobs carry
-   `currentActivity` (last up to 5 helper tool actions, oldest first, e.g. `Edit src/foo.ts`) in
-   `status` and `wait`, so you can see what each helper is doing now. `wait` always returns
-   `anyFailed` and `stalled`; pass `returnOnProblem: true` to return as soon as any watched job
-   failed or looks stalled (`earlyReturn: "failed" | "stalled"`, `timedOut: false`) instead of
-   waiting for all jobs. Prefer short `wait` calls (60-110 seconds, repeating while `timedOut`
-   is true) over one long call, because a host may move a long tool call to the background after
-   about 120 seconds without output; between waits report to the user which job is running and
-   for how long. A `lastActivityAt` far in the past (or an id in `stalled`) means a stall.
+2. Then stop: tell the user in one sentence what is running and end your turn. Do not call `wait` and do
+   not poll `status`. When a job is done, failed or stopped by the user, a message starting with
+   `[TunedHarness]` wakes you; it names the job. Handle that job (step 3), then end your turn again if
+   others are still running: each job wakes you separately. If `wait` or `status` already showed you
+   that job's result, do not repeat the work.
+   - Claude Code: this works while this skill is loaded. Load this skill before the first `dispatch`.
+     After a closed session is reopened, load it again and call `status` once: jobs that were running
+     when it closed do not wake you, so use `wait` for those.
+   - Codex: it works when the reply to `dispatch`, `followUp` or `message` has `wake: true`.
+   - Anywhere else, and in one-off runs (`claude -p`, `codex exec`), call `wait` with `timeoutSec: 600`
+     and `returnOnProblem: true`, and again with the unfinished ids while `timedOut` is true.
+   You can look at any time: `status` shows every job (queued jobs show `queuePosition`; `totals` sums
+   states, tokens and cost; running jobs carry `currentActivity`, the last up to 5 helper tool actions,
+   oldest first), and `peek` shows one helper's transcript.
 3. Call `result` for each finished job: summary, diff stat, commits, verification result, run
    telemetry, structured `findings`/`findingsError` for read-only or findings-enabled roles and,
    for a `done` job, `mergeCheck` (`{clean, conflicts}`: would it conflict with the
@@ -110,9 +122,9 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    cannot (not merged, already reverted, no merge commit, not in HEAD, dirty tree, conflict).
    To land that work again, dispatch from `baseRef: "harness/<jobId>"` after reverting the revert.
 9. Use `cancel` for jobs that are no longer needed.
-10. A running job whose `lastActivityAt` (in `status`/`wait`) is far in the past is stalled, not
-    thinking. `peek` it first: a long test run or a slow model also looks quiet. Helpers are also
-    killed automatically after `helper.stallMinutes` of silence, but do not wait for that: if it is
+10. A running job whose `lastActivityAt` (in `status`/`wait`) is far in the past may be stalled.
+    You do not need to watch for this: a stalled job fails by itself and wakes you. If you notice one, `peek` it first: a long test run or a slow model also looks quiet. Helpers are also
+    killed automatically after `helper.stallMinutes` of silence. If it is clearly
     stuck, `cancel` it, then `followUp` the job (its leftovers are committed) or re-dispatch the task.
 11. If `.harness/config.yaml` sets `notify.command`, the user gets an external notification when a
     job reaches `done`, `failed` or `stalled`; that does not replace reporting the result here.

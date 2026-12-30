@@ -20,7 +20,7 @@ import {
 import {
   addMessage, listMessages, MAX_MESSAGE_CHARS, MESSAGE_PREVIEW_CHARS, messageLabel, pendingMessages, type MessageFrom,
 } from "./messages.js";
-import { notifyJob } from "./notify.js";
+import { notifyJob, wakeCodex } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
 import { resolveModelKey } from "./model-keys.js";
 import { buildHelperLaunch, missingLaunchEnv } from "./profiles.js";
@@ -112,6 +112,10 @@ export interface Job extends RuntimeBinding {
   /** Set when `revert` undid the merge; the state stays `merged`. */
   revertedAt?: string;
   revertCommit?: string;
+  /** Codex session to wake with `codex queue` when this job ends; absent for other hosts. */
+  codexThread?: string;
+  /** Set when the user stopped the job from `harness watch`, not when the orchestrator cancelled it. */
+  cancelledBy?: "user";
 }
 
 export type MergeResult =
@@ -215,6 +219,7 @@ export function resumePatch(job: Job, o: { instruction?: string; effort?: Effort
     mergeVerification: undefined,
     ...(job.runtime === "deepseek-harness" ? { costUsd: undefined, tokens: undefined, numTurns: undefined, durationMs: undefined } : {}),
     permissionDenials: undefined,
+    cancelledBy: undefined,
     lastActivity: "queued for follow-up",
   };
 }
@@ -1386,6 +1391,15 @@ export class JobManager {
     };
   }
 
+  /**
+   * Record which Codex session to wake when the job ends; undefined forgets an earlier one. Returns the job
+   * as it was at that moment: one that had already ended wakes nobody.
+   */
+  setCodexThread(id: string, thread: string | undefined): Job {
+    this.get(id);
+    return patchJob(this.dir(id), (j) => (j.codexThread === thread ? null : { codexThread: thread }));
+  }
+
   /** Read-only snapshot of all jobs: no tick, no lock, no writes. For viewers. */
   listJobs(): Job[] {
     return this.listAll();
@@ -2032,7 +2046,7 @@ export class JobManager {
     }
   }
 
-  cancel(id: string): Job {
+  cancel(id: string, by?: "user"): Job {
     mkdirSync(jobsDir(this.repoRoot), { recursive: true });
     return withLockSync(join(jobsDir(this.repoRoot), ".lock"), () => {
       const job = this.get(id);
@@ -2043,9 +2057,10 @@ export class JobManager {
       const next = patchJob(this.dir(id), (j) => {
         if (j.state !== "queued" && j.state !== "running") return null;
         changed = true;
-        return { state: "cancelled", endedAt: new Date().toISOString() };
+        return { state: "cancelled", cancelledBy: by, endedAt: new Date().toISOString() };
       });
       if (!changed) return next;
+      wakeCodex(this.repoRoot, next);
       const runnerOk = job.pid !== undefined && isRunnerPid(job.pid);
       if (runnerOk) {
         // The runner leads its own process group; its SIGTERM handler also stops the helper group.

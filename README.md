@@ -31,6 +31,7 @@ flowchart LR
 ## What you get
 
 - Parallel jobs with a queue, and dependencies between jobs.
+- A finished helper wakes your Claude Code or Codex session, so it does not sit polling for results.
 - An optional test gate: a job that fails your test command cannot merge, and the combined result is tested again before it lands.
 - Follow-ups that resume the same helper with its context, and messages that reach it while it is working.
 - Supervised mode, where the host asks you before each dispatch and merge, or autonomous mode. Only you can switch.
