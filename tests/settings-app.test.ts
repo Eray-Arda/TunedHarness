@@ -697,8 +697,9 @@ function writeHangScript(dir: string, marker: string): string {
   writeFileSync(
     script,
     `import { writeFileSync } from "node:fs";\n` +
-      `writeFileSync(${JSON.stringify(started)}, "started");\n` +
+      // The handler comes first: the test may stop this process as soon as it sees "started".
       `process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(marker)}, "gone"); process.exit(0); });\n` +
+      `writeFileSync(${JSON.stringify(started)}, "started");\n` +
       `setInterval(() => {}, 1000);\n`,
   );
   return script;
