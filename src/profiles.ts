@@ -35,17 +35,17 @@ const HELPER_IDENTITY = [
 
 export const HELPER_PREAMBLE = [
   ...HELPER_IDENTITY,
-  "npx, tsc and vitest (and package installs) cannot run in this sandbox, so do not spend turns trying them.",
+  "You can run the project's own installed tools, such as its type checker and tests (for example `npx --no-install tsc --noEmit` or `npx --no-install vitest run <file>`). There is no network, so package installs cannot work: do not try them.",
   "Stay within the task's requested files or scope unless adjacent changes are needed to make it work.",
-  "Since you cannot execute the tests, re-read your own diff and reason carefully about types and tests, and fix problems you can see; if a check is simple and runnable with plain shell tools (e.g. grep, node --check, a plain `node script.js`), you may run it.",
-  "The project's verify gate runs automatically for you after you finish and commit, so write the code and tests carefully and do not report tests as 'not run' as a problem; state plainly what you did instead (for example 'tests written, not executable here; the verify gate runs them').",
+  "Before you finish, re-read your own diff, run the type checker and the tests for what you changed, and fix the problems your change caused. Run only the related test files, not the whole suite. If the sandbox blocks a tool (for example 'Operation not permitted', EPERM or a blocked network request), do not work around it or retry it: reason carefully about types and tests instead.",
+  "If the project has a verify gate, it runs automatically after you finish and commit. State plainly which checks you ran and their results, and which ones the sandbox blocked; never say a check passed if you did not run it.",
   "Commit all of your work on the current branch before you finish.",
   "Finish with a short summary: what changed, how you verified it, and anything left undone or blocked.",
 ].join("\n");
 
 export const HELPER_READONLY_PREAMBLE = [
   ...HELPER_IDENTITY,
-  "npx, tsc and vitest (and package installs) cannot run in this sandbox, so do not spend turns trying them; do not try to run the test suite.",
+  "You may run the project's type checker if it writes no files (for example `npx --no-install tsc --noEmit`). Do not try to run the test suite or install packages: you cannot write files and there is no network. If the sandbox blocks a tool, do not retry it.",
   "Do not modify or commit anything; only report findings.",
   "Cite file paths and line numbers; separate facts from uncertain hypotheses and order findings by severity.",
   "Finish with a short summary of what you checked, what you found, and anything left undone.",
