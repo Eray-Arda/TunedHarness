@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,6 +136,40 @@ describe("model key store", () => {
     // The lock and temp files leave nothing behind beside the store.
     expect(readdirSync(nested).sort()).toEqual(["model-keys.json"]);
     expect(listModelKeys(envAt(nested))).toEqual([{ name: "A", destination: "https://a.test" }]);
+  });
+
+  it("writes through a symlinked store, keeping the link and mode 0600", () => {
+    const realDir = tempDir("harness-model-keys-real-");
+    const real = join(realDir, "keys.json");
+    writeFileSync(real, JSON.stringify({ version: 1, keys: [] }), { mode: 0o600 });
+    chmodSync(real, 0o600);
+    const link = modelKeysFile(envAt());
+    symlinkSync(real, link);
+    saveModelKey({ name: "A", destination: "https://a.test" }, "v1", envAt());
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(statMode(real)).toBe(0o600);
+    expect(statMode(link)).toBe(0o600);
+    expect(readFileSync(real, "utf8")).toContain("v1");
+    expect(listModelKeys(envAt())).toEqual([{ name: "A", destination: "https://a.test" }]);
+    expect(readdirSync(realDir).sort()).toEqual(["keys.json"]);
+  });
+
+  it("leaves no temp file with a key when a symlinked store cannot be written", () => {
+    const realDir = tempDir("harness-model-keys-sealed-");
+    const real = join(realDir, "keys.json");
+    writeFileSync(real, JSON.stringify({ version: 1, keys: [] }), { mode: 0o600 });
+    chmodSync(real, 0o600);
+    const link = modelKeysFile(envAt());
+    symlinkSync(real, link);
+    chmodSync(realDir, 0o500);
+    try {
+      expect(() => saveModelKey({ name: "A", destination: "https://a.test" }, "TOP-SECRET", envAt())).toThrow();
+    } finally {
+      chmodSync(realDir, 0o700);
+    }
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readdirSync(realDir)).toEqual(["keys.json"]);
+    expect(readFileSync(real, "utf8")).not.toContain("TOP-SECRET");
   });
 
   it("rejects empty values and values with a line break", () => {

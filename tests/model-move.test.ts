@@ -181,6 +181,48 @@ profiles:
     expect(loadConfig(repo, env).roles.coder!.profile).toBe("go");
   });
 
+  it("drops a duplicate after a failed repo write stored inherited limits on the shared copy", () => {
+    const { env } = makeHome();
+    const envLimits = {
+      ...env,
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
+    };
+    const repo = mkdtempSync(join(tmpdir(), "harness-move-limits-symlink-"));
+    dirs.push(repo);
+    mkdirSync(join(repo, ".harness"));
+    const sealed = mkdtempSync(join(tmpdir(), "harness-move-limits-sealed-"));
+    sealedDirs.push(sealed);
+    writeFileSync(join(sealed, "config.yaml"), ONE_MODEL);
+    chmodSync(sealed, 0o500);
+    symlinkSync(join(sealed, "config.yaml"), join(repo, ".harness", "config.yaml"));
+
+    const e = codeOf(() => applyMove(repo, { importKeys: false, storeLimits: true }, envLimits));
+    expect(e.code).toBe("IO_ERROR");
+    expect(readSharedProfiles(envLimits).go).toMatchObject({ contextWindow: 200000, maxOutputTokens: 8000 });
+    expect(readText(join(sealed, "config.yaml"))).toContain("go:");
+    // The shared copy only adds the inherited limits, so the retry sees the repo model as duplicate.
+    expect(planMove(repo, envLimits).models).toEqual([{ name: "go", action: "drop-duplicate" }]);
+
+    chmodSync(sealed, 0o700);
+    const report = applyMove(repo, { importKeys: false, storeLimits: true }, envLimits);
+    expect(report.some((line) => line.includes("identical duplicate 'go'"))).toBe(true);
+    expect(readText(join(sealed, "config.yaml"))).not.toContain("go:");
+    expect(loadConfig(repo, envLimits).roles.coder!.profile).toBe("go");
+
+    // A shared limit different from the inherited value is still a real override.
+    const { env: envOther } = makeHome(`profiles:
+  go:
+    backend: opencode-go
+    model: m1
+    contextWindow: 300000
+`);
+    const repoOther = makeRepo(ONE_MODEL);
+    expect(planMove(repoOther, { ...envOther, CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000" }).models).toEqual([
+      { name: "go", action: "keep-override" },
+    ]);
+  });
+
   it("plans again under lock and applies nothing when either file changed since", () => {
     const { env } = makeHome();
     const repo = makeRepo(ONE_MODEL);
@@ -287,8 +329,69 @@ profiles:
     expect(report.some((line) => line.includes("Stored limits on model 'cc-bare'"))).toBe(true);
     expect(report.some((line) => line.includes("Stored limits on model 'cc-set'"))).toBe(true);
     expect(report.some((line) => line.includes("Skipped the inherited limits on model 'cc-invalid'"))).toBe(true);
-    // One model was left behind, so the inherited variables are not offered for removal.
-    expect(report.every((line) => !line.includes("CLAUDE_CODE_MAX_CONTEXT_TOKENS"))).toBe(true);
+    // cc-invalid still lacks maxOutputTokens, so that variable stays; every claude-code model has
+    // a contextWindow, so the context variable may now be removed.
+    expect(
+      report.includes(
+        "You can now remove CLAUDE_CODE_MAX_CONTEXT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
+      ),
+    ).toBe(true);
+    expect(report.every((line) => !line.includes("You can now remove CLAUDE_CODE_MAX_OUTPUT_TOKENS"))).toBe(true);
+  });
+
+  it("offers removing each inherited limit variable only when every remaining claude-code model has it", () => {
+    const { env } = makeHome(`profiles:
+  existing:
+    backend: opencode-go
+    model: old
+    contextWindow: 100000
+`);
+    const envLimits = {
+      ...env,
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
+    };
+    const repo = makeRepo(ONE_MODEL);
+    const report = applyMove(repo, { importKeys: false, storeLimits: true }, envLimits);
+    // The existing shared model lacks maxOutputTokens, so that variable stays; every remaining
+    // claude-code model has a contextWindow, so the context variable may go.
+    expect(
+      report.includes(
+        "You can now remove CLAUDE_CODE_MAX_CONTEXT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
+      ),
+    ).toBe(true);
+    expect(report.every((line) => !line.includes("CLAUDE_CODE_MAX_OUTPUT_TOKENS"))).toBe(true);
+  });
+
+  it("keeps a limit variable when a kept override still lacks that limit", () => {
+    const { env } = makeHome(`profiles:
+  go:
+    backend: opencode-go
+    model: shared-m
+    contextWindow: 50000
+    maxOutputTokens: 4000
+`);
+    const envLimits = {
+      ...env,
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "200000",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
+    };
+    const repo = makeRepo(`roles:
+  coder: { profile: fresh }
+profiles:
+  go: { backend: opencode-go, model: repo-m, contextWindow: 50000 }
+  fresh: { backend: opencode-go, model: m2 }
+`);
+    const report = applyMove(repo, { importKeys: false, storeLimits: true }, envLimits);
+    // The kept override `go` lacks maxOutputTokens in the repo config, so that variable stays even
+    // though the shared go and fresh have it; every remaining claude-code model has a contextWindow.
+    expect(report.some((line) => line.includes("Kept 'go' in the repo config as an override"))).toBe(true);
+    expect(
+      report.includes(
+        "You can now remove CLAUDE_CODE_MAX_CONTEXT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
+      ),
+    ).toBe(true);
+    expect(report.every((line) => !line.includes("CLAUDE_CODE_MAX_OUTPUT_TOKENS"))).toBe(true);
   });
 
   it("stores no limits when storeLimits is false", () => {
@@ -555,6 +658,35 @@ profiles:
     expect(resolveRole(cfg, "coder").profile.model).toBe("m1");
     expect(listModelKeys(envWith)).toEqual([{ name: "LOCAL_TOKEN", destination: "http://localhost:9090" }]);
     expect(report.some((line) => line.includes("Moved model 'my model'"))).toBe(true);
+  });
+
+  it("keeps the YAML file order for numeric model names in plans and moves", () => {
+    const { env } = makeHome();
+    const repo = makeRepo(`roles:
+  coder: { profile: "20" }
+profiles:
+  # about 20
+  "20": { backend: opencode-go, model: m20 }
+  "10": { backend: opencode-go, model: m10 }
+`);
+    // Object.entries would put "10" before "20" even though the file says otherwise.
+    expect(planMove(repo, env).models).toEqual([
+      { name: "20", action: "move" },
+      { name: "10", action: "move" },
+    ]);
+    applyMove(repo, { importKeys: false, storeLimits: false }, env);
+    const lines = readText(modelsFile(env)).split("\n");
+    const twenty = lines.findIndex((line) => line.includes("m20"));
+    const ten = lines.findIndex((line) => line.includes("m10"));
+    expect(twenty).toBeGreaterThan(0);
+    expect(ten).toBeGreaterThan(twenty);
+    // The first model's comment stayed above "20", not above "10".
+    expect(lines[twenty - 1]).toContain("# about 20");
+    expect(lines[ten - 1]).not.toContain("# about 20");
+    const repoText = readText(configFile(repo));
+    expect(repoText).not.toContain("m20");
+    expect(repoText).not.toContain("m10");
+    expect(loadConfig(repo, env).roles.coder!.profile).toBe("20");
   });
 
   it("does nothing when the repo has no models of its own to move", () => {

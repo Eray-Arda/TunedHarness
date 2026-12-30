@@ -564,9 +564,10 @@ function yamlScalar(value: string): string {
 }
 
 /**
- * The config text `harness init` writes. Without `sharedModel` it is today's default, byte for byte;
- * with one, the config has no `profiles` section (models are shared and managed with `harness
- * settings`) and its three roles use the given shared model name.
+ * The config text `harness init` writes. Without `sharedModel` it writes the default config with
+ * the template comments below; the settings it sets are unchanged (only comments in the template
+ * changed). With one, the config has no `profiles` section (models are shared and managed with
+ * `harness settings`) and its three roles use the given shared model name.
  */
 export function defaultConfigYaml(sharedModel?: string): string {
   const model = sharedModel === undefined ? "go-deepseek" : yamlScalar(sharedModel);

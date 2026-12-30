@@ -1,7 +1,7 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { credentialName, NO_KEY_TOKEN, type Profile } from "./config.js";
+import { writeAtomic } from "./config-editor.js";
 import { HarnessError } from "./errors.js";
 import { withLockSync } from "./lock.js";
 import { harnessHome } from "./paths.js";
@@ -99,19 +99,8 @@ function writeStore(entries: StoreEntry[], env: NodeJS.ProcessEnv): void {
   const file = modelKeysFile(env);
   ensureStoreDir(env);
   const text = JSON.stringify({ version: 1, keys: entries }, null, 2) + "\n";
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, text, { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, file);
-  } catch (e) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      /* ignore cleanup failure */
-    }
-    throw e;
-  }
+  // Write beside the real file (following a symlink) at 0600; writeAtomic removes its temp file on failure.
+  writeAtomic(file, text, 0o600);
 }
 
 /**

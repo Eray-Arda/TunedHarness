@@ -213,6 +213,53 @@ describe("init", () => {
     expect(text()).not.toContain("sk-saved-probe-value");
   });
 
+  it("probe goes through listModels with redirect: error and keeps its messages", async () => {
+    const r = makeRepo();
+    process.env.OPENCODE_API_KEY = "sk-probe-secret-123";
+    delete process.env.HARNESS_SKIP_MODEL_PROBE;
+    const realFetch = globalThis.fetch;
+    const calls: any[] = [];
+    try {
+      globalThis.fetch = (async (_u: any, init: any) => {
+        calls.push(init);
+        return new Response(JSON.stringify({ data: [{ id: "glm-5.3" }, { id: "kimi-k3" }] }), { status: 200 });
+      }) as any;
+      await initCmd(r, out);
+      expect(text()).toContain("OpenCode Go models: glm-5.3, kimi-k3");
+      expect(calls[0]?.redirect).toBe("error");
+      expect(calls[0]?.signal).toBeInstanceOf(AbortSignal);
+      expect(text()).not.toContain("sk-probe-secret-123");
+
+      lines = [];
+      globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as any;
+      await initCmd(r, out);
+      expect(text()).toContain("OpenCode Go models endpoint returned no models.");
+
+      lines = [];
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: { message: "rejected sk-probe-secret-123" } }), { status: 401 })) as any;
+      await initCmd(r, out);
+      expect(text()).toContain("Could not list OpenCode Go models (");
+      expect(text()).not.toContain("sk-probe-secret-123");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+
+    // HARNESS_SKIP_MODEL_PROBE still skips the probe entirely.
+    let skipped = 0;
+    globalThis.fetch = (async () => {
+      skipped += 1;
+      return new Response("{}");
+    }) as any;
+    process.env.HARNESS_SKIP_MODEL_PROBE = "1";
+    try {
+      await initCmd(r, out);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(skipped).toBe(0);
+  });
+
   it("init survives a damaged model key store", async () => {
     const r = makeRepo();
     writeFileSync(modelKeysFile(), "{ not json");

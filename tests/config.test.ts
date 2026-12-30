@@ -5,7 +5,7 @@ import { join } from "node:path";
 import {
   loadConfig, resolveEffort, resolveRole, credentialName, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
   CREDENTIAL_ENV_NAMES, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_RUNTIME, RUNTIMES,
-  isReservedMcpEnvName, resolveRuntime,
+  isReservedMcpEnvName, resolveRuntime, defaultConfigYaml,
 } from "../src/config.js";
 import { HarnessError } from "../src/errors.js";
 
@@ -347,6 +347,18 @@ describe("loadConfig", () => {
     write("mode: autonomous\n" + DEFAULT_CONFIG_YAML);
     const cfg = loadConfig(repo);
     expect(cfg).not.toHaveProperty("mode");
+  });
+});
+
+describe("defaultConfigYaml", () => {
+  it("writes the default template without a shared model and a shared-only config with one", () => {
+    expect(defaultConfigYaml()).toBe(DEFAULT_CONFIG_YAML);
+    write(DEFAULT_CONFIG_YAML);
+    expect(loadConfig(repo).profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
+    const shared = defaultConfigYaml("weird: name");
+    expect(shared).not.toContain("profiles:");
+    expect(shared).toContain('profile: "weird: name"');
+    expect(shared).toContain("# Models are shared");
   });
 });
 
