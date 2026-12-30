@@ -119,10 +119,9 @@ async function main() {
       maxParallel: 2, link: task.needsModules ? ["node_modules"] : [], mcpServers: task.mcpServers,
       instructions: roleInstructions(arg("variant") ?? "none"),
     });
+    const { repo } = createScratchRepo(base, task, config); // also creates `home`
     // A token from the environment is only sent where the shared models of this run's home say so.
-    mkdirSync(home, { recursive: true, mode: 0o700 });
     writeFileSync(join(home, "models.yaml"), JSON.stringify({ profiles: JSON.parse(config).profiles }), { mode: 0o600 });
-    const { repo } = createScratchRepo(base, task, config);
     manager = new JobManager(repo, { runnerPath: join(ROOT, "dist", "runner.js"), pollMs: 250 });
     const limit = LIMITS.timeoutMinutes * 60 + 420;
     if (task.script) {
