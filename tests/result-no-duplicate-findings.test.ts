@@ -99,7 +99,7 @@ afterEach(async () => {
   }
 });
 
-describe("result does not duplicate findings inside job", { timeout: 30_000 }, () => {
+describe("result does not duplicate findings inside job", () => {
   it("returns findings only at the top level while the stored job keeps them", async () => {
     process.env.FAKE_MODE = "findings";
     const repo = makeRepo();

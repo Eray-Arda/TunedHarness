@@ -29,7 +29,8 @@ const ENV_KEYS = [
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function waitFor(check: () => boolean, ms = 5000): Promise<void> {
+/** The wait ends as soon as `check` holds; the limit stays below the 60 s after which a probe ends by itself. */
+async function waitFor(check: () => boolean, ms = 20_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -622,7 +623,7 @@ describe("the MCP servers tab", () => {
   });
 });
 
-describe("runSettings probe redaction", { timeout: 30_000 }, () => {
+describe("runSettings probe redaction", () => {
   function writeLeakyConfig(env: string[]): void {
     const quotedArgs = JSON.stringify([FAKE]);
     writeConfig(
@@ -984,7 +985,7 @@ describe("a blocked repo tab recovers", () => {
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
-  }, 10000);
+  });
 
   it("blocks Models and Keys for an invalid config and for a bad models.yaml, and recovers with no key press", async () => {
     // Invalid repo config: the Models tab opens the error screen and ignores its own keys.
@@ -1029,7 +1030,7 @@ describe("a blocked repo tab recovers", () => {
       await promise;
       active.pop();
     }
-  }, 20000);
+  });
 
   it("shows the error screen on the Keys tab for an invalid repo config", async () => {
     writeConfig("maxParallel: 3\nroles: [unclosed\n");
@@ -1080,7 +1081,7 @@ describe("a blocked repo tab recovers", () => {
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
-  }, 10000);
+  });
 });
 
 describe("setMode completion after quit", () => {
@@ -1115,18 +1116,18 @@ describe("probe abort", () => {
     const marker = join(dir, "gone");
     const script = writeHangScript(dir, marker);
     const ctrl = new AbortController();
-    const started = Date.now();
     const pending = probeServer({ command: process.execPath, args: [script] }, process.env, { signal: ctrl.signal });
-    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    await waitFor(() => existsSync(join(dir, "started")));
+    const aborted = Date.now();
     ctrl.abort();
     const result = await pending;
-    const elapsed = Date.now() - started;
+    const elapsed = Date.now() - aborted;
     expect(result.ok).toBe(false);
     // Without the signal support the probe would run to its 60 s timeout.
     expect(elapsed).toBeLessThan(5000);
     // The child process died (its SIGTERM handler wrote the marker), not just the probe returned.
-    await waitFor(() => existsSync(marker), 3000);
-  }, 10000);
+    await waitFor(() => existsSync(marker));
+  });
 
   it("quitting ends a running probe: the child process dies with the app", async () => {
     const dir = mkdtempSync(join(tmpdir(), "th-probe-quit-"));
@@ -1151,13 +1152,13 @@ helper:
     active.push({ input, promise });
     await sleep(20);
     input.emitData("t"); // the probe starts and never completes
-    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    await waitFor(() => existsSync(join(dir, "started")));
     input.emitData(K.ctrlC); // quit
     await promise;
     active.pop();
     // The child was terminated with the app, not left alive until the probe timeout.
-    await waitFor(() => existsSync(marker), 3000);
-  }, 10000);
+    await waitFor(() => existsSync(marker));
+  });
 
   it("leaving the test screen ends the running probe", async () => {
     const dir = mkdtempSync(join(tmpdir(), "th-probe-leave-"));
@@ -1182,15 +1183,15 @@ helper:
     active.push({ input, promise });
     await sleep(20);
     input.emitData("t"); // the probe starts and never completes
-    await waitFor(() => existsSync(join(dir, "started")), 3000);
+    await waitFor(() => existsSync(join(dir, "started")));
     input.emitData(K.escape); // leave the running test screen
-    await waitFor(() => existsSync(marker), 3000);
+    await waitFor(() => existsSync(marker));
     const lastFrame = visible(output.chunks[output.chunks.length - 1] ?? "");
     expect(lastFrame).not.toContain("Testing hang");
     input.emitData(K.ctrlC);
     await promise;
     active.pop();
-  }, 10000);
+  });
 });
 
 describe("moving a repo's models to shared through the app", () => {

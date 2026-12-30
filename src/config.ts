@@ -136,6 +136,8 @@ export interface HarnessConfig {
     preMerge: boolean;
     /** Also run it on the merge commit after each successful merge (skipped when preMerge already verified it). Default true. */
     postMerge: boolean;
+    /** Run a failed check once more on the same code, within the same time limit, and accept a pass. Default false. */
+    secondRun: boolean;
     /** Cache passing results by command string + git tree sha for clean worktrees. Default true. */
     cache: boolean;
   };
@@ -408,6 +410,7 @@ export const configSchema = z.object({
       timeoutMinutes: z.number().positive().default(10),
       preMerge: z.boolean().default(true),
       postMerge: z.boolean().default(true),
+      secondRun: z.boolean().default(false),
       cache: z.boolean().default(true),
     })
     .optional(),
@@ -632,6 +635,7 @@ ${profiles}# helper:
 #   timeoutMinutes: 10
 #   preMerge: true          # verify the predicted merge result BEFORE merging; a failure refuses the merge (VERIFY_FAILED) and merges nothing (default true; false skips)
 #   postMerge: true         # with preMerge: false, run it on the merged result after each merge instead (default true; false skips)
+#   secondRun: false        # true: run a failed check once more on the same code, within timeoutMinutes; a pass counts and is marked (default false)
 #   cache: true             # cache passing results by command + git tree sha for clean worktrees (default true; false disables)
 # notify:                   # optional command run when a job reaches done, failed or stalled (not sandboxed; your user's privileges)
 #   command: osascript -e "display notification \\"$HARNESS_EVENT $HARNESS_JOB_ID\\" with title \\"TunedHarness\\""

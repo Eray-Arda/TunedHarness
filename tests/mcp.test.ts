@@ -74,7 +74,7 @@ afterEach(() => {
   }
 });
 
-describe("mcp server", { timeout: 30_000 }, () => {
+describe("mcp server", () => {
   it("lists exactly the 17 tools, no set_mode, with orchestrator guidance", async () => {
     const client = await connect(makeRepo());
     const { tools } = await client.listTools();
@@ -400,7 +400,7 @@ describe("mcp server", { timeout: 30_000 }, () => {
   });
 });
 
-describe("landing tools", { timeout: 30_000 }, () => {
+describe("landing tools", () => {
   async function doneJob(client: Client): Promise<string> {
     const d = await call(client, "dispatch", { role: "coder", task: "make a file" });
     await call(client, "wait", { jobIds: [d.data.jobId], timeoutSec: 20 });

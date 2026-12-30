@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -38,16 +39,6 @@ function collect(stdin: PassThrough): SentLine[] {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(cond: () => boolean, ms = 1000): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (cond()) return true;
-    await sleep(5);
-  }
-  return cond();
-}
 
 describe("delivery", () => {
   it("writes the prompt, then queued messages on poll, once each", async () => {
@@ -258,6 +249,7 @@ describe("delivery", () => {
   });
 
   it("clears the grace timer when the last sent message is replayed, without an init event", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const stdin = new PassThrough();
     const lines = collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin, graceMs: 20 });
@@ -269,7 +261,7 @@ describe("delivery", () => {
     expect(listMessages(dir)[0].state).toBe("sent");
     d.handle({ type: "user", isReplay: true, message: { content: wrapMessage(m) } });
     expect(listMessages(dir)[0].state).toBe("delivered");
-    await sleep(60);
+    vi.advanceTimersByTime(60);
     expect(d.closed).toBe(false);
     expect(stdin.writableEnded).toBe(false);
     d.handle({ type: "result" });
@@ -292,19 +284,23 @@ describe("delivery", () => {
   });
 
   it("closes after graceMs when a sent message is never replayed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const stdin = new PassThrough();
     collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin, graceMs: 20 });
     d.start("task");
     addMessage(dir, "user", "never replayed");
     d.handle({ type: "result" });
+    vi.advanceTimersByTime(19);
     expect(d.closed).toBe(false);
-    expect(await until(() => d.closed)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(d.closed).toBe(true);
     expect(stdin.writableEnded).toBe(true);
     expect(listMessages(dir)[0].state).toBe("sent");
   });
 
   it("clears the grace timer on init", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const stdin = new PassThrough();
     collect(stdin);
     const d = createDelivery({ jobDir: dir, stdin, graceMs: 20 });
@@ -312,7 +308,7 @@ describe("delivery", () => {
     addMessage(dir, "user", "will be replayed");
     d.handle({ type: "result" });
     d.handle({ type: "system", subtype: "init" });
-    await sleep(60);
+    vi.advanceTimersByTime(60);
     expect(d.closed).toBe(false);
     expect(listMessages(dir)[0].state).toBe("sent");
     d.close();

@@ -11,7 +11,7 @@ import {
   sharedWorktreePaths,
 } from "./config.js";
 import { HarnessError } from "./errors.js";
-import { readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
+import { cleanHead, readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
 
 export interface VerifyResult {
   ok: boolean;
@@ -354,7 +354,8 @@ export async function runVerification(input: {
       }
     });
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    // A process the command left behind can still be writing here: a failed cleanup must not replace the result.
+    try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* left in the temp folder */ }
   }
 }
 
@@ -379,6 +380,32 @@ export interface VerificationRecord {
   originalDurationMs?: number;
   /** The worktree/checkout path where the cached verification actually ran (stored in the cache entry). */
   originalWorktreePath?: string;
+  /** 2 when the first run failed and `verify.secondRun` ran the command to the end once more. */
+  runs?: 2;
+  /** The first of two runs: what failed before the second one. */
+  firstFailure?: { exitCode?: number; durationMs: number; outputTail: string };
+  /** True when a second run was started but did not finish, so this is still the first failure. */
+  secondRunIncomplete?: true;
+}
+
+const MAX_FIRST_FAILURE_CHARS = 4000;
+
+/** What a finished job's owner should know about a gate that passed only when it was repeated. */
+export function secondRunNote(
+  job: { state: string; verification?: VerificationRecord; mergeVerification?: VerificationRecord },
+): string | undefined {
+  if (job.state !== "done" && job.state !== "merged") return undefined;
+  return [job.verification, job.mergeVerification].some((v) => v?.ok && v.runs === 2)
+    ? "passed on the second gate run"
+    : undefined;
+}
+
+/** True when the command ran to its end and reported a failure itself: only that can pass when repeated. */
+function reportedFailure(r: VerifyResult): boolean {
+  if (r.ok || r.timedOut || r.signal !== null || r.exitCode === null) return false;
+  // 126 and 127: the shell could not run the command; from 128: a signal ended it.
+  if (r.exitCode < 1 || r.exitCode >= 126) return false;
+  return !(r.exitCode === 71 && r.output.includes("sandbox_apply"));
 }
 
 export function tailLines(text: string, maxLines: number): string {
@@ -425,6 +452,8 @@ function discoveredHelper(cwd: string): HarnessConfig["helper"] | undefined {
  * paths for clean worktrees; a hit does not spawn the sandbox and returns the stored record with `cached: true`.
  * `opts.run` overrides the sandboxed runner for tests; `opts.link` overrides the configured link list.
  * `opts.helper` supplies MCP env names to scrub; when omitted the main repo config is loaded best-effort.
+ * With `verify.secondRun` a reported failure is run once more on the unchanged commit, in the time that is left.
+ * `opts.beforeSecondRun` restores what the first run may have changed outside git (the copied paths).
  */
 export async function runConfiguredVerification(
   verify: NonNullable<HarnessConfig["verify"]>,
@@ -432,6 +461,7 @@ export async function runConfiguredVerification(
   cwd: string,
   opts: {
     run?: typeof runVerification; link?: string[]; helper?: HarnessConfig["helper"]; signal?: AbortSignal;
+    beforeSecondRun?: () => Promise<void>;
   } = {},
 ): Promise<{ result: VerifyResult; record: VerificationRecord }> {
   let cacheCtx: ReturnType<typeof resolveVerifyCacheContext> = undefined;
@@ -479,17 +509,31 @@ export async function runConfiguredVerification(
     ...Object.values(profiles).map((p) => p.tokenEnv).filter((n): n is string => !!n),
     ...mcpEnvNames(helper),
   ])];
-  const result = await run({
+  const runFor = (timeoutMs: number) => run({
     command: verify.command,
     cwd,
-    timeoutMs: verify.timeoutMinutes * 60_000,
+    timeoutMs,
     env: process.env,
     secretEnvNames,
     ...(opts.signal ? { signal: opts.signal } : {}),
   });
+  const deadline = Date.now() + verify.timeoutMinutes * 60_000;
+  const headBefore = verify.secondRun ? cleanHead(cwd) : undefined;
+  const first = await runFor(verify.timeoutMinutes * 60_000);
+  let second: VerifyResult | undefined;
+  if (headBefore !== undefined && reportedFailure(first) && !opts.signal?.aborted && cleanHead(cwd) === headBefore) {
+    let ready = true;
+    try { await opts.beforeSecondRun?.(); } catch { ready = false; /* the first failure stands */ }
+    const left = deadline - Date.now();
+    if (ready && left > 0 && !opts.signal?.aborted) second = await runFor(left);
+  }
+  const repeated = second !== undefined && (second.ok || reportedFailure(second));
+  const result = repeated ? second! : first;
   const outputTail = tailLines(result.output, 20);
   let verifiedWorktreePath: string | undefined;
-  if (cacheCtx && result.ok) {
+  // Only a first-run pass is reused later: one that needed a second run must prove itself again.
+  const cacheable = cacheCtx !== undefined && result.ok && !repeated;
+  if (cacheable) {
     try { verifiedWorktreePath = realpathSync(cwd); } catch { verifiedWorktreePath = cwd; }
   }
   const record: VerificationRecord = {
@@ -501,8 +545,16 @@ export async function runConfiguredVerification(
     durationMs: result.durationMs,
     ...(outputTail ? { outputTail } : {}),
     ...(verifiedWorktreePath !== undefined ? { originalWorktreePath: verifiedWorktreePath } : {}),
+    ...(repeated ? {
+      runs: 2 as const,
+      firstFailure: {
+        ...(first.exitCode !== null ? { exitCode: first.exitCode } : {}),
+        durationMs: first.durationMs,
+        outputTail: first.output.slice(-MAX_FIRST_FAILURE_CHARS),
+      },
+    } : second ? { secondRunIncomplete: true as const } : {}),
   };
-  if (cacheCtx && record.ok) {
+  if (cacheCtx && cacheable) {
     try {
       writeVerifyCache(cacheCtx, record);
     } catch { /* cache errors never affect verification */ }

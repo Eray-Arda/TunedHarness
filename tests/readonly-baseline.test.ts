@@ -114,7 +114,7 @@ afterEach(async () => {
   }
 });
 
-describe("read-only job baseline guards", { timeout: 45_000 }, () => {
+describe("read-only job baseline guards", () => {
   it("fails instead of auto-committing uncommitted leftovers", async () => {
     process.env.FAKE_MODE = "uncommitted";
     const repo = makeRepo();

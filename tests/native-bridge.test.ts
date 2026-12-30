@@ -117,7 +117,7 @@ function startBridge(overrides: Record<string, unknown> = {}): Bridge {
   };
 }
 
-describe("native bridge event ordering and interrupts", { timeout: 20_000 }, () => {
+describe("native bridge event ordering and interrupts", () => {
   it("flushes the result when idle arrives before turn/end and for normal ordering", async () => {
     const bridge = startBridge();
     bridge.send(user("idle-first answer"));

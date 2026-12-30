@@ -156,6 +156,14 @@ describe("renderView layout and helper rows", () => {
     expect(other[2].startsWith("▌● bbbb")).toBe(true);
   });
 
+  it("says when a done or merged helper passed only on the second gate run", () => {
+    const passed = { command: "npm test", ok: true, runs: 2 };
+    const text = (job: Partial<Job>) => view({ rows: [makeRow({}, { task: "add login", ...job })], width: 100 }).join("\n");
+    expect(text({ state: "done", verification: passed })).toContain("passed on the second gate run: add login");
+    expect(text({ state: "merged", mergeVerification: passed })).toContain("passed on the second gate run: add login");
+    expect(text({ state: "done", verification: { command: "npm test", ok: true } })).not.toContain("second gate run");
+  });
+
   it("shows queued, failed, merged, cancelled and task doing states", () => {
     const queued = makeRow({ blocked: ["job-a1f3", "job-b2c4"] }, {
       id: "job-5e21", state: "queued", startedAt: undefined, lastActivityAt: undefined, task: "wait for deps",

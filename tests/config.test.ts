@@ -300,7 +300,7 @@ describe("loadConfig", () => {
   it("parses verify.command with a default timeout and rejects an empty command", () => {
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n");
     const cfg = loadConfig(repo);
-    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10, postMerge: true, preMerge: true, cache: true });
+    expect(cfg.verify).toEqual({ command: "npm test", timeoutMinutes: 10, postMerge: true, preMerge: true, cache: true, secondRun: false });
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: ''\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
   });
@@ -311,6 +311,14 @@ describe("loadConfig", () => {
     write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n  postMerge: nope\n");
     expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
     expect(DEFAULT_CONFIG_YAML).toContain("postMerge");
+  });
+
+  it("verify.secondRun is off by default and can be turned on", () => {
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n  secondRun: true\n");
+    expect(loadConfig(repo).verify?.secondRun).toBe(true);
+    write(DEFAULT_CONFIG_YAML + "\nverify:\n  command: npm test\n  secondRun: nope\n");
+    expect(codeOf(() => loadConfig(repo)).code).toBe("BAD_CONFIG");
+    expect(DEFAULT_CONFIG_YAML).toContain("secondRun");
   });
 
   it("verify.preMerge defaults to true and can be turned off", () => {

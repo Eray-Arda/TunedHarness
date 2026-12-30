@@ -128,7 +128,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-describe("harness mcp CLI commands", { timeout: 30_000 }, () => {
+describe("harness mcp CLI commands", () => {
   it("adds a command server and list prints it as text and JSON", async () => {
     await mcpAddCmd(
       repo,
@@ -402,7 +402,7 @@ helper:
   });
 });
 
-describe("dist harness mcp CLI", { timeout: 30_000 }, () => {
+describe("dist harness mcp CLI", () => {
   it("bare mcp on a non-TTY lists; add/list/roles/remove work through argv", () => {
     const empty = runCli("mcp");
     expect(empty.status).toBe(0);

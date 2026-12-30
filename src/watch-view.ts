@@ -11,6 +11,7 @@ import {
   type Style,
 } from "./watch-format.js";
 import { displayWidth, padRight, splitChars, truncate, wrap } from "./text.js";
+import { secondRunNote } from "./verify.js";
 
 export interface HelperRow {
   job: Job;
@@ -268,7 +269,8 @@ function buildRow(
     doing = job.error ? firstLine(job.error) : firstLine(taskOf(job));
     doingStyle = "err";
   } else {
-    doing = firstLine(taskOf(job));
+    // The gate note comes first, so that a narrow screen cuts the task and not the note.
+    doing = [secondRunNote(job), firstLine(taskOf(job))].filter(Boolean).join(": ");
   }
 
   const elapsed = elapsedText(job, o.now);
