@@ -4,6 +4,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { VERSION } from "../version.js";
 const MAX_BYTES = 128 * 1024;
 const TIMEOUT_MS = 20_000;
 
@@ -49,7 +50,7 @@ export async function fetchPublicWeb(value: string, signal?: AbortSignal): Promi
         hostname: address, servername: isIP(url.hostname) ? "" : url.hostname, protocol: url.protocol,
         port: url.protocol === "https:" ? 443 : 80,
         path: url.pathname + url.search, method: "GET", signal: combined,
-        headers: { host: url.host, "user-agent": "TunedHarness/0.1.0", accept: "text/plain,text/html,application/json,*/*;q=0.1" },
+        headers: { host: url.host, "user-agent": `TunedHarness/${VERSION}`, accept: "text/plain,text/html,application/json,*/*;q=0.1" },
       }, res => {
         const code = res.statusCode ?? 0;
         if (code >= 300 && code < 400 && typeof res.headers.location === "string") {

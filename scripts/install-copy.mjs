@@ -11,7 +11,8 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const tmp = mkdtempSync(join(tmpdir(), "harness-install-"));
 try {
   execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" });
-  const name = execFileSync("npm", ["pack", "--silent", "--pack-destination", tmp], {
+  // Built just above; skipping `prepack` keeps dist/ in place for anything running from this checkout.
+  const name = execFileSync("npm", ["pack", "--silent", "--ignore-scripts", "--pack-destination", tmp], {
     cwd: root, encoding: "utf8",
   }).trim().split("\n").pop().trim();
   const tgz = join(tmp, name);

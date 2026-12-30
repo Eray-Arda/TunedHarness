@@ -31,6 +31,7 @@ import {
   type ResultEntry,
   type UpstreamIdentity,
 } from "./mcp-cache-store.js";
+import { VERSION } from "./version.js";
 
 /** JSON config file passed with `--config`; written by `buildHelperLaunch`. */
 export interface McpCacheProxyConfig {
@@ -202,7 +203,7 @@ class CacheProxy {
     });
     transport.stderr.pipe(process.stderr, { end: false });
     this.transports.add(transport);
-    const client = new Client({ name: "harness-mcp-cache", version: "0.1.0" });
+    const client = new Client({ name: "harness-mcp-cache", version: VERSION });
     try {
       await client.connect(transport);
       client.onclose = () => {

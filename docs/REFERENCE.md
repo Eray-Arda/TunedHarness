@@ -9,11 +9,21 @@ Node >= 22, git, the `claude` CLI (helpers always run `claude -p`; Claude Code >
 ## Install
 
 ```sh
-npm i
+npm install -g tuned-harness
+```
+
+To update, run `npm install -g tuned-harness@latest`.
+
+From source:
+
+```sh
+git clone https://github.com/Eray-Arda/TunedHarness.git
+cd TunedHarness
+npm install
 npm run install:copy
 ```
 
-`npm run install:copy` builds the package, packs it and installs the packed copy globally, putting `harness`, `harness-mcp`, `harness-mcp-cache`, `harness-confine-hook`, `harness-runner` and `harness-wake-hook` on your PATH. A packed copy is isolated: later `npm run build` or `npm test` runs in this checkout do not change the harness that running projects use.
+`npm run install:copy` builds the package, packs it and installs the packed copy globally. Both ways put `harness`, `harness-mcp`, `harness-mcp-cache`, `harness-confine-hook`, `harness-runner` and `harness-wake-hook` on your PATH, and each replaces the other. A packed copy is isolated: later `npm run build` or `npm test` runs in this checkout do not change the harness that running projects use.
 
 For active harness development you can instead use `npm link`, which points the global `harness*` binaries straight at this checkout. Be aware that every project then runs this exact code, so a rebuild changes the harness under all of them at once (each MCP server reports a `stale` warning until reconnected). The project's `.mcp.json` launches `harness-mcp` by name, so it must be on PATH for the host that starts it.
 
@@ -57,6 +67,7 @@ harness revert <jobId>             undo a merged job with git revert (a new comm
 harness logs <jobId>               readable activity log of a job
 harness watch [--all] [--interval <ms>] [--once]   helper jobs in a terminal panel beside the chat: open, message, stop
 harness clean [--done] [--stale]   remove worktrees/branches/job dirs of merged, cancelled and failed jobs, plus unmerged done unless --done; --stale prunes stale state instead
+harness --version                  print the installed version
 harness doctor                     check config, tokens, tool binaries, sandbox and host setup
 harness cache stats                show helper search cache hits and misses per day, entries and size
 harness cache clear [--expired]    remove cached entries (only expired or unreadable with --expired) and stale locks; stats are kept
@@ -540,7 +551,7 @@ From the spike ([spike/FINDINGS.md](../spike/FINDINGS.md)):
 
 Other:
 
-- **`harness-mcp: command not found` in the host**: run `npm run install:copy` (or `npm link` for development), or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
+- **`harness-mcp: command not found` in the host**: run `npm install -g tuned-harness` (or, in a checkout, `npm run install:copy`, or `npm link` for development), or edit `.mcp.json` / `.codex/config.toml` to use an absolute path to `dist/mcp.js`.
 - **First merge refused `DIRTY` with `.gitignore`**: `harness init` added entries to your tracked `.gitignore`; commit that change (and any other file `init` listed) after init.
 - **`UNSAFE_LINK` from `harness init` or `harness mode`**: the repository contains a committed link that would make the harness write outside it. Nothing was written. If the link is yours, replace it with a real file or folder; links that git does not track are followed.
 - **`BAD_JOB`: the record is committed**: git tracks `.harness/jobs`. If the records are your own, run `git rm -r --cached .harness/jobs`.
@@ -554,7 +565,7 @@ Other:
 - **`TOKEN_REFUSED` on dispatch**: the profile's `tokenEnv` variable is set, but only this repo's config says to send it to the address in the message, so it was not sent. Check the address. If you trust it, save the key for it with `harness settings` (Keys tab, `i` or `k`), or add the model to your shared models; see [Environment variables as keys](#environment-variables-as-keys).
 - **Server in a non-git directory or a repo with no commits**: exits with a clear message; run it from a repo with at least one commit.
 - **`stale` warning in tool responses**: the harness was rebuilt after this server started, so it still runs the old code. Reconnect the server (in Claude Code: `/mcp`, `harness`, Reconnect).
-- **A rebuild changes every project at once**: if you installed the harness with `npm link`, all projects run the same checkout. `npm run build` or `npm test` in the harness checkout changes the running harness in every project at once (and triggers the `stale` warning until each server reconnects). Prefer `npm run install:copy` for normal use.
+- **A rebuild changes every project at once**: if you installed the harness with `npm link`, all projects run the same checkout. `npm run build` or `npm test` in the harness checkout changes the running harness in every project at once (and triggers the `stale` warning until each server reconnects). Prefer `npm install -g tuned-harness` or `npm run install:copy` for normal use.
 - **A helper job fails with `verification failed` / `verification timed out`**: the error contains the command output tail (also in `job.verification.outputTail`). Fix the branch with a follow-up job (`baseRef: "harness/<jobId>"`), then merge it. `verify` needs `/usr/bin/sandbox-exec` (macOS) or `bwrap` at `/usr/bin/bwrap` or `/bin/bwrap` (Linux; a `bwrap` found only on `PATH` is not used). If the failure is random (the same code passes when you run the command again), fix the test or set `verify.secondRun: true`.
 - **Tools that write caches into the parent `node_modules` (e.g. vite/vitest) are denied in a worktree** when `node_modules` is in `worktree.link`: use `worktree.copy: [node_modules]` (or `worktree.setup`) instead.
 - **A tool started by Node fails with `spawnSync npm EPERM`**: Node stops at the first `PATH` folder the sandbox hides. The harness moves hidden folders (such as `~/.local/bin`) to the end of the helper's `PATH`; a tool installed only in a hidden folder still cannot run in the helper's shell.

@@ -34,6 +34,7 @@ import {
 } from "./helper-mcp/cli-commands.js";
 import { PRESETS } from "./helper-mcp/presets.js";
 import { runSettings } from "./settings/app.js";
+import { VERSION } from "./version.js";
 export { doctorCmd } from "./doctor.js";
 
 export type Out = (line: string) => void;
@@ -223,7 +224,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   });
 
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
-  out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; run \`npm run install:copy\` in the TunedHarness checkout so it is on PATH" : ""}).`);
+  out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; if your host cannot find it, run \`npm install -g tuned-harness\`" : ""}).`);
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
   if (ignored.length > 0) out(`Added to .gitignore: ${ignored.join(", ")}`);
   out("The setup is local to this checkout: teammates, other clones and other git worktrees run `harness init` themselves. To share a file instead, remove its .gitignore entry and commit it.");
@@ -616,7 +617,8 @@ function collect(value: string, previous: string[]): string[] {
 }
 
 export function buildProgram(): Command {
-  const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees");
+  const p = new Command("harness").description("TunedHarness: dispatch headless helpers into git worktrees")
+    .version(VERSION, "-V, --version", "print the version");
   const run = (fn: () => Promise<void>) => fn().catch((e) => {
     console.error(e instanceof HarnessError ? `Error: ${e.message} (${e.code})` : e);
     process.exitCode = 1;
