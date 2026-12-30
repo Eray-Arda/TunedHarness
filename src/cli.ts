@@ -7,6 +7,7 @@ import { Command } from "commander";
 import { defaultConfigYaml, loadConfig, mcpEnvNames } from "./config.js";
 import { modelsFile, readSharedProfiles } from "./shared-models.js";
 import { resolveModelKey } from "./model-keys.js";
+import { listModels } from "./model-check.js";
 import { HarnessError } from "./errors.js";
 import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
 import {
@@ -39,7 +40,6 @@ export type Out = (line: string) => void;
 
 const START = "<!-- harness:start -->";
 const END = "<!-- harness:end -->";
-const MODELS_URL = "https://opencode.ai/inference/go/v1/models";
 
 /** Sanitize untrusted text for one line of terminal output: drop escapes/control/bidi and collapse whitespace. */
 function oneLine(value: unknown): string {
@@ -158,18 +158,15 @@ async function probeModels(out: Out, root: string): Promise<void> {
     return;
   }
   if (process.env.HARNESS_SKIP_MODEL_PROBE === "1") return;
-  try {
-    const res = await fetch(MODELS_URL, {
-      headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = (await res.json()) as { data?: { id?: string }[] };
-    const ids = (body.data ?? []).map((m) => m.id).filter((x): x is string => !!x);
+  const result = await listModels(
+    { profile: { backend: "opencode-go", model: "probe" } },
+    { signal: AbortSignal.timeout(5000) },
+  );
+  if (result.ok) {
+    const ids = result.models.map((m) => m.id);
     out(ids.length ? `OpenCode Go models: ${ids.join(", ")}` : "OpenCode Go models endpoint returned no models.");
-  } catch (e) {
-    const msg = String((e as Error).message ?? e).split(key).join("***");
-    out(`Could not list OpenCode Go models (${msg}). Check OPENCODE_API_KEY and your network; model ids in .harness/config.yaml are used as written.`);
+  } else {
+    out(`Could not list OpenCode Go models (${result.message}). Check OPENCODE_API_KEY and your network; model ids in .harness/config.yaml are used as written.`);
   }
 }
 

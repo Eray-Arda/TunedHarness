@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listModels, testModel, SseReader, type SseEvent } from "../src/model-check.js";
@@ -427,6 +427,85 @@ describe("testModel", () => {
       fetch: neverFetch,
     });
     expect(unseen.steps[0]?.ok).toBe(false);
+  });
+
+  it("cancelling the default claude login check kills claude auth status and reports cancelled", async () => {
+    const dir = tmpHome();
+    const bin = join(dir, "fake-claude");
+    const pidFile = join(dir, "claude.pid");
+    writeFileSync(bin, `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 30\n`);
+    chmodSync(bin, 0o755);
+    const profile: Profile = { backend: "anthropic", model: "claude-x" };
+    const ac = new AbortController();
+    const pending = testModel({ profile }, {
+      env: { HARNESS_HOME: tmpHome(), HARNESS_CLAUDE_BIN: bin },
+      fetch: neverFetch,
+      signal: ac.signal,
+    });
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(existsSync(pidFile)).toBe(true);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(pid).toBeGreaterThan(0);
+    ac.abort();
+    const r = await pending;
+    expect(r.steps).toHaveLength(1);
+    expect(r.steps[0]?.step).toBe("installed");
+    expect(r.steps[0]?.ok).toBe(false);
+    expect(r.steps[0]?.detail).toContain("cancelled");
+    // The child process must be gone (poll briefly in case it is still being reaped).
+    let alive = true;
+    for (let i = 0; i < 200; i++) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 10));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    expect(alive).toBe(false);
+  });
+
+  it("times out the claude login check after 10 seconds and stops on abort", async () => {
+    vi.useFakeTimers();
+    try {
+      const env = homeEnv();
+      const profile: Profile = { backend: "anthropic", model: "claude-x" };
+      const hanging = (): Promise<boolean> => new Promise<boolean>(() => {});
+      const timed = testModel({ profile }, { env, fetch: neverFetch, claudeStatus: hanging });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const tr = await timed;
+      expect(tr.steps[0]?.ok).toBe(false);
+      expect(tr.steps[0]?.detail).toContain("timed out after 10 seconds");
+
+      const ac = new AbortController();
+      const aborted = testModel({ profile }, { env, fetch: neverFetch, claudeStatus: hanging, signal: ac.signal });
+      await Promise.resolve();
+      ac.abort();
+      const ar = await aborted;
+      expect(ar.steps[0]?.ok).toBe(false);
+      expect(ar.steps[0]?.detail).toContain("cancelled");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not run claude auth status when the signal is already aborted", async () => {
+    const dir = tmpHome();
+    const marker = join(dir, "ran");
+    const bin = join(dir, "fake-claude");
+    writeFileSync(bin, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\n`);
+    chmodSync(bin, 0o755);
+    const ac = new AbortController();
+    ac.abort();
+    const r = await testModel(
+      { profile: { backend: "anthropic", model: "claude-x" } },
+      { env: { HARNESS_HOME: tmpHome(), HARNESS_CLAUDE_BIN: bin }, fetch: neverFetch, signal: ac.signal },
+    );
+    expect(r.steps).toHaveLength(1);
+    expect(r.steps[0]?.ok).toBe(false);
+    expect(r.steps[0]?.detail).toContain("cancelled");
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("says the address can be wrong on 404, appending the body message when present", async () => {

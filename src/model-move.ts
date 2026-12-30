@@ -23,8 +23,9 @@ import { modelsFile } from "./shared-models.js";
  * what a move would do, `applyMove` performs it and returns report lines.
  *
  * Every repo model is classified against the shared models: a name the shared file does not have
- * is "move"d (copied there with its comments and removed from the repo), an identical one is
- * "drop-duplicate"d, and a different one under the same name stays in the repo as an override.
+ * is "move"d (copied there with its comments and removed from the repo), an identical one — or a
+ * claude-code model whose shared copy only adds the inherited limits — is "drop-duplicate"d, and a
+ * different one under the same name stays in the repo as an override.
  *
  * `applyMove` takes both files' locks in one fixed order (shared first, then the repo config),
  * re-reads and re-plans under them, refuses when an `expect` plan no longer matches (CHANGED),
@@ -79,6 +80,37 @@ function positiveIntFromEnv(env: NodeJS.ProcessEnv, name: string): number | unde
   if (raw === undefined || !/^[0-9]+$/.test(raw)) return undefined;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+/** Limit profile fields and the environment variables a claude-code model inherits them from. */
+const INHERITED_LIMITS = [
+  ["contextWindow", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"],
+  ["maxOutputTokens", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"],
+] as const;
+
+/**
+ * True when `shared` has the same effect as the repo's claude-code `profile`: it differs only by
+ * contextWindow/maxOutputTokens that the repo model lacks and that equal the inherited env values.
+ */
+function sharedAddsOnlyInheritedLimits(
+  profile: Profile,
+  shared: Profile,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (resolveRuntime(profile) !== "claude-code") return false;
+  const repoRest: Record<string, unknown> = { ...profile };
+  const sharedRest: Record<string, unknown> = { ...shared };
+  for (const [field, envName] of INHERITED_LIMITS) {
+    if (profile[field] !== undefined) continue;
+    const inherited = positiveIntFromEnv(env, envName);
+    if (shared[field] !== undefined && (inherited === undefined || shared[field] !== inherited)) {
+      return false;
+    }
+    // The field is absent on both sides, or the shared value is exactly the inherited one.
+    delete repoRest[field];
+    delete sharedRest[field];
+  }
+  return deepEqual(repoRest, sharedRest);
 }
 
 function errorText(e: unknown): string {
@@ -237,7 +269,7 @@ function attachTrailingToDocument(doc: ParsedDoc, comment: string): void {
  * reads nothing, writes nothing, and never carries a key value.
  */
 function computePlan(
-  repoProfiles: Record<string, Profile>,
+  repoEntries: readonly [string, Profile][],
   sharedProfiles: Record<string, Profile>,
   env: NodeJS.ProcessEnv,
 ): MovePlan {
@@ -246,7 +278,7 @@ function computePlan(
   const seenKeys = new Set<string>();
   let needsContextWindow = false;
   let needsMaxOutputTokens = false;
-  for (const [name, profile] of Object.entries(repoProfiles)) {
+  for (const [name, profile] of repoEntries) {
     const shared = Object.hasOwn(sharedProfiles, name) ? sharedProfiles[name] : undefined;
     if (shared === undefined) {
       models.push({ name, action: "move" });
@@ -263,7 +295,7 @@ function computePlan(
         if (profile.contextWindow === undefined) needsContextWindow = true;
         if (profile.maxOutputTokens === undefined) needsMaxOutputTokens = true;
       }
-    } else if (deepEqual(profile, shared)) {
+    } else if (deepEqual(profile, shared) || sharedAddsOnlyInheritedLimits(profile, shared, env)) {
       models.push({ name, action: "drop-duplicate" });
     } else {
       models.push({ name, action: "keep-override" });
@@ -283,6 +315,30 @@ function computePlan(
   return plan;
 }
 
+/**
+ * The repo profiles in the order their keys appear in the YAML map. Object.entries would put
+ * numeric-looking names such as "10" before "20"; the first model's comment and moved order follow
+ * the file.
+ */
+function orderedRepoEntries(doc: ParsedDoc, profiles: Record<string, Profile>): [string, Profile][] {
+  const entries: [string, Profile][] = [];
+  const seen = new Set<string>();
+  const mapNode = pairOf(doc.contents, "profiles")?.value;
+  if (isMap(mapNode)) {
+    for (const pair of mapNode.items) {
+      if (!isScalar(pair.key)) continue;
+      const name = String(pair.key.value);
+      if (seen.has(name) || !Object.hasOwn(profiles, name)) continue;
+      seen.add(name);
+      entries.push([name, profiles[name]!]);
+    }
+  }
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (!seen.has(name)) entries.push([name, profile]);
+  }
+  return entries;
+}
+
 /** Both files read, parsed and validated as they are, with their profiles parsed like a load does. */
 function readBoth(
   repoRoot: string,
@@ -292,6 +348,7 @@ function readBoth(
   repoText: string;
   repoDoc: ParsedDoc;
   repoProfiles: Record<string, Profile>;
+  repoEntries: [string, Profile][];
   sharedFile: string;
   sharedText: string;
   sharedDoc: ParsedDoc;
@@ -313,7 +370,10 @@ function readBoth(
   const sharedProfiles = parseProfiles(docRaw(sharedDoc), sharedFile);
   // Roles may name shared models, so the repo config validates against the merged profile set.
   const repoProfiles = parseConfig(docRaw(repoDoc) ?? {}, repoFile, sharedProfiles).profiles;
-  return { repoFile, repoText, repoDoc, repoProfiles, sharedFile, sharedText, sharedDoc, sharedProfiles };
+  const repoEntries = orderedRepoEntries(repoDoc, repoProfiles);
+  return {
+    repoFile, repoText, repoDoc, repoProfiles, repoEntries, sharedFile, sharedText, sharedDoc, sharedProfiles,
+  };
 }
 
 /**
@@ -322,8 +382,8 @@ function readBoth(
  * BAD_KEYS (the plan asks where each moved model's key lives).
  */
 export function planMove(repoRoot: string, env: NodeJS.ProcessEnv = process.env): MovePlan {
-  const { repoProfiles, sharedProfiles } = readBoth(repoRoot, env);
-  return computePlan(repoProfiles, sharedProfiles, env);
+  const { repoEntries, sharedProfiles } = readBoth(repoRoot, env);
+  return computePlan(repoEntries, sharedProfiles, env);
 }
 
 // ---------------------------------------------------------------------------
@@ -552,8 +612,9 @@ function writeSharedFile(file: string, text: string): void {
  * Move this repo's models into `$HARNESS_HOME/models.yaml` and return one report line per fact:
  * which models were moved, dropped as identical duplicates or kept as overrides, which keys were
  * saved, which limits were stored, and finally what the user may now remove by hand — by variable
- * name only, and only for keys really saved and limits really stored on every moved claude-code
- * model. A key value appears in no line, error or written file but the key store.
+ * name only, and only for keys really saved and for each limit that was really stored and that
+ * every claude-code model left in the repo config or shared file (kept overrides included) has. A
+ * key value appears in no line, error or written file but the key store.
  *
  * Under both locks the plan is recomputed; a given `expect` that no longer matches throws CHANGED
  * and writes nothing. The shared file is written first and the repo config second: a failed repo
@@ -580,9 +641,9 @@ export function applyMove(
 function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEnv): string[] {
   // Re-read and validate both files under the locks, then plan again.
   const {
-    repoFile, repoText, repoDoc, repoProfiles, sharedFile, sharedText, sharedDoc, sharedProfiles,
+    repoFile, repoText, repoDoc, repoProfiles, repoEntries, sharedFile, sharedText, sharedDoc, sharedProfiles,
   } = readBoth(repoRoot, env);
-  const plan = computePlan(repoProfiles, sharedProfiles, env);
+  const plan = computePlan(repoEntries, sharedProfiles, env);
   if (o.expect !== undefined && !deepEqual(plan, o.expect)) {
     throw new HarnessError(
       "CHANGED",
@@ -625,7 +686,6 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
 
   const limitLines: string[] = [];
   const storedLimitVars = new Set<"contextWindow" | "maxOutputTokens">();
-  let limitsSkipped = false;
 
   // The shared file: every moved model is copied in with its comments; stored limits join it here.
   let sharedNewText: string | undefined;
@@ -665,7 +725,6 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
       if (limits !== undefined) {
         const { add, skip } = limitsForModel(repoProfiles[name], limits);
         if (skip !== undefined) {
-          limitsSkipped = true;
           limitLines.push(`Skipped the inherited limits on model '${name}': ${skip}.`);
         } else if (add.contextWindow !== undefined || add.maxOutputTokens !== undefined) {
           addLimitPairs(valueNode, add);
@@ -791,18 +850,25 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
       hintLines.push(`You can now remove ${name} from your shell profile or LaunchAgent if nothing else uses it.`);
     }
   }
-  // The inherited limit variables may only go when no moved claude-code model was left behind.
-  if (!limitsSkipped) {
-    if (storedLimitVars.has("contextWindow")) {
-      hintLines.push(
-        "You can now remove CLAUDE_CODE_MAX_CONTEXT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
-      );
-    }
-    if (storedLimitVars.has("maxOutputTokens")) {
-      hintLines.push(
-        "You can now remove CLAUDE_CODE_MAX_OUTPUT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
-      );
-    }
+  // Each inherited limit variable may go only when every claude-code model remaining in the repo
+  // config or the shared file (kept overrides included) already has that limit.
+  const remainingClaudeCode: Profile[] = [
+    ...plan.models
+      .filter(({ action }) => action === "keep-override")
+      .map(({ name }) => repoProfiles[name]),
+    ...Object.values(newSharedProfiles),
+  ].filter((profile) => resolveRuntime(profile) === "claude-code");
+  const allHave = (field: "contextWindow" | "maxOutputTokens"): boolean =>
+    remainingClaudeCode.every((profile) => profile[field] !== undefined);
+  if (storedLimitVars.has("contextWindow") && allHave("contextWindow")) {
+    hintLines.push(
+      "You can now remove CLAUDE_CODE_MAX_CONTEXT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
+    );
+  }
+  if (storedLimitVars.has("maxOutputTokens") && allHave("maxOutputTokens")) {
+    hintLines.push(
+      "You can now remove CLAUDE_CODE_MAX_OUTPUT_TOKENS from your shell profile or LaunchAgent if nothing else uses it.",
+    );
   }
   return [...modelLines, ...keyLines, ...limitLines, ...hintLines];
 }

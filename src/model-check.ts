@@ -53,8 +53,8 @@ export interface CheckOptions {
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   signal?: AbortSignal;
-  /** Claude login check; the default runs `claude auth status`. */
-  claudeStatus?: () => Promise<boolean>;
+  /** Claude login check; the default runs `claude auth status`. The signal aborts the child. */
+  claudeStatus?: (signal?: AbortSignal) => Promise<boolean>;
 }
 
 const LIST_TIMEOUT_MS = 15_000;
@@ -494,19 +494,22 @@ function eventInfo(ev: SseEvent): EventInfo {
   return {};
 }
 
-/** Run `claude auth status` (env HARNESS_CLAUDE_BIN, 10 s, no shell); true on exit code 0. */
-function defaultClaudeStatus(env: NodeJS.ProcessEnv): () => Promise<boolean> {
+/** Run `claude auth status` (env HARNESS_CLAUDE_BIN, no shell); true on exit code 0. Aborting kills it. */
+function defaultClaudeStatus(env: NodeJS.ProcessEnv): (signal?: AbortSignal) => Promise<boolean> {
   const bin = env.HARNESS_CLAUDE_BIN ?? "claude";
-  return async () => {
+  return async (signal) => {
+    const aborted = (): boolean => signal?.aborted === true;
     try {
+      if (aborted()) throw new DOMException("The operation was aborted.", "AbortError");
       await new Promise<void>((resolve, reject) => {
-        execFile(bin, ["auth", "status"], { timeout: CLAUDE_STATUS_TIMEOUT_MS, shell: false, env }, (error) => {
+        execFile(bin, ["auth", "status"], { shell: false, env, signal }, (error) => {
           if (error) reject(error);
           else resolve();
         });
       });
       return true;
     } catch (e) {
+      if (aborted() || (e as { name?: string }).name === "AbortError") throw e;
       const err = e as NodeJS.ErrnoException;
       if (err.code === "ENOENT" || err.code === "EACCES") {
         throw new Error(`Claude binary '${bin}' was not found or is not executable. Set HARNESS_CLAUDE_BIN to its path.`);
@@ -648,14 +651,31 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
 
   if (profile.backend === "anthropic") {
     const status = o.claudeStatus ?? defaultClaudeStatus(env);
-    try {
-      const loggedIn = await status();
+    const ctrl = new AbortController();
+    const state = { timedOut: false };
+    const work = async (): Promise<boolean> => {
+      const signal = o.signal ? AbortSignal.any([ctrl.signal, o.signal]) : ctrl.signal;
+      if (signal.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+      return status(signal);
+    };
+    const outcome = await withLimits(work, ctrl, o.signal, CLAUDE_STATUS_TIMEOUT_MS, state);
+    if (outcome.kind === "work" && !state.timedOut && !o.signal?.aborted) {
+      const loggedIn = outcome.value;
       steps.push({
         step: "installed",
         ok: loggedIn,
         detail: loggedIn ? "claude auth status: logged in" : "claude auth status failed: not logged in",
       });
-    } catch (e) {
+    } else if (outcome.kind === "timeout" || state.timedOut) {
+      steps.push({
+        step: "installed",
+        ok: false,
+        detail: `timed out after ${CLAUDE_STATUS_TIMEOUT_MS / 1000} seconds`,
+      });
+    } else if (outcome.kind === "cancelled" || o.signal?.aborted) {
+      steps.push({ step: "installed", ok: false, detail: "cancelled" });
+    } else if (outcome.kind === "error") {
+      const e = outcome.error;
       steps.push({ step: "installed", ok: false, detail: message(e instanceof Error ? e.message : String(e)) });
     }
     return { steps };
