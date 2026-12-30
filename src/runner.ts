@@ -3,11 +3,11 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { loadConfig, resolveEffort, resolveRole, resolveRuntime, roleFindings } from "./config.js";
+import { loadConfig, resolveEffort, resolveRole, resolveRuntime, roleFindings, sharedWorktreePaths } from "./config.js";
 import { parseFindings } from "./findings.js";
 import {
   assertWorktreeIntact, commitLeftovers, dirtyFiles, hasGitlinks, headSha, isRegisteredWorktree, mergeDependencyBranches,
-  mergeMainHead, prepareWorktree, unsafeMergeEntries, worktreeGit, worktreeHeadRef,
+  copyWorktreePaths, mergeMainHead, prepareWorktree, unsafeMergeEntries, worktreeGit, worktreeHeadRef,
 } from "./git.js";
 import { createDelivery } from "./delivery.js";
 import { JobManager, assertJobOwned, helperProcessStart, isValidJobId, jobsDir, patchJob, readJob, resumePatch, type Job } from "./jobs.js";
@@ -54,7 +54,7 @@ function reapGroup(pid: number | undefined): void {
   try { process.kill(-pid, "SIGKILL"); } catch { /* group already gone */ }
 }
 
-/** True when a dirty path is one of the configured worktree.link paths (or inside one). */
+/** True when a dirty path is one of the configured worktree.link or worktree.copy paths (or inside one). */
 function isLinkedPath(file: string, links: string[]): boolean {
   const norm = (p: string) => p.replace(/^\/+/, "").replace(/\/+$/, "");
   const f = norm(file);
@@ -193,6 +193,7 @@ async function main(): Promise<void> {
     const cfg = loadConfig(repoRoot);
     const { profileName, profile } = resolveRole(cfg, job.role);
     const readOnly = cfg.roles[job.role].readOnly === true;
+    const shared = sharedWorktreePaths(cfg.worktree);
     assertRuntimeBinding(job, profileName, profile, readOnly);
     const permissionMode = resolveRuntime(profile) === "deepseek-harness" ? "tuned-native" : "bypassPermissions";
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
@@ -201,19 +202,20 @@ async function main(): Promise<void> {
       if (!job.sessionId) throw new Error("follow-up job has no session id to resume");
       if (!existsSync(job.worktree)) throw new Error(`follow-up worktree is missing: ${job.worktree}`);
     } else {
+      await copyWorktreePaths(repoRoot, job.worktree, cfg.worktree.copy);
       prepareWorktree(repoRoot, job.worktree, cfg.worktree);
     }
     // Fails the job (WORKTREE_TAMPERED) before git or a helper runs in a changed worktree; also the
     // source of the admin dir whose metadata files the helper's sandbox must keep read-only.
     const { adminDir } = assertWorktreeIntact(job.worktree);
-    // Linked paths (e.g. node_modules) are symlinks into the main tree; never auto-commit them.
-    if (!resumed && cfg.worktree.link.length > 0) {
+    // Linked and copied paths (e.g. node_modules) come from the main tree; never auto-commit them.
+    if (!resumed && shared.length > 0) {
       const p = worktreeGit(job.worktree, ["rev-parse", "--git-path", "info/exclude"]).trim();
       const file = isAbsolute(p) ? p : resolve(job.worktree, p);
       mkdirSync(dirname(file), { recursive: true });
       // The exclude file is shared by all worktrees: only append lines that are missing.
       const have = new Set((existsSync(file) ? readFileSync(file, "utf8") : "").split("\n"));
-      const missing = [...new Set(cfg.worktree.link.map((l) => `/${l.replace(/^\/+/, "")}`))].filter((l) => !have.has(l));
+      const missing = [...new Set(shared.map((l) => `/${l.replace(/^\/+/, "")}`))].filter((l) => !have.has(l));
       if (missing.length > 0) {
         const cur = existsSync(file) ? readFileSync(file, "utf8") : "";
         appendFileSync(file, (cur === "" || cur.endsWith("\n") ? "" : "\n") + missing.join("\n") + "\n");
@@ -609,7 +611,7 @@ async function main(): Promise<void> {
           + "a setting or environment variable is overriding the launch flags",
       });
     } else if (timedOut) {
-      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, shared);
       finish({
         ...base,
         state: "failed",
@@ -617,7 +619,7 @@ async function main(): Promise<void> {
         error: failureError(`helper timed out after ${cfg.helper.timeoutMinutes} minutes`, detail, stderrFile),
       });
     } else if (stalled) {
-      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, shared);
       finish({
         ...base,
         state: "failed",
@@ -625,7 +627,7 @@ async function main(): Promise<void> {
         error: failureError(`helper stalled: no output for ${cfg.helper.stallMinutes} minutes`, detail, stderrFile),
       });
     } else if (forcedSettle) {
-      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, shared);
       finish({
         ...base,
         state: "failed",
@@ -658,7 +660,7 @@ async function main(): Promise<void> {
           return;
         }
         const dirty = dirtyFiles(job.worktree, { untracked: true })
-          .filter((f) => !isLinkedPath(f, cfg.worktree.link));
+          .filter((f) => !isLinkedPath(f, shared));
         if (dirty.length > 0) {
           reject(`left uncommitted changes (${dirty.slice(0, 10).join(", ")})`);
           return;
@@ -681,7 +683,7 @@ async function main(): Promise<void> {
         }
         let nested: string[];
         try {
-          const left = commitLeftovers(job.worktree, { branch: job.branch, link: cfg.worktree.link });
+          const left = commitLeftovers(job.worktree, { branch: job.branch, link: shared });
           const head = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
           nested = [...new Set([...left.nestedRepos, ...unsafeMergeEntries(repoRoot, head).gitlinks])];
         } catch (e) {
@@ -705,6 +707,9 @@ async function main(): Promise<void> {
       if (cfg.verify && !readOnly) {
         const head = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
+          // The helper could write to its copies: check the work against the main tree's own files.
+          await copyWorktreePaths(repoRoot, job.worktree, cfg.worktree.copy, { refresh: true });
+          if (abortIfCancelled()) return;
           const { result: v, record } = await runConfiguredVerification(
             verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
             { helper: cfg.helper, signal: verifyAbort.signal },
@@ -739,10 +744,10 @@ async function main(): Promise<void> {
       finishSuccess({ ...base, ...findingsPatch, ...(verification ? { verification } : {}), state: "done", exitCode: 0 });
     } else if (code === 0 && !resultIsError) {
       // The helper exited cleanly while a stop was in flight: never report done after cancellation.
-      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, shared);
       if (!jobNotRunning()) finish({ ...base, state: "failed", exitCode: 0, error: "helper cancelled" });
     } else {
-      commitLeftoversQuietly(job.worktree, readOnly, job.branch, cfg.worktree.link);
+      commitLeftoversQuietly(job.worktree, readOnly, job.branch, shared);
       const baseError = code !== null
         ? (code === 0 && resultIsError ? "helper reported an error" : `helper exited with code ${code}`)
         : `helper killed by ${signal}`;

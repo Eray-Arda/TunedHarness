@@ -5,12 +5,12 @@ import {
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, type Effort } from "./config.js";
+import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, sharedWorktreePaths, type Effort } from "./config.js";
 import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
-  commitLeftovers, headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
+  commitLeftovers, copyWorktreePaths, headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
   assertWorktreeIntact, isJobWorktreePath, unsafeMergeEntries, worktreeGit,
 } from "./git.js";
@@ -1231,7 +1231,7 @@ export class JobManager {
     if ((job.state === "cancelled" || job.state === "failed") && !this.isReadOnlyRole(job)) {
       try {
         let link: string[] = [];
-        try { link = loadConfig(this.repoRoot).worktree.link; } catch { /* no usable config */ }
+        try { link = sharedWorktreePaths(loadConfig(this.repoRoot).worktree); } catch { /* no usable config */ }
         nestedRepos = commitLeftovers(job.worktree, { branch: job.branch, link }).nestedRepos;
       } catch (e) {
         return {
@@ -1665,14 +1665,14 @@ export class JobManager {
         };
       }
       let link: string[] = [];
-      try { link = loadConfig(this.repoRoot).worktree.link; } catch { /* the gate below fails closed */ }
+      try { link = sharedWorktreePaths(loadConfig(this.repoRoot).worktree); } catch { /* the gate below fails closed */ }
       const unsafe = unsafeMergeEntries(this.repoRoot, job.branch, link);
       if (unsafe.gitlinks.length > 0 || unsafe.linked.length > 0) {
         throw new HarnessError(
           "UNSAFE_BRANCH",
           `Branch '${job.branch}' adds ${unsafe.gitlinks.length > 0 ? `nested git repositories (${unsafe.gitlinks.join(", ")})` : ""}`
             + `${unsafe.gitlinks.length > 0 && unsafe.linked.length > 0 ? " and " : ""}`
-            + `${unsafe.linked.length > 0 ? `worktree.link paths (${unsafe.linked.slice(0, 10).join(", ")})` : ""}; `
+            + `${unsafe.linked.length > 0 ? `worktree.link or worktree.copy paths (${unsafe.linked.slice(0, 10).join(", ")})` : ""}; `
             + "nothing was merged. Remove them from the branch with followUp, or merge by hand if they are intended.",
         );
       }
@@ -1779,6 +1779,7 @@ export class JobManager {
     try {
       if (existsSync(wt)) this.dropWorktree(wt); // left over from a crashed run
       addDetachedWorktree(this.repoRoot, wt, commit);
+      await copyWorktreePaths(this.repoRoot, wt, cfg.worktree.copy);
       linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
       ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt, { helper: cfg.helper }));
     } catch (e) {

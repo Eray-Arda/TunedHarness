@@ -37,7 +37,7 @@ describe("loadConfig", () => {
     expect(new Set(Object.values(cfg.roles).map((r) => r.profile))).toEqual(new Set(["go-deepseek"]));
     expect(Object.keys(cfg.profiles)).toEqual(["go-deepseek"]);
     expect(cfg.profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
-    expect(cfg.worktree).toEqual({ link: [] });
+    expect(cfg.worktree).toEqual({ link: [], copy: [] });
     expect(cfg.helper).toMatchObject({ timeoutMinutes: 30, allowedDomains: [], web: true, allowLocalBinding: false });
     expect(cfg.helper.maxBudgetUsd).toBeUndefined();
   });

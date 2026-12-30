@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { accessSync, constants, mkdirSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, credentialName, mcpEnvNames, NO_KEY_TOKEN, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
@@ -145,6 +146,38 @@ export function missingLaunchEnv(
   return missing;
 }
 
+/** Roots Claude Code hides from sandboxed commands under `blockReadsOutsideWorkingDirectories`. */
+const SANDBOX_HIDDEN_ROOTS = ["/Users", "/home", "/root", "/Volumes", "/mnt", "/media", "/run/media", "/srv"];
+
+/**
+ * PATH with the folders the helper's sandbox hides moved behind the readable ones. A program that looks up
+ * a command itself (Node's child_process) stops with EPERM at the first hidden folder instead of trying the
+ * next. They are kept, not dropped: outside the sandbox the helper process may still need them.
+ */
+export function helperPath(path: string, worktree: string): string {
+  const inside = (dir: string, root: string) => dir === root || dir.startsWith(root + sep);
+  const real = (dir: string) => { try { return realpathSync(dir); } catch { return dir; } };
+  const roots = [...SANDBOX_HIDDEN_ROOTS, homedir(), real(homedir())];
+  const readable = [worktree, real(worktree)];
+  const hidden = (dir: string) => [dir, real(dir)].some((d) =>
+    roots.some((r) => inside(d, r)) && !readable.some((r) => inside(d, r)));
+  const entries = path.split(delimiter);
+  return [...entries.filter((d) => !hidden(d)), ...entries.filter(hidden)].join(delimiter);
+}
+
+/** The `claude` that `path` finds first, so that reordering PATH cannot start another one. */
+function findClaude(path: string | undefined): string {
+  for (const dir of (path ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const file = join(dir, "claude");
+    try {
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch { /* not here */ }
+  }
+  return "claude";
+}
+
 export function buildHelperLaunch(input: {
   profileName: string;
   profile: Profile;
@@ -212,6 +245,7 @@ export function buildHelperLaunch(input: {
     env[k] = v;
   }
   env.HARNESS_WORKTREE = worktree;
+  if (env.PATH) env.PATH = helperPath(env.PATH, worktree);
   // Other profiles' tokens and other Anthropic secrets have no business in this helper's shell. Names an
   // MCP server of this role declares stay: the server needs them.
   const ownTokenVar = profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv;
@@ -355,7 +389,11 @@ export function buildHelperLaunch(input: {
         mcpServers: Object.fromEntries(
           mcpEntries.map(
             ([name, s]): [string, { command: string; args: string[]; env: Record<string, string> }] => {
-              const serverEnv = Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`]));
+              const serverEnv = {
+                // MCP servers run outside the sandbox: they keep the original lookup order.
+                ...(input.env.PATH ? { PATH: input.env.PATH } : {}),
+                ...Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`])),
+              };
               if (!s.cache) {
                 return [name, { command: s.command, args: s.args ?? [], env: serverEnv }];
               }
@@ -424,7 +462,7 @@ export function buildHelperLaunch(input: {
     args.push("--resume", input.resumeSessionId);
   }
   return {
-    bin: input.env.HARNESS_CLAUDE_BIN ?? "claude",
+    bin: input.env.HARNESS_CLAUDE_BIN ?? findClaude(input.env.PATH),
     args,
     prompt: preamble + "\n\n" + prompt,
     env,
