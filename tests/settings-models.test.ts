@@ -263,7 +263,7 @@ describe("the model list", () => {
   it("lists the list hints longest first", () => {
     const data = makeData();
     const hints = modelsTab.hints(modelsTab.init(data), data);
-    expect(hints[0]).toBe("a add  enter edit  t test  d delete  tab next tab  esc quit");
+    expect(hints[0]).toBe("a add  enter edit  t test  d delete  m move  tab next tab  esc quit");
   });
 });
 

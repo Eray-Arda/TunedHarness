@@ -28,6 +28,16 @@ import {
   wizardView,
   type WizardState,
 } from "./model-wizard.js";
+import {
+  hasRepoModels,
+  moveHints,
+  moveView,
+  receiveMove,
+  reduceMove,
+  startMove,
+  validSelection,
+  type MoveScreenState,
+} from "./model-move-view.js";
 
 /**
  * The Models tab (Task 10 of docs/superpowers/plans/2026-12-29-harness-settings.md): the list of
@@ -70,7 +80,8 @@ export type ModelsScreen =
   | { kind: "form"; form: ModelFormState }
   | { kind: "test"; test: TestScreenState }
   | { kind: "delete"; del: DeleteScreenState }
-  | { kind: "wizard"; wizard: WizardState };
+  | { kind: "wizard"; wizard: WizardState }
+  | { kind: "move"; move: MoveScreenState };
 
 export interface ModelsState {
   screen: ModelsScreen;
@@ -131,6 +142,10 @@ function span(text: string, style?: Style): Span {
   return style === undefined ? { text } : { text, style };
 }
 
+function sortHints(hints: string[]): string[] {
+  return [...new Set(hints)].sort((a, b) => displayWidth(b) - displayWidth(a));
+}
+
 function cell(text: string, w: number): string {
   return w <= 0 ? "" : padRight(truncate(text, w), w);
 }
@@ -188,6 +203,11 @@ function listView(state: ModelsState, data: SettingsData, size: { width: number;
     const anchor = selectedLine >= 0 ? selectedLine : 0;
     const start = Math.min(Math.max(anchor - Math.floor(height / 2), 0), Math.max(0, lines.length - height));
     return lines.slice(start, start + height);
+  }
+  // The move offer goes under the rows, and is the first thing dropped when the screen is short:
+  // it never pushes a model row or the notice off the screen.
+  if (hasRepoModels(data) && lines.length + 1 <= height) {
+    lines.push([span(truncate("m  move this repo's models to shared", width), "dim")]);
   }
   return lines;
 }
@@ -324,6 +344,14 @@ function reduceList(state: ModelsState, key: Key, data: SettingsData): { state: 
     return {
       state: { ...state, screen: { kind: "wizard", wizard: startWizard(data, screen.selected) } },
       effects: [],
+    };
+  }
+  if (key.name === "char" && key.ch === "m") {
+    // Offered only when this repo's config has models of its own; otherwise m does nothing.
+    if (!hasRepoModels(data)) return { state, effects: [] };
+    return {
+      state: { ...state, screen: { kind: "move", move: startMove(screen.selected) } },
+      effects: [{ type: "planMove" }],
     };
   }
   if (row === undefined) return { state: { ...state, screen: cleared }, effects: [] };
@@ -532,6 +560,16 @@ export const modelsTab: Tab<ModelsState> = {
           effects: result.effects,
         };
       }
+      case "move": {
+        const result = reduceMove(current.screen.move, key, data);
+        if (result.leave !== undefined) {
+          return { state: { ...current, screen: listScreen(result.leave) }, effects: result.effects };
+        }
+        return {
+          state: { ...current, screen: { kind: "move", move: result.state } },
+          effects: result.effects,
+        };
+      }
     }
   },
 
@@ -552,6 +590,11 @@ export const modelsTab: Tab<ModelsState> = {
         ...state,
         screen: { kind: "test", test: { ...state.screen.test, phase: "done", result: result.result } },
       };
+    }
+    if (state.screen.kind === "move" && (result.type === "movePlan" || result.type === "moved")) {
+      const move = receiveMove(state.screen.move, result, data);
+      if (move === state.screen.move) return state;
+      return { ...state, screen: { kind: "move", move } };
     }
     return state;
   },
@@ -585,6 +628,8 @@ export const modelsTab: Tab<ModelsState> = {
         return deleteView(state, data, size);
       case "wizard":
         return wizardView(state.screen.wizard, data, size);
+      case "move":
+        return moveView(state.screen.move, data, size);
     }
   },
 
@@ -592,14 +637,27 @@ export const modelsTab: Tab<ModelsState> = {
   hints(state: ModelsState, data: SettingsData): string[] {
     // Longest first: the footer picks the longest hint that fits.
     if (state.screen.kind === "list") {
-      return [
+      if (hasRepoModels(data)) {
+        return sortHints([
+          "a add  enter edit  t test  d delete  m move  tab next tab  esc quit",
+          "a add  enter edit  t test  d delete  m move  esc quit",
+          "enter edit  t test  d delete  m move  esc quit",
+          "a add  m move  esc quit",
+          "m move  esc quit",
+          "a add  esc quit",
+          "esc quit",
+        ]);
+      }
+      return sortHints([
         "a add  enter edit  t test  d delete  tab next tab  esc quit",
         "a add  enter edit  t test  d delete  esc quit",
         "enter edit  t test  d delete  esc quit",
+        "a add  esc quit",
         "esc quit",
-      ];
+      ]);
     }
     if (state.screen.kind === "wizard") return wizardHints(state.screen.wizard, data);
+    if (state.screen.kind === "move") return moveHints(state.screen.move, data);
     if (state.screen.kind === "form") {
       const form = state.screen.form;
       // The typed key is saved only with the model, so the key input finishes like a field edit.
@@ -661,6 +719,13 @@ export const modelsTab: Tab<ModelsState> = {
    * secret. A submitted wizard whose model is already saved returns to the list on that model.
    */
   failed(state: ModelsState, _message: string, data: SettingsData): ModelsState {
+    if (state.screen.kind === "move") {
+      // The shell shows the failure once; the move screen returns to the list without repeating it.
+      return {
+        ...state,
+        screen: listScreen(validSelection(data, state.screen.move.backSelected)),
+      };
+    }
     if (state.screen.kind === "wizard") {
       return {
         ...state,
