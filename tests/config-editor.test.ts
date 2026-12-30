@@ -1152,4 +1152,21 @@ helper:
     expect(readText(configPath(repo))).toBe(config.replace("maxParallel: 2", "maxParallel: 4"));
     expect(loadConfig(repo, env).maxParallel).toBe(4);
   });
+
+  it.each(["null\n", "~\n", "# my models\nnull\n", "null # my models\n"])("adds to a file that holds only %j", (text) => {
+    const { home, env } = makeHome(text);
+    const model = { backend: "anthropic", model: "m" };
+    applyEdits("shared", undefined, [{ path: ["profiles", "p"], value: model }], env);
+    const written = readText(modelsFile({ HARNESS_HOME: home }));
+    expect(readSharedProfiles(env)).toMatchObject({ p: model });
+    expect(written).not.toMatch(/null|~/);
+    expect(written.includes("# my models")).toBe(text.includes("# my models"));
+  });
+
+  it("adds to a repo config that holds only null", () => {
+    const repo = makeRepo("null\n");
+    const { env } = makeHome();
+    applyEdits("repo", repo, [{ path: ["maxParallel"], value: 4 }], env);
+    expect(readText(configPath(repo))).toBe("maxParallel: 4\n");
+  });
 });
