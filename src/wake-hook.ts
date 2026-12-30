@@ -8,8 +8,6 @@ import { waitingForMergeOf, WAKE_PREFIX, wakeText } from "./wake.js";
 
 /** Just under the hook's own 6 hour limit in templates/orchestrate.md, so the model hears about it. */
 const MAX_WATCH_MS = (5 * 60 + 50) * 60_000;
-/** `message` deliveries that restarted the job; any other goes to a job that is already being watched. */
-const RESTARTED = ["restarted", "waiting_for_slot", "waiting_for_keys"];
 
 export interface WakeHookOptions {
   env: NodeJS.ProcessEnv;
@@ -46,7 +44,8 @@ function startedJob(input: Record<string, any>): string | undefined {
       if (reply.state !== "failed") id = reply.jobId;
       break;
     case "message":
-      if (reply.ok === true && RESTARTED.includes(reply.delivery)) id = input.tool_input?.jobId;
+      // Without a restart the job is already being watched.
+      if (reply.ok === true && reply.restarted === true) id = input.tool_input?.jobId;
       break;
   }
   return typeof id === "string" && isValidJobId(id) ? id : undefined;

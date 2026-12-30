@@ -292,8 +292,7 @@ export function createServer(
       const r = await jobs.message(a.jobId, "orchestrator", a.text, { interrupt: a.interrupt === true });
       if (!r.ok) return r;
       // A message to an unfinished job from another host leaves the session that started it in charge.
-      const restarted = r.delivery === "restarted" || r.delivery === "waiting_for_slot" || r.delivery === "waiting_for_keys";
-      return restarted || codexThread(meta) !== undefined ? { ...r, ...wakeCaller(a.jobId, meta) } : r;
+      return r.restarted === true || codexThread(meta) !== undefined ? { ...r, ...wakeCaller(a.jobId, meta) } : r;
     }),
   );
 
