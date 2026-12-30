@@ -62,7 +62,7 @@ cd your-repo
 harness init
 harness settings        # press a in Models to add a model and enter its key there
 harness doctor
-git add .gitignore .harness/config.yaml .mcp.json AGENTS.md .claude/skills/orchestrate/SKILL.md
+git add .gitignore
 git commit -m "Set up TunedHarness"
 ```
 

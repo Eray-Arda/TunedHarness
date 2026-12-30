@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { HarnessError } from "./errors.js";
 import type { HarnessConfig } from "./config.js";
@@ -236,16 +236,56 @@ export function commitLeftovers(
   return { nestedRepos };
 }
 
+/** True when git tracks `path`, or anything under it (staged files count). */
+export function isTracked(repoRoot: string, path: string): boolean {
+  return git(repoRoot, ["ls-files", "-z", "--", `:(literal)${path}`]) !== "";
+}
+
+/**
+ * What the repository's own `.gitignore` files say about the untracked file `path`: "ignored",
+ * "shared" (a `!` pattern un-ignores it on purpose) or "unlisted". Global excludes and
+ * `.git/info/exclude` do not count: they belong to one machine, and the entries init writes must not
+ * depend on them.
+ */
+export function gitignoreState(repoRoot: string, path: string): "ignored" | "shared" | "unlisted" {
+  const r = spawnSync("git", ["check-ignore", "--no-index", "--verbose", "-z", "--stdin"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    input: `${path}\0`,
+  });
+  // Exit 1: no pattern matches. Exit 128: the path lies behind a symlink or in a submodule.
+  if (r.status !== 0) return "unlisted";
+  const [source, , pattern] = r.stdout.split("\0");
+  if (isAbsolute(source) || basename(source) !== ".gitignore") return "unlisted";
+  return pattern.startsWith("!") ? "shared" : "ignored";
+}
+
+function existsInTree(repoRoot: string, path: string): boolean {
+  try {
+    lstatSync(join(repoRoot, path));
+    return true;
+  } catch (e) {
+    // ENOTDIR: a parent is a file, which the merge would replace with a directory.
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+/** Where `harness init` writes: local setup files that a helper branch must never replace. */
+const SETUP_PATHS = [".harness", ".mcp.json", "agents.md", ".claude", ".codex"];
+
 /**
  * Entries `ref` would bring into the main branch that a helper must not create: gitlinks to nested
  * repositories, and configured `link` paths (merging one would replace the main tree's real directory).
- * A path counts only when neither HEAD nor the merge base already has it.
+ * Such a path counts only when neither HEAD nor the merge base already has it.
+ *
+ * `setup` lists harness setup files that exist in the main tree without being in HEAD and that `ref`
+ * adds or changes: git overwrites an ignored file without asking.
  */
 export function unsafeMergeEntries(
   repoRoot: string,
   ref: string,
   link: string[] = [],
-): { gitlinks: string[]; linked: string[] } {
+): { gitlinks: string[]; linked: string[]; setup: string[] } {
   const tree = (at: string) => git(repoRoot, ["ls-tree", "-r", "-z", at]);
   const base = mergeBase(repoRoot, "HEAD", ref);
   const known = [tree("HEAD"), ...(base ? [tree(base)] : [])];
@@ -253,9 +293,22 @@ export function unsafeMergeEntries(
   const names = (out: string) => out.split("\0").filter(Boolean).map((l) => l.slice(l.indexOf("\t") + 1));
   const files = new Set(known.flatMap(names));
   const theirs = tree(ref);
+  // Each `ls-tree` line is "<mode> <type> <object>\t<path>", so an equal line is an unchanged file.
+  const lines = (out: string) => out.split("\0").filter(Boolean);
+  const inHead = new Set(names(known[0]));
+  const inBase = new Set(known[1] === undefined ? [] : lines(known[1]));
+  const setup = lines(theirs)
+    .filter((line) => {
+      const p = line.slice(line.indexOf("\t") + 1);
+      // Any case: on a case-insensitive file system `agents.md` replaces AGENTS.md.
+      return !inHead.has(p) && !inBase.has(line) && isUnder(p.toLowerCase(), SETUP_PATHS)
+        && existsInTree(repoRoot, p);
+    })
+    .map((line) => line.slice(line.indexOf("\t") + 1));
   return {
     gitlinks: gitlinkPaths(theirs).filter((p) => !links.has(p)),
     linked: names(theirs).filter((p) => isUnder(p, link) && !files.has(p)),
+    setup,
   };
 }
 
@@ -593,11 +646,11 @@ export function diffStat(wtPath: string, baseRef: string): string {
 }
 
 /** Uncommitted paths, ignoring the harness's own job and worktree directories. */
-export function dirtyFiles(repoRoot: string, opts: { untracked: boolean }): string[] {
+export function dirtyFiles(repoRoot: string, opts: { untracked: boolean; paths?: string[] }): string[] {
   const args = [
-    "status", "--porcelain", `--untracked-files=${opts.untracked ? "normal" : "no"}`,
+    "status", "--porcelain", `--untracked-files=${!opts.untracked ? "no" : opts.paths ? "all" : "normal"}`,
     ...(isJobWorktreePath(repoRoot) ? ["--ignore-submodules=dirty"] : []),
-    "--", ".", ":(exclude).harness/jobs", ":(exclude).harness/worktrees",
+    "--", ...(opts.paths ?? ["."]), ":(exclude).harness/jobs", ":(exclude).harness/worktrees",
   ];
   const out = isJobWorktreePath(repoRoot) ? worktreeGit(repoRoot, args) : git(repoRoot, args);
   return out.split("\n").filter(Boolean).map((l) => l.slice(3));

@@ -1,6 +1,9 @@
 node_modules
 dist
-.harness/jobs/
-.harness/worktrees/
-.claude/settings.local.json
-.codex/config.toml
+# Local TunedHarness and agent setup (created by `harness init`)
+/.harness/
+/.claude/
+/.mcp.json
+/AGENTS.md
+/.codex/
+/.superpowers/

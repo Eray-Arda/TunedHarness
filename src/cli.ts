@@ -9,7 +9,7 @@ import { modelsFile, readSharedProfiles } from "./shared-models.js";
 import { resolveModelKey } from "./model-keys.js";
 import { listModels } from "./model-check.js";
 import { HarnessError } from "./errors.js";
-import { deleteBranch, removeWorktree, repoRootOf } from "./git.js";
+import { deleteBranch, dirtyFiles, gitignoreState, isTracked, removeWorktree, repoRootOf } from "./git.js";
 import {
   type Job, JobManager, assertJobOwned, isValidJobId, jobTotals, jobsDir, protectedByDependentsOf, readJob, runTeardown,
 } from "./jobs.js";
@@ -61,20 +61,40 @@ function writeIfChanged(file: string, content: string): void {
   writeFileSync(file, content);
 }
 
-function ensureGitignore(root: string): void {
+/** Everything init creates, with a file that stands for each entry. */
+const SETUP_IGNORES: [entry: string, path: string, probe: string][] = [
+  ["/.mcp.json", ".mcp.json", ".mcp.json"],
+  ["/AGENTS.md", "AGENTS.md", "AGENTS.md"],
+  [".claude/skills/orchestrate/", ".claude/skills/orchestrate", ".claude/skills/orchestrate/SKILL.md"],
+  [".claude/settings.local.json", ".claude/settings.local.json", ".claude/settings.local.json"],
+  [".codex/config.toml", ".codex/config.toml", ".codex/config.toml"],
+];
+
+/**
+ * Keep the setup files out of git. A tracked path, or one the user un-ignored with `!`, is left as it
+ * is. Returns the entries added.
+ */
+function ensureGitignore(root: string): string[] {
+  const wanted = (path: string, probe: string) => !isTracked(root, path) && gitignoreState(root, probe) === "unlisted";
+  const missing: string[] = [];
+  const config = ".harness/config.yaml";
+  const jobs = ".harness/jobs/probe";
+  const worktrees = ".harness/worktrees/probe";
+  if (isTracked(root, ".harness") || gitignoreState(root, config) === "shared") {
+    // The project shares files under .harness: ignore only what jobs write.
+    if (wanted(".harness/jobs", jobs)) missing.push(".harness/jobs/");
+    if (wanted(".harness/worktrees", worktrees)) missing.push(".harness/worktrees/");
+  } else if ([config, jobs, worktrees].some((probe) => gitignoreState(root, probe) === "unlisted")) {
+    missing.push("/.harness/");
+  }
+  missing.push(...SETUP_IGNORES.filter(([, path, probe]) => wanted(path, probe)).map(([entry]) => entry));
+  if (missing.length === 0) return missing;
   const file = join(root, ".gitignore");
   const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
-  const have = new Set(existing.split("\n").map((l) => l.trim()));
-  const wanted = [
-    ".harness/jobs/",
-    ".harness/worktrees/",
-    ".claude/settings.local.json",
-    ".codex/config.toml",
-  ];
-  const missing = wanted.filter((l) => !have.has(l));
-  if (missing.length === 0) return;
-  const sep = existing === "" || existing.endsWith("\n") ? "" : "\n";
-  appendFileSync(file, sep + missing.join("\n") + "\n");
+  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+  const sep = existing === "" || existing.endsWith("\n") ? "" : eol;
+  appendFileSync(file, sep + missing.join(eol) + eol);
+  return missing;
 }
 
 /** Adds the harness server, keeping anything the user set on an existing entry. */
@@ -188,7 +208,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
       out(`Roles use the shared model '${first}' (${modelsFile()}); change models and keys with \`harness settings\`.`);
     }
   }
-  ensureGitignore(root);
+  const ignored = ensureGitignore(root);
   const claudeCommand = mergeMcpJson(root);
   writeCodexServer(root);
   writeIfChanged(join(root, ".claude", "skills", "orchestrate", "SKILL.md"), tpl);
@@ -204,7 +224,14 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
   out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; run \`npm run install:copy\` in the TunedHarness checkout so it is on PATH" : ""}).`);
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
-  out("Next: commit .gitignore, .harness/config.yaml, .mcp.json, AGENTS.md and .claude/skills/orchestrate/SKILL.md before merging helper jobs. .claude/settings.local.json and .codex/config.toml are personal and gitignored.");
+  if (ignored.length > 0) out(`Added to .gitignore: ${ignored.join(", ")}`);
+  out("The setup is local to this checkout: teammates, other clones and other git worktrees run `harness init` themselves. To share a file instead, remove its .gitignore entry and commit it.");
+  // Ignored files never show up here, so this lists .gitignore and any tracked or shared file init changed.
+  const pending = dirtyFiles(root, {
+    untracked: true,
+    paths: [".gitignore", ".harness/config.yaml", ...SETUP_IGNORES.map(([, , probe]) => probe)],
+  });
+  out(pending.length > 0 ? `Next: commit ${pending.join(", ")} before merging helper jobs.` : "Nothing new to commit.");
   await probeModels(out, root);
 }
 

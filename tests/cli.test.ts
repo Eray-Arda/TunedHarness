@@ -80,8 +80,8 @@ describe("init", () => {
 
     const gi = readFileSync(join(r, ".gitignore"), "utf8");
     expect(gi).toContain("node_modules");
-    expect(gi.match(/^\.harness\/jobs\/$/gm)).toHaveLength(1);
-    expect(gi.match(/^\.harness\/worktrees\/$/gm)).toHaveLength(1);
+    expect(gi.match(/^\/\.harness\/$/gm)).toHaveLength(1);
+    expect(gi.match(/^\/AGENTS\.md$/gm)).toHaveLength(1);
     expect(gi.match(/^\.claude\/settings\.local\.json$/gm)).toHaveLength(1);
     expect(gi.match(/^\.codex\/config\.toml$/gm)).toHaveLength(1);
     expect(text()).toMatch(/commit .*gitignore/i);
