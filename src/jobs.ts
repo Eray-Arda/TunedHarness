@@ -1681,12 +1681,15 @@ export class JobManager {
       let link: string[] = [];
       try { link = sharedWorktreePaths(loadConfig(this.repoRoot).worktree); } catch { /* the gate below fails closed */ }
       const unsafe = unsafeMergeEntries(this.repoRoot, job.branch, link);
-      if (unsafe.gitlinks.length > 0 || unsafe.linked.length > 0) {
+      const problems = [
+        ...(unsafe.gitlinks.length > 0 ? [`adds nested git repositories (${unsafe.gitlinks.join(", ")})`] : []),
+        ...(unsafe.linked.length > 0 ? [`adds worktree.link or worktree.copy paths (${unsafe.linked.slice(0, 10).join(", ")})`] : []),
+        ...(unsafe.setup.length > 0 ? [`would overwrite local setup files that git does not track (${unsafe.setup.slice(0, 10).join(", ")})`] : []),
+      ];
+      if (problems.length > 0) {
         throw new HarnessError(
           "UNSAFE_BRANCH",
-          `Branch '${job.branch}' adds ${unsafe.gitlinks.length > 0 ? `nested git repositories (${unsafe.gitlinks.join(", ")})` : ""}`
-            + `${unsafe.gitlinks.length > 0 && unsafe.linked.length > 0 ? " and " : ""}`
-            + `${unsafe.linked.length > 0 ? `worktree.link or worktree.copy paths (${unsafe.linked.slice(0, 10).join(", ")})` : ""}; `
+          `Branch '${job.branch}' ${problems.join(" and ")}; `
             + "nothing was merged. Remove them from the branch with followUp, or merge by hand if they are intended.",
         );
       }
