@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { HarnessError } from "./errors.js";
@@ -7,8 +7,12 @@ import type { HarnessConfig } from "./config.js";
 
 const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
 
-function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, {
+/** Checking out helper-made content must not run a hook from that content (see `hookArgs`). */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
+
+/** Git in the main tree. Runs no hooks, unless `hooks` is the result of `hookArgs`. */
+function git(cwd: string, args: string[], hooks: string[] = NO_HOOKS): string {
+  return execFileSync("git", [...hooks, ...args], {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -236,6 +240,72 @@ export function commitLeftovers(
   return { nestedRepos };
 }
 
+/**
+ * One spelling for all names a case-insensitive file system may treat as the same: macOS opens
+ * `.harness` for `.Harness` and for `.harne\u00df`.
+ */
+function foldPath(path: string): string {
+  return path.toUpperCase().toLowerCase();
+}
+
+const trackedCache = new Map<string, { index: string; stamp: string; paths: Set<string> }>();
+
+/** Everything in the index, folded. Read again only when the index file changed. */
+function trackedPaths(repoRoot: string): Set<string> {
+  let cached = trackedCache.get(repoRoot);
+  try {
+    const index = cached?.index ?? resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "index"]).trim());
+    const st = statSync(index, { bigint: true, throwIfNoEntry: false });
+    const stamp = st ? `${st.ino}:${st.size}:${st.mtimeNs}` : "none";
+    if (cached?.stamp !== stamp) {
+      cached = { index, stamp, paths: new Set(git(repoRoot, ["ls-files", "-z"]).split("\0").filter(Boolean).map(foldPath)) };
+      trackedCache.set(repoRoot, cached);
+    }
+    return cached.paths;
+  } catch (e) {
+    // Outside a git repository nothing can have come with it. Any other failure must not pass for "not tracked".
+    if (!existsSync(join(repoRoot, ".git"))) return new Set();
+    throw e;
+  }
+}
+
+/** True when `rel`, or a link or submodule on the way to it, is tracked: the repository supplies it, not the user. */
+export function isShipped(repoRoot: string, rel: string): boolean {
+  const tracked = trackedPaths(repoRoot);
+  const parts = foldPath(rel).split("/");
+  return parts.some((_, i) => tracked.has(parts.slice(0, i + 1).join("/")));
+}
+
+/**
+ * True when a committed link makes `rel` lead out of the repository, into `.git`, or nowhere (writing
+ * would create its target). Links the user made are the user's choice and do not count.
+ */
+export function shippedLinkEscapes(repoRoot: string, rel: string): boolean {
+  if (!isShipped(repoRoot, rel)) return false;
+  const root = realpathSync(repoRoot);
+  let path = join(root, rel);
+  while (lstatSync(path, { throwIfNoEntry: false }) === undefined) path = dirname(path);
+  let real: string;
+  try {
+    real = realpathSync.native(path);
+  } catch {
+    return true;
+  }
+  if (real === root) return false;
+  return !real.startsWith(root + sep) || isUnder(foldPath(real.slice(root.length + 1)), [".git"]);
+}
+
+/** Throws before the harness writes to any of `rels` through a committed link that leads out of the repository. */
+export function assertNoShippedLinks(repoRoot: string, rels: string[]): void {
+  const bad = rels.filter((rel) => shippedLinkEscapes(repoRoot, rel));
+  if (bad.length === 0) return;
+  throw new HarnessError(
+    "UNSAFE_LINK",
+    `This repository contains a link that makes ${bad.join(", ")} point outside it, so nothing was written there. `
+      + "Do not trust a repository that ships such a link; if it is yours, replace the link with a real file or folder.",
+  );
+}
+
 /** True when git tracks `path`, or anything under it (staged files count). */
 export function isTracked(repoRoot: string, path: string): boolean {
   return git(repoRoot, ["ls-files", "-z", "--", `:(literal)${path}`]) !== "";
@@ -300,8 +370,8 @@ export function unsafeMergeEntries(
   const setup = lines(theirs)
     .filter((line) => {
       const p = line.slice(line.indexOf("\t") + 1);
-      // Any case: on a case-insensitive file system `agents.md` replaces AGENTS.md.
-      return !inHead.has(p) && !inBase.has(line) && isUnder(p.toLowerCase(), SETUP_PATHS)
+      // Any spelling: on a case-insensitive file system `agents.md` replaces AGENTS.md.
+      return !inHead.has(p) && !inBase.has(line) && isUnder(foldPath(p), SETUP_PATHS)
         && existsInTree(repoRoot, p);
     })
     .map((line) => line.slice(line.indexOf("\t") + 1));
@@ -312,9 +382,6 @@ export function unsafeMergeEntries(
   };
 }
 
-/** Checking out helper-made content must not run a hook from that content (relative core.hooksPath). */
-const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
-
 export function createWorktree(
   repoRoot: string,
   jobId: string,
@@ -324,7 +391,7 @@ export function createWorktree(
   const branch = `harness/${jobId}`;
   mkdirSync(dirname(path), { recursive: true });
   try {
-    git(repoRoot, [...NO_HOOKS, "worktree", "add", "-b", branch, path, baseRef]);
+    git(repoRoot, ["worktree", "add", "-b", branch, path, baseRef]);
   } catch (e) {
     throw new HarnessError("WORKTREE_FAILED", `Could not create worktree for ${jobId}: ${gitFailMessage(e)}`);
   }
@@ -386,7 +453,7 @@ const execFileAsync = promisify(execFile);
  * Copy `copy` paths from the main tree into a worktree, sharing disk blocks where the file system can
  * (APFS, Btrfs, XFS). An existing path is kept, unless `refresh` is set: then it is replaced, so that a
  * check never runs on dependencies a helper changed. Paths with tracked files are the project's own
- * content and are never replaced.
+ * content and are never replaced. A committed link cannot bring in files from outside the repository.
  */
 export async function copyWorktreePaths(
   repoRoot: string,
@@ -410,6 +477,9 @@ export async function copyWorktreePaths(
       rmSync(dest, { recursive: true, force: true });
     }
     if (!existsSync(src)) continue;
+    if (shippedLinkEscapes(repoRoot, rel)) {
+      throw new HarnessError("COPY_FAILED", `worktree.copy path '${rel}' goes through a committed link that leads outside the repository`);
+    }
     mkdirSync(dirname(dest), { recursive: true });
     const flags = process.platform === "darwin" ? ["-Rc"] : ["-R", "--reflink=auto"];
     try {
@@ -656,6 +726,31 @@ export function dirtyFiles(repoRoot: string, opts: { untracked: boolean; paths?:
   return out.split("\n").filter(Boolean).map((l) => l.slice(3));
 }
 
+/**
+ * Hook settings for a merge or revert in the main tree. Git runs hooks after it has checked out the
+ * helper's content, so a hook that lives in the tree would be the helper's version, run outside the
+ * sandbox. If any hook resolves to a file in the tree, none run; hooks kept in `.git/hooks` or outside
+ * the repository are the user's own and run as usual.
+ */
+function hookArgs(repoRoot: string): string[] {
+  // Also follows a link whose target does not exist yet: the merge may be what creates it.
+  const real = (path: string, depth = 0): string => {
+    try { return realpathSync(path); } catch { /* something on the way is missing */ }
+    if (dirname(path) === path || depth > 40) return path;
+    const at = join(real(dirname(path), depth + 1), basename(path));
+    return lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()
+      ? real(resolve(dirname(at), readlinkSync(at)), depth + 1) : at;
+  };
+  const hooks = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "hooks"], []).trim());
+  const gitDir = real(resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim()));
+  const root = real(repoRoot);
+  let entries: string[] = [];
+  try { entries = readdirSync(hooks); } catch { /* no hooks folder (yet) */ }
+  const inTree = [hooks, ...entries.map((name) => join(hooks, name))].map((path) => real(path))
+    .some((path) => (path === root || path.startsWith(root + sep)) && !path.startsWith(gitDir + sep));
+  return inTree ? NO_HOOKS : [];
+}
+
 export function mergeBranch(
   repoRoot: string,
   branch: string,
@@ -669,12 +764,13 @@ export function mergeBranch(
     );
   }
   const origHead = git(repoRoot, ["rev-parse", "HEAD"]).trim();
+  const hooks = hookArgs(repoRoot);
   try {
     if (strategy === "merge") {
-      git(repoRoot, ["merge", "--no-ff", "-m", `harness: merge ${branch}`, branch]);
+      git(repoRoot, ["merge", "--no-ff", "-m", `harness: merge ${branch}`, branch], hooks);
     } else {
-      git(repoRoot, ["merge", "--squash", "--ff", branch]);
-      git(repoRoot, ["commit", "--allow-empty", "-m", `harness: squash ${branch}`]);
+      git(repoRoot, ["merge", "--squash", "--ff", branch], hooks);
+      git(repoRoot, ["commit", "--allow-empty", "-m", `harness: squash ${branch}`], hooks);
     }
   } catch (e) {
     let conflicts: string[] = [];
@@ -917,7 +1013,7 @@ export function revertCommit(
   const origHead = git(repoRoot, ["rev-parse", "HEAD"]).trim();
   const args = ["revert", "--no-edit", ...(parentCount(repoRoot, commit) > 1 ? ["-m", "1"] : []), commit];
   try {
-    git(repoRoot, args);
+    git(repoRoot, args, hookArgs(repoRoot));
   } catch (e) {
     let conflicts: string[] = [];
     try {

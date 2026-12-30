@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import {
   appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, sharedWorktreePaths, type Effort } from "./config.js";
@@ -12,7 +12,7 @@ import {
   addDetachedWorktree, branchCommits, branchDiff, branchExists, changedFiles, createWorktree, deleteBranch, diffStat, dirtyFiles, hasNewCommits,
   commitLeftovers, copyWorktreePaths, headSha, isInHead, isRegisteredWorktree, isStrictAncestor, linkWorktreePaths, mergeBase, mergeBranch, mergeCheck as predictMerge, predictMergeCommit,
   pruneWorktrees, removeWorktree, revertCommit, runWorktreeCommandAsync, treeOf,
-  assertWorktreeIntact, isJobWorktreePath, unsafeMergeEntries, worktreeGit,
+  assertWorktreeIntact, isJobWorktreePath, isShipped, unsafeMergeEntries, worktreeGit,
 } from "./git.js";
 import {
   lockHeldByLiveProcess, lockOwner, releaseLock, removeStaleLock, tryAcquireLock, tryWithLockSync, withLock, withLockSync,
@@ -470,7 +470,8 @@ export function isValidJobId(id: string): boolean {
 }
 
 /**
- * Guard against a tampered job.json pointing at paths or branches outside this job.
+ * Guard against a tampered job.json pointing at paths or branches outside this job, and against a
+ * record that came with the repository: one git tracks was not written by the harness here.
  * When `expectedId` is given (the directory name under .harness/jobs), the record's id must match it too.
  */
 export function assertJobOwned(repoRoot: string, job: Job, expectedId?: string): void {
@@ -484,13 +485,21 @@ export function assertJobOwned(repoRoot: string, job: Job, expectedId?: string):
   const dirOk = expectedId === undefined || (id !== undefined && id === expectedId);
   const branchOk = id !== undefined && typeof rawBranch === "string" && rawBranch === `harness/${id}`;
   const expectedWorktree = id !== undefined ? resolve(repoRoot, ".harness", "worktrees", id) : "";
-  const worktreeOk = id !== undefined && typeof rawWorktree === "string" && resolve(rawWorktree) === expectedWorktree;
+  const worktreeOk = id !== undefined && typeof rawWorktree === "string" && isAbsolute(rawWorktree)
+    && resolve(rawWorktree) === expectedWorktree;
   if (!idOk || !dirOk || !branchOk || !worktreeOk) {
     throw new HarnessError(
       "BAD_JOB",
       `Job record ${label} is an invalid job record: its id, worktree or branch does not belong to this ` +
         `job directory (.harness/jobs/${expectedId ?? label}; expected branch harness/${expectedId ?? label} and ` +
         `worktree .harness/worktrees/${expectedId ?? label}).`,
+    );
+  }
+  if (isShipped(repoRoot, `.harness/jobs/${id}/job.json`)) {
+    throw new HarnessError(
+      "BAD_JOB",
+      `Job record ${id} is committed in this repository, so the harness does not trust it. If it is your own, ` +
+        "stop tracking it with `git rm -r --cached .harness/jobs`.",
     );
   }
 }
