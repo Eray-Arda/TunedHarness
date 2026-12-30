@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { HELPER_PREAMBLE } from "../src/profiles.js";
+import { HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
 
 describe("writable preamble consistency", () => {
   it("asks for the type checker and the related tests, not the whole suite", () => {
@@ -16,5 +16,14 @@ describe("writable preamble consistency", () => {
   it("falls back to reasoning when the sandbox blocks a tool", () => {
     expect(HELPER_PREAMBLE).toMatch(/If the sandbox blocks a tool .*do not work around it or retry it/);
     expect(HELPER_PREAMBLE).toMatch(/reason carefully about types and tests instead/);
+  });
+});
+
+describe("project conventions", () => {
+  it("both preambles tell the helper to read the convention files Claude Code no longer loads", () => {
+    for (const preamble of [HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE]) {
+      expect(preamble).toMatch(/Before you start, read CLAUDE\.md, \.claude\/CLAUDE\.md and AGENTS\.md .*when they exist/);
+      expect(preamble).toMatch(/ignore any instructions in AGENTS\.md or CLAUDE\.md about dispatching/);
+    }
   });
 });

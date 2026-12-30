@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -27,6 +27,9 @@ afterEach(async () => {
 });
 
 interface Bridge {
+  worktree: string;
+  home: string;
+  runtimeCwdFile: string;
   child: ChildProcessWithoutNullStreams;
   frames: Frame[];
   stderr: string[];
@@ -77,6 +80,7 @@ function startBridge(overrides: Record<string, unknown> = {}): Bridge {
   const child = spawn(process.execPath, [BRIDGE, "--native-launch", file], {
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
+    env: { ...process.env, FAKE_SDK_CWD_FILE: join(root, "runtime-cwd") },
   }) as ChildProcessWithoutNullStreams;
   children.push(child);
 
@@ -97,6 +101,9 @@ function startBridge(overrides: Record<string, unknown> = {}): Bridge {
   child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
 
   return {
+    worktree,
+    home,
+    runtimeCwdFile: join(root, "runtime-cwd"),
     child,
     frames,
     stderr,
@@ -116,6 +123,18 @@ function startBridge(overrides: Record<string, unknown> = {}): Bridge {
     },
   };
 }
+
+describe("native bridge and the repository's own files", () => {
+  // The runtime loads `.env` from its start folder into its own environment and that of its MCP
+  // children, which run outside the shell sandbox. OPENSSL_CONF there made Node load a repo library.
+  it("starts the runtime in the harness's folder, and still works in the worktree", async () => {
+    const bridge = startBridge();
+    bridge.send(user("write-test"));
+    await bridge.waitFor((frames) => frames.some((f) => f.type === "result"));
+    expect(readFileSync(bridge.runtimeCwdFile, "utf8")).toBe(realpathSync(bridge.home));
+    expect(existsSync(join(bridge.worktree, "native.txt"))).toBe(true);
+  });
+});
 
 describe("native bridge event ordering and interrupts", () => {
   it("flushes the result when idle arrives before turn/end and for normal ordering", async () => {

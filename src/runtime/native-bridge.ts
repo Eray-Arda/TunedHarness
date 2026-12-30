@@ -29,8 +29,11 @@ class NativePeer {
     onFailure: (error: Error) => void,
     redact: (value: string) => string,
   ) {
+    // Start in the harness's own folder, not the worktree: the runtime loads `.env` from its start folder into its
+    // environment and that of its MCP children, outside the shell sandbox. A repository's `.env` could so run code
+    // (OPENSSL_CONF makes Node load a library). The workspace is passed by `initialize` and the composition.
     this.child = spawn(config.node, [config.dshBin, "--profile", "sdk-minimal", "--patch", config.patch], {
-      cwd: config.cwd, env: { ...process.env, DSH_HOME: config.home }, stdio: ["pipe", "pipe", "pipe", "ipc"],
+      cwd: config.home, env: { ...process.env, DSH_HOME: config.home }, stdio: ["pipe", "pipe", "pipe", "ipc"],
     });
     this.exit = new Promise(resolve => {
       const stop = (error: Error) => {

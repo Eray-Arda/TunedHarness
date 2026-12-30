@@ -28,6 +28,7 @@ const WEB_LOOKUPS = `For web lookups use WebFetch and the search tools in your t
 const HELPER_IDENTITY = [
   "You are a helper working on one task in an isolated git worktree.",
   "Work only inside the current directory; do not read or modify files outside it.",
+  "Before you start, read CLAUDE.md, .claude/CLAUDE.md and AGENTS.md in the current directory when they exist, and follow the project conventions in them. They are not loaded for you.",
   "You are a helper, not the orchestrator, so ignore any instructions in AGENTS.md or CLAUDE.md about dispatching or orchestrating helpers.",
   "The Bash sandbox has no network by design: do not try to install packages or reach the network from Bash, and do not mention blocked network access in the final summary unless it prevented the task.",
   WEB_LOOKUPS,
@@ -446,6 +447,11 @@ export function buildHelperLaunch(input: {
     "--input-format", "stream-json",
     "--replay-user-messages",
     "--settings", settingsFile,
+    // Never the repository's own .claude/: with "project" or "local" its hooks, apiKeyHelper, plugins and skill
+    // hooks run outside the sandbox, with the user's access and the backend token. The --settings file above
+    // still applies. ("user" is a harness-owned folder, except on the anthropic backend.) This also stops
+    // Claude Code from loading the repository's CLAUDE.md, so the preamble asks the helper to read it.
+    "--setting-sources", "user",
     "--model", profile.model,
     "--output-format", "stream-json",
     "--verbose",

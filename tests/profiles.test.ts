@@ -107,8 +107,8 @@ describe("buildHelperLaunch", () => {
     expect(l.args.slice(0, 4)).toEqual(["-p", "--input-format", "stream-json", "--replay-user-messages"]);
     expect(l.prompt.startsWith(HELPER_PREAMBLE)).toBe(true);
     const settingsFile = settingsOf(l).file;
-    expect(l.args.slice(4, 13)).toEqual([
-      "--settings", settingsFile, "--model", "glm-5.3",
+    expect(l.args.slice(4, 15)).toEqual([
+      "--settings", settingsFile, "--setting-sources", "user", "--model", "glm-5.3",
       "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
     ]);
     expect(l.args).not.toContain(l.prompt);
@@ -382,6 +382,32 @@ describe("buildHelperLaunch", () => {
     const i = l.args.indexOf("--resume");
     expect(i).toBeGreaterThan(-1);
     expect(l.args[i + 1]).toBe("sess-123");
+  });
+
+  describe("takes no settings from the repository it works on", () => {
+    const backends: [string, any, Record<string, string>][] = [
+      ["opencode-go", goProfile, { OPENCODE_API_KEY: "k" }],
+      ["custom", { backend: "custom", model: "m", baseUrl: "http://x", tokenEnv: "MY_TOK" }, { MY_TOK: "t" }],
+      ["custom without a key", { backend: "custom", model: "m", baseUrl: "http://x" }, {}],
+      ["anthropic", { backend: "anthropic", model: "sonnet" }, {}],
+    ];
+    for (const [name, profile, env] of backends) {
+      for (const [kind, extra] of [
+        ["fresh", {}], ["resumed", { resumeSessionId: "sess-123" }], ["read-only", { readOnly: true }],
+      ] as const) {
+        it(`${name}, ${kind}: loads user settings only, and still the harness's own file`, () => {
+          const l = build(profile, env, "do it", "p1", extra);
+          const at = l.args.flatMap((a, i) => (a.startsWith("--setting-sources") ? [i] : []));
+          expect(at).toHaveLength(1);
+          expect(l.args[at[0]]).toBe("--setting-sources");
+          expect(l.args[at[0] + 1]).toBe("user");
+          const { json } = settingsOf(l);
+          expect(json.hooks.PreToolUse[0].hooks[0].command).toMatch(/confine\.js"$/);
+          expect(json.disableAllHooks).toBeUndefined();
+          expect(json.sandbox.enabled).toBe(true);
+        });
+      }
+    }
   });
 
   it("no resumeSessionId -> no --resume", () => {
