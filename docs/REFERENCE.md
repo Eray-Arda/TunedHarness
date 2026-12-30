@@ -469,6 +469,9 @@ The harness itself runs git in the worktree outside the sandbox, so it does not 
 
 Limits you should know:
 
+- The `.harness/config.yaml` of a repository you do not trust must be read before you run the harness there. `helper.mcpServers`, `worktree.setup`, `worktree.teardown` and `notify.command` run commands with your user's privileges, outside the sandbox. An MCP server can be handed keys: see [SECURITY.md](../SECURITY.md#before-you-run-it-in-a-repository-you-do-not-trust) for what each command can see and what else to check.
+- `worktree.teardown` and helper MCP servers run in a worktree the helper can write to. Do not let them run files from it.
+- The harness trusts the job records in `.harness/jobs`. Delete that folder if it came with the repository.
 - The hook is POSIX-oriented (path resolution assumes POSIX paths) and checks paths at call time, so there is a theoretical TOCTOU window (for example a symlink swapped between check and write).
 - The sandbox allows writes to temp dirs by design, and Claude Code documents sandboxing as not a hard security boundary. This stops an accidental or confused helper, not a determined attacker. The API token is in the helper's process environment (it must be, to authenticate), but it is hidden from the helper's shell commands by the sandbox credential deny list.
 - Worktrees share the main repo's `.git` directory. Hooks, config and `info/exclude` are denied writes, but a helper can still write git objects/refs (needed to commit) and other `.git` files; v1 trusts helpers with that, so review diffs and do not run helpers on repos where that matters.

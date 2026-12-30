@@ -111,7 +111,7 @@ verify:
 
 ## Security
 
-Helpers run without permission prompts, so they are confined instead: file tools are limited to the worktree, shell commands run in an OS sandbox with no network by default, and Claude Code helpers have credentials hidden from their shell commands. The experimental native runtime [does not give that last guarantee on macOS](docs/NATIVE_RUNTIME.md#current-limits). This is built to stop mistakes, **not a determined attacker**. Your code is sent to whichever model provider you configure. Read [what confines helpers and the known limits](docs/REFERENCE.md#how-helpers-run-and-what-confines-them) before using it on a sensitive repo, and report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+Helpers run without permission prompts, so they are confined instead: file tools are limited to the worktree, shell commands run in an OS sandbox with no network by default, and Claude Code helpers have credentials hidden from their shell commands. The experimental native runtime [does not give that last guarantee on macOS](docs/NATIVE_RUNTIME.md#current-limits). This is built to stop mistakes, **not a determined attacker**. Some commands in `.harness/config.yaml`, including helper MCP servers, run outside the sandbox with your privileges and can get at your keys, so [read that file first](SECURITY.md#before-you-run-it-in-a-repository-you-do-not-trust) in a repo you do not trust. Your code is sent to whichever model provider you configure. Read [what confines helpers and the known limits](docs/REFERENCE.md#how-helpers-run-and-what-confines-them) before using it on a sensitive repo, and report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
