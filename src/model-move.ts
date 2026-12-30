@@ -18,8 +18,8 @@ import { destinationOf, modelKeySource, saveModelKey } from "./model-keys.js";
 import { modelsFile } from "./shared-models.js";
 
 /**
- * Moving a repo's models into the shared model file `$HARNESS_HOME/models.yaml`. No user interface: `planMove` describes
- * what a move would do, `applyMove` performs it and returns report lines.
+ * Moving a repo's models into the shared model file `$HARNESS_HOME/models.yaml`. No user interface:
+ * `planMove` describes what a move would do, `applyMove` performs it and returns report lines.
  *
  * Every repo model is classified against the shared models: a name the shared file does not have
  * is "move"d (copied there with its comments and removed from the repo), an identical one — or a

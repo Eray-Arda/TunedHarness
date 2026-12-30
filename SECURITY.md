@@ -17,7 +17,7 @@ Read its `.harness/config.yaml` first. These keys run commands with your user's 
 | `worktree.teardown` | before a worktree is removed: on merge, `harness clean` and automatic cleanup (`worktree.retainDays`) | gets the harness's whole environment |
 | `notify.command` | when a job is done, failed or stalled | key variables are removed, but it can read your files |
 
-An MCP server can be handed keys. Listing a variable name in its `env` gives it that variable, or the key saved under that name in `$HARNESS_HOME/secrets.env`. Do not count on `env` to hide the rest: a Claude Code helper passes its own environment to the server, including the model key. As an unsandboxed program it can also read your saved key files.
+An MCP server can be handed keys. Listing a variable name in its `env` gives it that variable, or the key saved under that name in `$HARNESS_HOME/secrets.env`. So a config can hand any variable you have set to a command it chooses. Other variables are limited to [a fixed list](docs/REFERENCE.md#variables-a-helper-inherits) and the model key is blanked, but do not count on that to stop a hostile server: as an unsandboxed program it can read your saved key files and other processes.
 
 `verify.command` comes from the same file. It runs in a sandbox with key variables removed, but it sees the rest of your environment.
 
@@ -36,6 +36,7 @@ Useful reports include:
 - shell network access that the config does not allow
 - a repository's contents running code on your machine outside the sandbox, other than through the config keys above
 - a Claude Code helper loading the repository's own Claude settings (`.claude/settings.json` or `settings.local.json`), for example running a hook committed there
+- a variable outside [the helper's fixed list](docs/REFERENCE.md#variables-a-helper-inherits) reaching a helper, unless you or the config's MCP servers named it
 - an environment variable being used as a model key for a server you did not choose. It may go only to OpenCode Go (`OPENCODE_API_KEY`), DeepSeek (`DEEPSEEK_API_KEY`), or a model in your own `$HARNESS_HOME/models.yaml` with the same variable and address
 
 ## Known limits

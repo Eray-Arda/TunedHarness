@@ -68,7 +68,7 @@ git commit -m "Set up TunedHarness"
 
 In `harness settings`, press `a` in the Models tab. Choose a preset (OpenCode Go, Claude, DeepSeek) or a custom server, enter the key, choose a model from the server's list, test it and tick the roles that should use it. Nothing is written until the final summary confirms it.
 
-Models and keys are shared by every repo. A new model is saved once in `$HARNESS_HOME/models.yaml` and its key in `$HARNESS_HOME/model-keys.json`. A saved key is used only for the server address it was entered for, wins over the environment, and is never shown. A repo can still override a model by name in its own `.harness/config.yaml`.
+Models and keys are shared by every repo. A new model is saved once in `$HARNESS_HOME/models.yaml` and its key in `$HARNESS_HOME/model-keys.json`. A saved key is used only for the server address it was entered for, wins over the environment, and is never shown. A key that is only in an environment variable [works for OpenCode Go, DeepSeek and your shared models](docs/REFERENCE.md#environment-variables-as-keys), so a repo's config cannot send it elsewhere. A repo can still override a model by name in its own `.harness/config.yaml`.
 
 If you prefer files, keep `profiles` in `.harness/config.yaml` and export `OPENCODE_API_KEY` in your shell profile. See the [config reference](docs/REFERENCE.md#config-reference-harnessconfigyaml) for the YAML keys and the [settings screen](docs/REFERENCE.md#settings-screen) for the terminal screen.
 

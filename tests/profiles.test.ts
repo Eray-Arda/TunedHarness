@@ -403,6 +403,7 @@ describe("buildHelperLaunch", () => {
         ["fresh", {}], ["resumed", { resumeSessionId: "sess-123" }], ["read-only", { readOnly: true }],
       ] as const) {
         it(`${name}, ${kind}: loads user settings only, and still the harness's own file`, () => {
+          if (profile.tokenEnv) shareModel(profile.baseUrl, profile.tokenEnv);
           const l = build(profile, env, "do it", "p1", extra);
           const at = l.args.flatMap((a, i) => (a.startsWith("--setting-sources") ? [i] : []));
           expect(at).toHaveLength(1);
