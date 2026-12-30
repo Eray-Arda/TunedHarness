@@ -46,14 +46,13 @@ flowchart LR
 
 ## Quick start
 
-Install from a checkout:
+Install:
 
 ```sh
-git clone https://github.com/Eray-Arda/TunedHarness.git
-cd TunedHarness
-npm install
-npm run install:copy
+npm install -g tuned-harness
 ```
+
+To install from source instead, see [Install](docs/REFERENCE.md#install).
 
 Set up a project (it needs at least one commit):
 

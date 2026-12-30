@@ -223,7 +223,7 @@ export async function initCmd(cwd: string, out: Out = console.log): Promise<void
   });
 
   out(`Initialised TunedHarness in ${root} (mode: ${mode}).`);
-  out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; run \`npm run install:copy\` in the TunedHarness checkout so it is on PATH" : ""}).`);
+  out(`Claude Code: registered in .mcp.json (command '${claudeCommand}'${claudeCommand === "harness-mcp" ? "; if your host cannot find it, run \`npm install -g tuned-harness\`" : ""}).`);
   out("Codex: registered in .codex/config.toml. Codex loads project config only for trusted projects: trust this project when Codex prompts, or add it under [projects.\"<path>\"] trust_level = \"trusted\" in ~/.codex/config.toml. For headless/throwaway use a temp CODEX_HOME rather than `codex --trust`, which writes your global config.");
   if (ignored.length > 0) out(`Added to .gitignore: ${ignored.join(", ")}`);
   out("The setup is local to this checkout: teammates, other clones and other git worktrees run `harness init` themselves. To share a file instead, remove its .gitignore entry and commit it.");

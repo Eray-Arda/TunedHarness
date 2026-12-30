@@ -16,6 +16,8 @@ The tests use fake helpers, so they need no API key and make no model calls. The
 npx vitest run tests/git.test.ts
 ```
 
+To use your checkout as your own `harness`, run `npm run install:copy`.
+
 `npm run smoke` runs one real helper. It needs `OPENCODE_API_KEY` and uses a small amount of quota.
 
 ## Where things are

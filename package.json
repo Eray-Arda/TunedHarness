@@ -18,7 +18,6 @@
     "git-worktree",
     "orchestration"
   ],
-  "private": true,
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -34,6 +33,7 @@
   "scripts": {
     "build": "tsc",
     "postbuild": "chmod +x dist/cli.js dist/mcp.js dist/mcp-cache.js dist/runner.js dist/wake-hook.js dist/hooks/confine.js 2>/dev/null || true",
+    "prepack": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && npm run build",
     "test": "vitest run",
     "smoke": "npm run build && node scripts/smoke.mjs",
     "install:copy": "node scripts/install-copy.mjs"

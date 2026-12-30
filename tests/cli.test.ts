@@ -111,7 +111,7 @@ describe("init", () => {
     expect(settings.env).toBeUndefined();
     expect(settings.permissions.allow).not.toContain("mcp__harness__merge");
     expect(text()).toMatch(/trusted/i);
-    expect(text()).toContain("install:copy");
+    expect(text()).toContain("npm install -g tuned-harness");
   });
 
   it("works from a subdirectory and reports non-git dirs clearly", async () => {
