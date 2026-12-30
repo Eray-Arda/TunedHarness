@@ -40,9 +40,9 @@ import {
 } from "./model-move-view.js";
 
 /**
- * The Models tab (Task 10 of docs/superpowers/plans/2026-12-29-harness-settings.md): the list of
+ * The Models tab: the list of
  * models with their key states and sources, the edit form (`src/settings/model-form.ts`), the test
- * screen and the delete question. The state is a union of screens so the add wizard (`a`, Task 11)
+ * screen and the delete question. The state is a union of screens so the add wizard (`a`)
  * and the move offer (`m`) can join it later; the selection is by name and survives `refresh`.
  * A submitted form goes to the list and stays as a draft: `failed()` restores it when an effect
  * fails, and the next key on another screen drops it.

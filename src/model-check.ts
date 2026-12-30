@@ -7,8 +7,7 @@ import { safeText } from "./watch-format.js";
 import { truncate } from "./text.js";
 
 /**
- * List a server's models and test one model with a single small streamed request (Task 9 of
- * docs/superpowers/plans/2026-12-29-harness-settings.md).
+ * List a server's models and test one model with a single small streamed request.
  *
  * Addresses:
  * - custom: lists at `{root}/v1/models`; tests at `{root}/v1/messages` on the claude-code runtime

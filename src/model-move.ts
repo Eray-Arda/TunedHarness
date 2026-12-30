@@ -18,8 +18,7 @@ import { destinationOf, modelKeySource, saveModelKey } from "./model-keys.js";
 import { modelsFile } from "./shared-models.js";
 
 /**
- * Moving a repo's models into the shared model file `$HARNESS_HOME/models.yaml` (Task 13 of
- * docs/superpowers/plans/2026-12-29-harness-settings.md). No user interface: `planMove` describes
+ * Moving a repo's models into the shared model file `$HARNESS_HOME/models.yaml`. No user interface: `planMove` describes
  * what a move would do, `applyMove` performs it and returns report lines.
  *
  * Every repo model is classified against the shared models: a name the shared file does not have

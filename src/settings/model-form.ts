@@ -26,7 +26,7 @@ import type { Key } from "../watch-state.js";
 import type { Effect, ModelRow, SettingsData } from "./types.js";
 
 /**
- * The model edit form (Task 10 of docs/superpowers/plans/2026-12-29-harness-settings.md): the
+ * The model edit form: the
  * fields a profile has that a person edits, their in-memory validation with the profile schema,
  * and `toEdits`, which turns the typed values into the changed config keys with `expect` values.
  * The form is a plain state the Models tab holds while its `form` screen is open; a submitted

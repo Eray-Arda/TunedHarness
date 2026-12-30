@@ -1,8 +1,7 @@
 import type { Backend, Runtime } from "./config.js";
 
 /**
- * Presets and pure helpers for the add-model wizard (Task 11 of
- * docs/superpowers/plans/2026-12-29-harness-settings.md). `suggestKeyName` is not a copy of the
+ * Presets and pure helpers for the add-model wizard. `suggestKeyName` is not a copy of the
  * edit form's name generator: it is the very same `generateKeyName` function, re-exported.
  */
 

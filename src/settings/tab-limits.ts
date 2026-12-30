@@ -6,8 +6,7 @@ import { checkReduce, checkView, editText, textLine, type TextField } from "./fi
 import type { ConfigEdit, Effect, Mode, SettingsData, Tab } from "./types.js";
 
 /**
- * The Limits tab: one grouped table of the repo config's scalar keys (Task 8 of
- * docs/superpowers/plans/2026-12-29-harness-settings.md). Enter edits a row in place; an emptied
+ * The Limits tab: one grouped table of the repo config's scalar keys. Enter edits a row in place; an emptied
  * field returns to its default (deletes the key); a mode switch asks first. Every edit emits one
  * `edit` effect against the repo config with the value the user was looking at as `expect`.
  */

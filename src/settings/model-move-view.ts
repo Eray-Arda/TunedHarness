@@ -4,8 +4,7 @@ import type { Key } from "../watch-state.js";
 import type { AsyncResult, Effect, MovePlan, SettingsData } from "./types.js";
 
 /**
- * The "move this repo's models to shared" screen (Task 13 of
- * docs/superpowers/plans/2026-12-29-harness-settings.md): pure state, reducer, view and hints for
+ * The "move this repo's models to shared" screen: pure state, reducer, view and hints for
  * the Models tab's `m` offer. `loading` awaits the plan; `plan` lists every repo model's fate and
  * the options (both unticked) and asks `Move these models?`; `report` shows the lines `applyMove`
  * returned. Nothing is written until `y` on the plan screen, and `y` passes the shown plan as

@@ -34,7 +34,7 @@ import type {
 } from "./types.js";
 
 /**
- * The add-model wizard (Task 11 of docs/superpowers/plans/2026-12-29-harness-settings.md): pure
+ * The add-model wizard: pure
  * state, reducer, view and hints for the guided flow behind `a` on the Models tab. One question per
  * screen; nothing is written until the summary is confirmed. The typed key lives in this state
  * only until submit, is never rendered (masked input shows bullets), and is cleared by

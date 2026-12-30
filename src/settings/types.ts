@@ -10,8 +10,7 @@ import type { Line } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
 
 /**
- * The contract every settings tab uses (Task 6 of
- * docs/superpowers/plans/2026-12-29-harness-settings.md). A tab is a pure reducer plus a pure
+ * The contract every settings tab uses. A tab is a pure reducer plus a pure
  * view; one IO shell (`app.ts`) runs their effects against the core.
  */
 
@@ -97,7 +96,7 @@ export type AsyncResult =
   | { type: "probe"; name: string; result: ProbeResult };
 
 /**
- * Moving a repo's models to shared (Task 13). The core defines the shape in `src/model-move.ts`;
+ * Moving a repo's models to shared. The core defines the shape in `src/model-move.ts`;
  * it is re-exported here so Tasks 10-13 import one contract module, with no import cycle.
  */
 export type { MovePlan };
