@@ -10,6 +10,7 @@ import { parseConfig, sharedWorktreePaths } from "../src/config.js";
 import { copyWorktreePaths, createWorktree } from "../src/git.js";
 import { JobManager, readJob } from "../src/jobs.js";
 import { removeTree } from "./remove-tree.js";
+import { sandboxed } from "./sandboxed.js";
 
 const RUNNER = join(resolve(import.meta.dirname, ".."), "dist", "runner.js");
 const dirs: string[] = [];
@@ -144,7 +145,8 @@ describe("copyWorktreePaths", () => {
   });
 });
 
-describe("jobs with worktree.copy", () => {
+// Each job runs its verify command in a sandbox, and macOS cannot nest one: skip only when already inside one.
+describe.skipIf(sandboxed)("jobs with worktree.copy", () => {
   function setup(script: string): { repo: string; mgr: JobManager } {
     const { dir, repo } = initRepo();
     mkdirSync(join(repo, ".harness"));
