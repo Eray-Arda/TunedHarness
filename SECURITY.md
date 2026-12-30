@@ -6,6 +6,27 @@ Please do not open a public issue. Use **Report a vulnerability** on this reposi
 
 This is a small project maintained in spare time, so there is no guaranteed response time. Only the latest commit on `main` gets fixes.
 
+## Before you run it in a repository you do not trust
+
+Read its `.harness/config.yaml` first. These keys run commands with your user's privileges, outside the sandbox:
+
+| Key | Runs | Model and server keys |
+|---|---|---|
+| `helper.mcpServers` | each time a helper that gets the server starts, and when you test the server | see below |
+| `worktree.setup` | before a job's first run | gets the harness's whole environment |
+| `worktree.teardown` | before a worktree is removed: on merge, `harness clean` and automatic cleanup (`worktree.retainDays`) | gets the harness's whole environment |
+| `notify.command` | when a job is done, failed or stalled | key variables are removed, but it can read your files |
+
+An MCP server can be handed keys. Listing a variable name in its `env` gives it that variable, or the key saved under that name in `$HARNESS_HOME/secrets.env`. Do not count on `env` to hide the rest: a Claude Code helper passes its own environment to the server, including the model key. As an unsandboxed program it can also read your saved key files.
+
+`verify.command` comes from the same file. It runs in a sandbox with key variables removed, but it sees the rest of your environment.
+
+Also check:
+
+- `worktree.copy` and `worktree.link`: they bring paths from your checkout to helpers and checks. `worktree.copy` follows symlinks, so a listed path can copy files from outside the repository into a worktree.
+- `.harness/jobs`: delete it if it came with the repository. The harness trusts these job records, and a record in them can start a helper without a `dispatch` from you.
+- `.mcp.json`, `.claude/` and `.codex/config.toml`: your own host session (Claude Code or Codex) reads them under its own trust rules. `harness init` keeps an existing `harness` server entry, so check its command.
+
 ## What counts
 
 Useful reports include:
@@ -13,12 +34,16 @@ Useful reports include:
 - a helper writing outside its worktree, or reading files it should not
 - a credential reaching a helper's shell, a log or a file in the repo
 - shell network access that the config does not allow
-- a repository's contents running code on your machine outside the sandbox
+- a repository's contents running code on your machine outside the sandbox, other than through the config keys above
+- a Claude Code helper loading the repository's own Claude settings (`.claude/settings.json` or `settings.local.json`), for example running a hook committed there
+- an environment variable being used as a model key for a server you did not choose. It may go only to OpenCode Go (`OPENCODE_API_KEY`), DeepSeek (`DEEPSEEK_API_KEY`), or a model in your own `$HARNESS_HOME/models.yaml` with the same variable and address
 
-These limits are known and documented in the [reference](docs/REFERENCE.md#how-helpers-run-and-what-confines-them):
+## Known limits
+
+These are documented in the [reference](docs/REFERENCE.md#how-helpers-run-and-what-confines-them):
 
 - The sandbox is a guard against mistakes, not a hard security boundary.
 - Helpers can write git objects and refs, because worktrees share the main `.git` directory.
-- `worktree.setup`, `worktree.teardown` and `notify.command` from `.harness/config.yaml` run with your user's privileges. Read that file before using the harness in a repo you do not trust.
 - `worktree.teardown` runs outside the sandbox in a worktree the helper has edited. Do not let it call scripts from that worktree.
+- MCP servers start in the helper's worktree, outside the sandbox. On a follow-up that worktree holds the helper's edits, so do not let a server run files from it.
 - The experimental native runtime is weaker on macOS: a helper's shell can read API keys from the environment of your other processes, and a process that detaches itself can outlive the job. See its [current limits](docs/NATIVE_RUNTIME.md#current-limits).
