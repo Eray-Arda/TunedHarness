@@ -1630,11 +1630,43 @@ describe("failure recovery", () => {
       ],
     });
     const refreshed = modelsTab.refresh(submitted, dataWithModel);
+    // refresh() drops the draft once the model is in the reloaded data, not only failed().
+    expect(refreshed.screen.kind).toBe("list");
+    expect(refreshed.wizardDraft).toBeUndefined();
     const failed = modelsTab.failed(refreshed, "roles edit failed", dataWithModel);
     expect(failed.screen.kind).toBe("list");
     expect(selectedName(failed)).toBe("my-model");
     expect(failed.wizardDraft).toBeUndefined();
     expect(JSON.stringify(failed)).not.toContain(secret);
+  });
+
+  it("keeps its recovery for CHANGED: restores the summary when the model was not saved", () => {
+    const data = makeData();
+    const { state: submitted } = submittedWithKey(data);
+    const refreshed = modelsTab.refresh(submitted, data);
+    const failed = modelsTab.failed(refreshed, "changed", data, "CHANGED");
+    expect(failed.screen.kind).toBe("wizard");
+    expect(wizardOf(failed).step).toBe("summary");
+    expect(wizardOf(failed).typedKey).toBeUndefined();
+    expect(JSON.stringify(failed)).not.toContain("FAIL-SECRET");
+  });
+
+  it("keeps its recovery for CHANGED when the model was saved: goes to the list on that model", () => {
+    const data = makeData();
+    const { state: submitted } = submittedWithKey(data);
+    const newRow: ModelRow = {
+      name: "my-model",
+      profile: { backend: "custom", model: "my-model", baseUrl: "http://h:8080" },
+      source: "shared",
+      key: "saved",
+      roles: [],
+    };
+    const dataWithModel = makeData({ models: [QWEN_ROW, newRow] });
+    const refreshed = modelsTab.refresh(submitted, dataWithModel);
+    const failed = modelsTab.failed(refreshed, "changed", dataWithModel, "CHANGED");
+    expect(failed.screen.kind).toBe("list");
+    expect(selectedName(failed)).toBe("my-model");
+    expect(failed.wizardDraft).toBeUndefined();
   });
 });
 
@@ -1643,6 +1675,37 @@ describe("failure recovery", () => {
 // ---------------------------------------------------------------------------
 
 describe("rendering", () => {
+  it("shows the summary error above the rows and ends with a dim '… N more' when rows do not fit", () => {
+    const envKey: KeyRow = {
+      kind: "model",
+      name: "LOCAL_API_KEY",
+      destination: "http://h:8080",
+      usedBy: [],
+      state: "env",
+    };
+    const data = makeData({ keys: [envKey] });
+    const summary = envKeyToSummary(data);
+    // The environment row is gone at the summary: saving is refused and the summary keeps an error.
+    const gone = makeData({ keys: [] });
+    const blocked = modelsTab.reduce(summary, enter, gone).state;
+    expect(blocked.screen.kind).toBe("wizard");
+    expect(wizardOf(blocked).step).toBe("summary");
+    // At a body of 8 rows (the 40x12 screen after header, tab bar and footer), the error shows
+    // above the rows and the rows that do not fit end in a dim "… N more" line.
+    const short = modelsTab.view(blocked, gone, { width: 40, height: 8 });
+    const shortText = short.map((line) => renderLine(line, 40, false)).join("\n");
+    expect(shortText).toContain("The key was not saved");
+    expect(shortText.indexOf("The key was not saved")).toBeLessThan(shortText.indexOf("name"));
+    expect(shortText).toMatch(/… \d+ more/);
+    const lastSpans = short[short.length - 1]!;
+    expect(lastSpans.map((s) => s.text).join("")).toMatch(/^… \d+ more$/);
+    expect(lastSpans.every((s) => s.style === "dim")).toBe(true);
+    // At the full 40x12 height the error is still shown in full above the rows.
+    const fullText = render(blocked, gone, 40, 12);
+    expect(fullText).toContain("The key was not saved");
+    expect(fullText).toContain("name");
+  });
+
   it("never shows the typed key in a view or hint on any step", () => {
     const data = makeData();
     const secret = "SUPER-SECRET-KEY-987654";

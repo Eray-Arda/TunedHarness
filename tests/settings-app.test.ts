@@ -436,25 +436,54 @@ profiles:
     expect(Array.isArray(data.roles)).toBe(true);
   });
 
-  it("loads with a damaged models.yaml: error names the file and the repo tabs are blocked", () => {
+  it("loads with a damaged models.yaml: error names the file and every tab is blocked", () => {
     writeConfig(BASE_CONFIG);
     // A valid shared file first, then damage it: a missing file would mean "no shared models".
     writeFileSync(join(home, "models.yaml"), "profiles:\n  shared-p:\n    backend: anthropic\n    model: m\n");
     writeFileSync(join(home, "models.yaml"), "profiles: [unclosed");
     const data = loadSettingsData({ cwd: repo, env: process.env });
     expect(data.error).toContain("models.yaml");
-    expect(data.config).toBeUndefined(); // the repo tabs are blocked
+    expect(data.config).toBeUndefined(); // every tab is blocked (shell shows the error screen)
+    expect(data.configError).toBe(true);
     expect(data.models.length).toBe(0);
   });
 
-  it("loads with an invalid repo config: error names the file and Models and Keys keep working", () => {
+  it("loads with an invalid repo config: error names the file, config is undefined and every tab is blocked", () => {
     writeConfig("maxParallel: 3\nroles: [unclosed\n");
     const data = loadSettingsData({ cwd: repo, env: process.env });
     expect(data.error).toContain("config.yaml");
     expect(data.config).toBeUndefined();
-    // The shared models still load for the Models and Keys tabs.
+    // Models and Keys no longer stay usable: every tab opens the error screen until it is fixed.
+    expect(data.configError).toBe(true);
+    // The shared models still load in the data (the Models tab is not shown while blocked).
     expect(Array.isArray(data.models)).toBe(true);
     expect(Array.isArray(data.keys)).toBe(true);
+  });
+
+  it("is not an error outside a repo or in a repo without a harness config", () => {
+    // Outside any git repository.
+    const outside = mkdtempSync(join(tmpdir(), "th-outside-"));
+    dirs.push(outside);
+    const outsideData = loadSettingsData({ cwd: outside, env: process.env });
+    expect(outsideData.error).toBeUndefined();
+    expect(outsideData.configError).toBe(false);
+    expect(outsideData.repoRoot).toBeUndefined();
+    // A git repo without .harness/config.yaml.
+    const bare = mkdtempSync(join(tmpdir(), "th-bare-"));
+    dirs.push(bare);
+    git(bare, "init", "-q", "-b", "main");
+    git(bare, "config", "user.name", "T");
+    git(bare, "config", "user.email", "t@example.com");
+    git(bare, "config", "commit.gpgsign", "false");
+    writeFileSync(join(bare, "README.md"), "x\n");
+    git(bare, "add", "README.md");
+    git(bare, "commit", "-q", "-m", "init");
+    const bareData = loadSettingsData({ cwd: bare, env: process.env });
+    expect(bareData.error).toBeUndefined();
+    expect(bareData.configError).toBe(false);
+    expect(bareData.repoRoot).toBeDefined();
+    expect(bareData.repoName).toBeUndefined();
+    expect(bareData.config).toBeUndefined();
   });
 });
 
@@ -890,6 +919,33 @@ describe("concurrent change of an MCP server", () => {
   });
 });
 
+describe("concurrent change of a limits field", () => {
+  it("on CHANGED the Limits form returns to the list with the reloaded value, not the stale form", async () => {
+    writeConfig(BASE_CONFIG);
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "limits", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    input.emitData(K.down); // maxParallel -> time limit
+    input.emitData(K.enter); // open the field (unset, prefilled empty)
+    input.emitData("12");
+    // The file changes on disk while the field is open.
+    writeConfig(`${BASE_CONFIG}helper:\n  timeoutMinutes: 40\n`);
+    input.emitData(K.enter); // submit -> CHANGED
+    await waitFor(() => visible(output.chunks.join("")).includes("changed outside"));
+    const text = visible(output.chunks.join(""));
+    expect(text).toContain("The file was changed outside; nothing was written.");
+    const frameText = visible(output.chunks[output.chunks.length - 1] ?? "");
+    expect(frameText).toContain("40 minutes");
+    expect(frameText).not.toContain("Empty = default"); // the form closed; the list is shown
+    expect(readFileSync(configFile(), "utf8")).toContain("timeoutMinutes: 40");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
+});
+
 describe("a blocked repo tab recovers", () => {
   it("shows the tab as soon as the file is valid: the next key press reloads", async () => {
     writeConfig("maxParallel: 3\nroles: [unclosed\n");
@@ -926,6 +982,68 @@ describe("a blocked repo tab recovers", () => {
     await promise;
     active.pop();
   }, 10000);
+
+  it("blocks Models and Keys for an invalid config and for a bad models.yaml, and recovers with no key press", async () => {
+    // Invalid repo config: the Models tab opens the error screen and ignores its own keys.
+    writeConfig("maxParallel: 3\nroles: [unclosed\n");
+    {
+      const input = new FakeInput();
+      const output = makeOutput();
+      const promise = runSettings({ cwd: repo, tab: "models", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+      active.push({ input, promise });
+      await sleep(20);
+      expect(lastFrame(output)).toContain("Invalid config");
+      expect(lastFrame(output)).toContain("config.yaml");
+      input.emitData("a"); // the add wizard must not open on the error screen
+      await sleep(20);
+      expect(lastFrame(output)).toContain("Invalid config");
+      expect(lastFrame(output)).not.toContain("Choose a model provider");
+      // Fixed in another terminal: the tick reload brings the Models list back without a key press.
+      writeConfig(BASE_CONFIG);
+      await waitFor(() => !lastFrame(output).includes("Invalid config"), 6000);
+      expect(lastFrame(output)).toContain("Claude login");
+      input.emitData(K.ctrlC);
+      await promise;
+      active.pop();
+    }
+    // Invalid models.yaml: the Keys tab is blocked too, and recovers when models.yaml is fixed.
+    writeFileSync(join(home, "models.yaml"), "profiles: [unclosed");
+    {
+      const input = new FakeInput();
+      const output = makeOutput();
+      const promise = runSettings({ cwd: repo, tab: "keys", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+      active.push({ input, promise });
+      await sleep(20);
+      expect(lastFrame(output)).toContain("Invalid config");
+      expect(lastFrame(output)).toContain("models.yaml");
+      input.emitData("k");
+      await sleep(20);
+      expect(lastFrame(output)).toContain("Invalid config");
+      writeFileSync(join(home, "models.yaml"), "profiles:\n  shared-p:\n    backend: anthropic\n    model: m\n");
+      await waitFor(() => !lastFrame(output).includes("Invalid config"), 6000);
+      expect(lastFrame(output)).toContain("No keys yet");
+      input.emitData(K.ctrlC);
+      await promise;
+      active.pop();
+    }
+  }, 20000);
+
+  it("shows the error screen on the Keys tab for an invalid repo config", async () => {
+    writeConfig("maxParallel: 3\nroles: [unclosed\n");
+    const input = new FakeInput();
+    const output = makeOutput();
+    const promise = runSettings({ cwd: repo, tab: "keys", input: input as unknown as NodeJS.ReadStream, output: output.stream });
+    active.push({ input, promise });
+    await sleep(20);
+    expect(lastFrame(output)).toContain("Invalid config");
+    expect(lastFrame(output)).toContain("config.yaml");
+    input.emitData("k"); // no key input opens
+    await sleep(20);
+    expect(lastFrame(output)).toContain("Invalid config");
+    input.emitData(K.ctrlC);
+    await promise;
+    active.pop();
+  });
 
   it("does not poll while nothing is blocked", async () => {
     writeConfig(`${BASE_CONFIG}helper:\n  mcpServers:\n    brave:\n      command: npx\n`);

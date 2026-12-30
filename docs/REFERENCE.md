@@ -82,7 +82,7 @@ harness mcp key unset <NAME>       remove a key from the key store
 
 Inside a form, Tab does nothing and digits are typed as text. The MCP servers tab keeps its own keys, including `q` to quit. Long lists scroll. On a narrow terminal the least important columns are dropped first.
 
-Outside a repo with a harness config, Models and Keys work and the other tabs say to run `harness init`. An invalid config file opens an error screen naming the file and the problem. Nothing is written until the file is fixed.
+Outside a repo with a harness config, Models and Keys work and the other tabs say to run `harness init`. An invalid config file or `models.yaml` opens an error screen on every tab naming the file and the problem. Nothing is written until the file is fixed, and the screen recovers by itself once the file is valid again.
 
 ### Models
 
@@ -104,7 +104,7 @@ The Models tab lists each model from `$HARNESS_HOME/models.yaml` and this repo's
 4. Model: a searchable list fetched from the server, with typing a name always available. If the list cannot be fetched, it says why and goes to typing.
 5. Limits: context and output, prefilled when the server reports them, else blank for the runtime's default.
 6. Name: suggested from the model, checked for uniqueness.
-7. Test, which can be skipped.
+7. Test (optional): `y` runs the test, `s` or `n` skips it.
 8. Roles: tick which of this repo's roles use the new model. None is fine.
 9. Summary, then save. Nothing is written before this step, the key included. New models are shared.
 
@@ -119,9 +119,9 @@ The Models tab lists each model from `$HARNESS_HOME/models.yaml` and this repo's
 - thinking format (custom servers on the deepseek-harness runtime only)
 - Save to: `shared (all repos)`, or `only this repo` to write an override into `.harness/config.yaml`; for a repo model the choice is `this repo`
 
-Below the fields are Save, Test and, for a repo override, Remove the override. Changing the address requires the key to be entered again, because the destination changed. Removing the override makes the shared model apply again. A form with unsaved changes asks `y` to leave or `n` to stay.
+Below the fields are Save, Test and, for a repo override, Remove the override. Changing the address to another destination requires the key to be entered again, because the destination changed: a key typed in the form belongs to the destination it was entered for, so changing to another destination drops it; the same address written differently has the same origin and keeps the key. Removing the override makes the shared model apply again. A form with unsaved changes asks `y` to leave or `n` to stay.
 
-**Testing.** Test sends one small streamed request with one simple tool defined and reports each step: runtime installed or Claude login, reachable, key accepted, model found, stream, tool call, and time to first output. It says the request may cost a fraction of a cent. Timeout is 60 seconds and Esc cancels. For Claude it only checks the login status and sends nothing. For the deepseek-harness runtime it also checks that the runtime is installed and shows the install command when it is not; it never installs it. Enter starts the test; Esc goes back.
+**Testing.** Test sends one small streamed request with one simple tool defined and reports each step: runtime installed or Claude login, reachable, key accepted, model found, stream, tool call, and time to first output. It says the request may cost a fraction of a cent. Timeout is 60 seconds and Esc cancels. For Claude it only checks the login status and sends nothing. For the deepseek-harness runtime it also checks that the runtime is installed and shows the install command when it is not; it never installs it. From the list (`t`) or the edit form's Test row, Enter starts the test; in the add flow the test question uses `y` to test and `s` or `n` to skip. Esc goes back.
 
 **Deleting.** Deleting a model is refused while a role in this repo uses it, naming the roles. For a shared model it warns that other repos may use it. For a repo override, `d` removes the override instead, even if a role uses it, and the shared model applies again. Confirm with `y`; `n` or Esc goes back. The key stays until it is deleted in the Keys tab.
 
@@ -147,11 +147,11 @@ The Keys tab lists every model key and MCP key the configuration in use names, p
 
 Columns are the variable name, kind (`model` or `MCP`), what it is for, and state (`saved`, `from environment`, `missing`, or `not used here` for a saved key nothing names). Keys: up / down select, `k` sets or replaces a value, `d` deletes a saved value after a `y` / `n` confirmation, and `i` saves the current value of a key found only in the environment after a confirmation. In the value input, Enter saves and Esc goes back.
 
-A key value is never shown, not even in part; the input shows bullets only and the typed value leaves the screen state as soon as it is saved. Reserved MCP key names such as `ANTHROPIC_*` and `OPENCODE_API_KEY` cannot be stored in the MCP key store and say so before the input opens. Models that need no key and Claude login models have no row in this tab.
+A key value is never shown, not even in part; the input shows bullets only and the typed value leaves the screen state as soon as it is saved. Reserved MCP key names such as `ANTHROPIC_*` and `OPENCODE_API_KEY` cannot be stored in the MCP key store and say so before the input opens. A model key row whose model has no valid address has no destination: `k` and `i` say `Fix this model's address first.` and open nothing until the address is fixed. Models that need no key and Claude login models have no row in this tab.
 
 ### Limits
 
-The Limits tab groups the repo config's scalar keys. Enter edits a row in place; space toggles a yes / no row. An emptied field deletes the key and returns to its default. Removing `verify.command` or `notify.command` asks first because it removes the whole section; other rows of that section need a command first. A list field takes comma-separated values; notify events are ticked. Commands stored with multiple lines are shown read-only and edited in the file. Commands that run outside the sandbox (`notify`, `teardown`) say so next to the field.
+The Limits tab groups the repo config's scalar keys. Enter edits a row in place; space toggles a yes / no row. An emptied field deletes the key and returns to its default. Removing `verify.command` or `notify.command` asks first because it removes the whole section; other rows of that section (including before merge, after merge and cache) need a command first. A list field takes comma-separated values; notify events are ticked. Time limits and days to keep accept decimal values; parallel helpers and turn cap are whole numbers. Commands stored with multiple lines are shown read-only (enter or Esc goes back) and edited in the file. Commands that run outside the sandbox (`notify`, `teardown`) say so next to the field.
 
 | Group | Rows and config keys |
 |---|---|
@@ -165,7 +165,7 @@ A few values stay in the file: an existing model's backend and `tokenEnv` name, 
 
 ### Saving
 
-Each confirmed edit is saved at once. There is no separate save step. Every write takes the file's lock, re-reads the file, changes only the edited keys, validates the whole merged result and replaces the file atomically. Comments and unrelated keys are kept. Because only edited keys are written, a change made in an editor meanwhile is kept. If the edited key itself changed on disk, nothing is written and the screen shows the new value.
+Each confirmed edit is saved at once. There is no separate save step. Every write takes the file's lock, re-reads the file, changes only the edited keys, validates the whole merged result and replaces the file atomically. Comments and unrelated keys are kept. Because only edited keys are written, a change made in an editor meanwhile is kept. If the edited key itself changed on disk, nothing is written: the form returns to its list showing the reloaded value (the add-model flow keeps its summary), and the status line says what happened.
 
 Adding a model touches up to three files, in order: the key, the shared model, then roles. Each step is valid alone. If a later step fails, the earlier ones stay and the message says what was and was not saved. After a save the status line says it applies from the next helper. Running helpers are unaffected.
 

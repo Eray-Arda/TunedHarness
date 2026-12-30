@@ -347,6 +347,13 @@ export interface ModelFormState {
   pickInput: PickInputState | null;
   /** A key typed in this form session, waiting to be saved with the model. */
   typedKey: string | undefined;
+  /**
+   * The destination (`destinationOf`) the typed key was entered for. A key is only valid at the
+   * destination it was typed for: changing the address to another destination drops it.
+   */
+  typedKeyDestination?: string;
+  /** Set when a typed key was dropped because the address moved: the key must be entered again. */
+  retypeRequired?: boolean;
   /** "no key" chosen on the key row of a custom server. */
   noKey: boolean;
   saveTo: "shared" | "repo";
@@ -371,6 +378,16 @@ export interface FormReduceResult {
   action?: FormAction;
 }
 
+const KEY_RETYPE_ERROR =
+  "The server address changed: enter the key again on the key row, or choose 'no key' for a custom server.";
+const KEY_RETYPE_FIELD_ERROR = "the key must be entered again";
+
+/** The destination the form's committed address points at. */
+function formDestination(form: Pick<ModelFormState, "backend" | "texts">): string | undefined {
+  const baseUrl = (form.texts.address ?? "").trim();
+  return destinationOf({ backend: form.backend, ...(baseUrl !== "" ? { baseUrl } : {}) });
+}
+
 /** The blockers a save or test must show instead of running: the key re-entry rule and the limit fields. */
 function saveBlockers(form: ModelFormState, data: SettingsData): {
   error: string;
@@ -378,8 +395,8 @@ function saveBlockers(form: ModelFormState, data: SettingsData): {
 } | null {
   if (keyRetypeNeeded(form, data)) {
     return {
-      error: "The server address changed: enter the key again on the key row, or choose 'no key' for a custom server.",
-      fieldErrors: { ...form.fieldErrors, key: "the key must be entered again" },
+      error: KEY_RETYPE_ERROR,
+      fieldErrors: { ...form.fieldErrors, key: KEY_RETYPE_FIELD_ERROR },
     };
   }
   for (const id of form.visible) {
@@ -551,15 +568,21 @@ export function formChanged(form: ModelFormState): boolean {
 /**
  * True when the address changed so `destinationOf` differs: the saved key belongs to the old
  * destination, so the key must be typed again (or "no key" chosen on the key row of a custom
- * server) before saving or testing. A path-only change keeps the origin and does not ask. A saved
- * key already bound to the new destination (data.keys) removes the ask.
+ * server) before saving or testing. A typed key belongs to the destination it was typed for: at
+ * another destination it is not valid and must be entered again. A path-only change keeps the
+ * origin and does not ask. A saved key already bound to the new destination (data.keys) removes
+ * the ask.
  */
 export function keyRetypeNeeded(form: ModelFormState, data: SettingsData): boolean {
-  if (form.typedKey !== undefined || form.noKey) return false;
+  if (form.noKey) return false;
+  if (form.retypeRequired === true) return true;
   const after = buildProfile(form, data);
   const cred = credentialName(after);
   if (cred === undefined) return false;
   const dest = destinationOf(after);
+  if (form.typedKey !== undefined) {
+    return form.typedKeyDestination !== undefined && form.typedKeyDestination !== dest;
+  }
   if (dest === undefined || dest === form.origDestination) return false;
   // A key already saved for this name and the new destination: nothing to ask for.
   const savedAtDestination = data.keys.some(
@@ -623,7 +646,16 @@ function reduceKeyInput(form: ModelFormState, key: Key): FormReduceResult {
     const fieldErrors = { ...form.fieldErrors };
     delete fieldErrors.key;
     return {
-      state: { ...form, keyInput: null, typedKey: cleaned, noKey: false, error: undefined, fieldErrors },
+      state: {
+        ...form,
+        keyInput: null,
+        typedKey: cleaned,
+        typedKeyDestination: formDestination(form),
+        retypeRequired: false,
+        noKey: false,
+        error: undefined,
+        fieldErrors,
+      },
       effects: [],
     };
   }
@@ -653,15 +685,26 @@ function reduceFieldEdit(form: ModelFormState, key: Key): FormReduceResult {
       }
     }
     const rows = formRows(form);
-    return {
-      state: {
-        ...form,
-        editing: null,
-        cursor: Math.min(form.cursor + 1, rows.length - 1),
-        texts: { ...form.texts, [id]: text },
-      },
-      effects: [],
+    let next: ModelFormState = {
+      ...form,
+      editing: null,
+      cursor: Math.min(form.cursor + 1, rows.length - 1),
+      texts: { ...form.texts, [id]: text },
     };
+    // A typed key belongs to the destination it was entered for. When a committed address points
+    // at another destination, drop the typed key and require entering it again (same address
+    // written differently keeps the same origin, so the key stays).
+    if (id === "address" && next.typedKey !== undefined && formDestination(next) !== next.typedKeyDestination) {
+      next = {
+        ...next,
+        typedKey: undefined,
+        typedKeyDestination: undefined,
+        retypeRequired: true,
+        error: KEY_RETYPE_ERROR,
+        fieldErrors: { ...next.fieldErrors, key: KEY_RETYPE_FIELD_ERROR },
+      };
+    }
+    return { state: next, effects: [] };
   }
   if (key.name === "escape") {
     const fieldErrors = { ...form.fieldErrors };
@@ -707,11 +750,15 @@ function reducePickInput(form: ModelFormState, key: Key): FormReduceResult {
     }
     const id = fieldIdOf(picker.row);
     if (id === undefined) return { state: { ...form, pickInput: null }, effects: [] };
-    const picks = { ...form.picks, [id]: choice.value };
+    let picks = { ...form.picks, [id]: choice.value };
     // Changing the runtime recomputes which fields apply; a hidden field is never written.
     if (id === "runtime") {
       const runtime = choice.value as Runtime;
       const visible = fieldsFor(form.backend, runtime);
+      // A field that becomes visible with the runtime starts on its default, never blank.
+      if (visible.some((f) => f.id === "thinkingFormat") && picks.thinkingFormat === undefined) {
+        picks = { ...picks, thinkingFormat: THINKING_DEFAULT };
+      }
       const nextForm: ModelFormState = { ...form, pickInput: null, picks, visible: visible.map((f) => f.id) };
       const rowCount = formRows(nextForm).length;
       return { state: { ...nextForm, cursor: Math.min(form.cursor, rowCount - 1) }, effects: [] };
@@ -776,15 +823,32 @@ function attemptSave(form: ModelFormState, data: SettingsData): FormReduceResult
   if (effects.length === 0) {
     // Nothing changed and no key to save: not an error; the form goes back to the list.
     return {
-      state: { ...form, editing: null, keyInput: null, pickInput: null, askLeave: false },
+      state: {
+        ...form,
+        editing: null,
+        keyInput: null,
+        pickInput: null,
+        askLeave: false,
+        typedKey: undefined,
+        typedKeyDestination: undefined,
+      },
       effects: [],
       action: { kind: "leave" },
     };
   }
   // The save is on its way: the form closes to the list and stays as a draft; the tab restores
-  // it when an effect fails. The typed secret stays in the draft; failed()/clearSecrets drop it.
+  // it when an effect fails. The secret is carried by the effect and dropped from the state right
+  // away; failed()/clearSecrets also clear it.
   return {
-    state: { ...form, editing: null, keyInput: null, pickInput: null, askLeave: false },
+    state: {
+      ...form,
+      editing: null,
+      keyInput: null,
+      pickInput: null,
+      askLeave: false,
+      typedKey: undefined,
+      typedKeyDestination: undefined,
+    },
     effects,
     action: { kind: "submitted" },
   };
@@ -853,7 +917,15 @@ export function reduceForm(form: ModelFormState, key: Key, data: SettingsData): 
     const fieldErrors = { ...form.fieldErrors };
     delete fieldErrors.key;
     return {
-      state: { ...form, noKey: true, typedKey: undefined, error: undefined, fieldErrors },
+      state: {
+        ...form,
+        noKey: true,
+        typedKey: undefined,
+        typedKeyDestination: undefined,
+        retypeRequired: false,
+        error: undefined,
+        fieldErrors,
+      },
       effects: [],
     };
   }
@@ -877,7 +949,7 @@ function span(text: string, style?: Style): Span {
 /** The key row's value: its state, never its value. */
 function keyValueText(form: ModelFormState, data: SettingsData): string {
   if (form.noKey) return "no key (n to undo)";
-  if (form.typedKey !== undefined) return "typed (saved with the model)";
+  if (form.typedKey !== undefined && !keyRetypeNeeded(form, data)) return "typed (saved with the model)";
   if (keyRetypeNeeded(form, data)) {
     return form.backend === "custom"
       ? "enter it again (the address changed)  (n: no key)"

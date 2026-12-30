@@ -118,6 +118,14 @@ function reduceList(state: KeysState, key: Key, rows: KeyRow[]): { state: KeysSt
   const row: KeyRow | undefined = rows[state.cursor];
   if (row === undefined) return { state: base, effects: [] };
 
+  if (ch === "k" || ch === "i") {
+    // A model key with no destination (an invalid model address) cannot be saved: say why before
+    // the input or import question would open.
+    if (row.kind === "model" && (row.destination === undefined || row.destination === "")) {
+      return { state: { ...base, notice: "Fix this model's address first." }, effects: [] };
+    }
+  }
+
   if (ch === "k") {
     // A reserved MCP name cannot be saved: say why before the input would open.
     if (row.kind === "mcp" && isReservedMcpEnvName(row.name)) {
@@ -403,10 +411,22 @@ export const keysTab: Tab<KeysState> = {
   /**
    * A failed effect. Only a failed save reopens the form: the typed value was already dropped when
    * the save was emitted, so the form reopens empty and the value may have to be typed again. A
-   * failed delete or import stays on the list. The message is not put into the form or a notice:
-   * the shell already shows it in red above the footer.
+   * failed delete or import stays on the list. When the file changed outside (CHANGED), every
+   * action returns to the list with the selection kept, showing the reloaded value. The message is
+   * not put into the form or a notice: the shell already shows it in red above the footer.
    */
-  failed(state: KeysState, _message: string, _data: SettingsData): KeysState {
+  failed(state: KeysState, _message: string, _data: SettingsData, code?: string): KeysState {
+    if (code === "CHANGED") {
+      return {
+        ...state,
+        screen: "list",
+        asking: undefined,
+        input: { text: "" },
+        notice: undefined,
+        error: undefined,
+        sent: undefined,
+      };
+    }
     if (state.sent === "save") {
       return { ...state, screen: "form", input: { text: "" }, notice: undefined, error: undefined };
     }

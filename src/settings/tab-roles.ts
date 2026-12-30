@@ -704,9 +704,14 @@ export const rolesTab: Tab<RolesState> = {
 
   /**
    * A failed save restores the submitted screen (the draft) with everything typed; the shell shows
-   * the message in red, so the tab does not repeat it.
+   * the message in red, so the tab does not repeat it. When the file changed outside (CHANGED),
+   * the tab returns to its list with the selection kept, showing the reloaded value instead of
+   * reopening stale typed text.
    */
-  failed(state: RolesState, _message: string, _data: SettingsData): RolesState {
+  failed(state: RolesState, _message: string, _data: SettingsData, code?: string): RolesState {
+    if (code === "CHANGED") {
+      return { ...state, open: undefined, draft: undefined };
+    }
     if (state.draft === undefined) return state;
     return { ...state, open: state.draft };
   },

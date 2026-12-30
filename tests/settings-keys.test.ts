@@ -236,6 +236,29 @@ describe("setting a key", () => {
     expect(failedAgain.screen).toBe("list");
     expect(failedAgain.notice).toBeUndefined();
   });
+
+  it("on CHANGED returns to the list with the selection kept and shows the reloaded value", () => {
+    const data = makeData();
+    // A submitted save: normally a failed save reopens the form, but not on CHANGED.
+    let state = keysTab.init(data);
+    state = keysTab.reduce(state, ch("k"), data).state;
+    for (const c of "tok3n") state = keysTab.reduce(state, ch(c), data).state;
+    const emitted = keysTab.reduce(state, enter, data);
+    expect(emitted.state.sent).toBe("save");
+    const reloaded = makeData({
+      keys: [
+        { kind: "model", name: "OPENCODE_API_KEY", destination: "opencode-go", usedBy: ["go-deepseek"], state: "env" },
+        ...KEYS.slice(1),
+      ],
+    });
+    const refreshed = keysTab.refresh(emitted.state, reloaded);
+    const changed = keysTab.failed!(refreshed, "The file was changed outside; nothing was written.", reloaded, "CHANGED");
+    expect(changed.screen).toBe("list");
+    expect(changed.sent).toBeUndefined();
+    expect(changed.selected?.name).toBe("OPENCODE_API_KEY");
+    expect(changed.input.text).toBe("");
+    expect(tabText(changed, reloaded, 100, 24)).toContain("from environment");
+  });
 });
 
 describe("deleting and importing", () => {
@@ -306,6 +329,26 @@ describe("deleting and importing", () => {
     expect(msg.effects).toEqual([]);
     expect(msg.state.screen).toBe("list");
     expect(tabText(msg.state, data, 100, 24)).toContain("environment");
+  });
+
+  it("a model key row without a destination cannot be set or imported until the address is fixed", () => {
+    const missing: KeyRow = { kind: "model", name: "LOCAL_API_KEY", usedBy: ["broken"], state: "missing" };
+    const data = makeData({ keys: [missing] });
+    for (const key of [ch("k"), ch("i")]) {
+      const r = keysTab.reduce(keysTab.init(data), key, data);
+      expect(r.effects).toEqual([]);
+      expect(r.state.screen).toBe("list");
+      expect(keysTab.busy(r.state)).toBe(false);
+      expect(r.state.notice).toBe("Fix this model's address first.");
+      expect(tabText(r.state, data, 100, 24)).toContain("Fix this model's address first.");
+    }
+    // An environment row without a destination is refused the same way, not offered for import.
+    const envData = makeData({ keys: [{ ...missing, state: "env" }] });
+    const importAsk = keysTab.reduce(keysTab.init(envData), ch("i"), envData);
+    expect(importAsk.effects).toEqual([]);
+    expect(importAsk.state.screen).toBe("list");
+    expect(importAsk.state.notice).toBe("Fix this model's address first.");
+    expect(keysTab.busy(importAsk.state)).toBe(false);
   });
 
   it("says that reserved names cannot be saved as MCP keys", () => {

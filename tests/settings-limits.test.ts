@@ -239,6 +239,24 @@ describe("the limits list", () => {
     expect(notify.state.notice).toBe("set a command first");
   });
 
+  it("says 'set a command first' for the verify bool rows without a verify section, on enter and space", () => {
+    const data = makeData({});
+    for (const row of [ROW.verifyPreMerge, ROW.verifyPostMerge, ROW.verifyCache]) {
+      for (const key of [enter, space]) {
+        const state = moveTo(limitsTab.init(data), row, data);
+        const r = limitsTab.reduce(state, key, data);
+        expect(r.effects).toEqual([]);
+        expect(r.state.notice).toBe("set a command first");
+        expect(r.state.cursor).toBe(row);
+        expect(viewText(r.state, data, 100, 40)).toContain("set a command first");
+      }
+    }
+    // With a verify command the same rows toggle normally.
+    const withVerify = makeData({ verify: { command: "npm test" } });
+    const toggled = limitsTab.reduce(moveTo(limitsTab.init(withVerify), ROW.verifyPreMerge, withVerify), space, withVerify);
+    expect(toggled.effects).toHaveLength(1);
+  });
+
   it("marks notify and teardown as running outside the sandbox", () => {
     const data = makeData({});
     const lines = limitsTab.view(limitsTab.init(data), data, { width: 120, height: 40 });
@@ -401,7 +419,7 @@ describe("editing a field", () => {
     expect(expected.length).toBeGreaterThan(0);
   });
 
-  it("rejects a number that does not parse whole instead of taking its prefix", () => {
+  it("rejects text that is not a number instead of taking its prefix (timeouts accept fractions)", () => {
     const data = makeData({ helper: { timeoutMinutes: 45 } });
     // Open the field (prefilled "45"), clear it, then type "12abc".
     let state = moveTo(limitsTab.init(data), ROW.timeoutMinutes, data);
@@ -410,8 +428,46 @@ describe("editing a field", () => {
     for (const c of "12abc") state = press(state, ch(c), data);
     const r = limitsTab.reduce(state, enter, data);
     expect(r.effects).toEqual([]);
-    expect(r.state.form?.error).toBe("Enter a whole number"); // "12abc" is an error, not 12
+    // timeoutMinutes is a schema number (z.number().positive()), not an int, so the message is
+    // "Enter a number"; "12abc" is still an error, not 12.
+    expect(r.state.form?.error).toBe("Enter a number");
     expect(r.state.form).toBeDefined(); // stays in the field
+  });
+
+  it("accepts decimals for the schema number rows, and still requires whole numbers where the schema says int", () => {
+    const cases: { row: number; raw: unknown; path: string[]; oldValue: number; typed: string; value: number }[] = [
+      { row: ROW.timeoutMinutes, raw: { helper: { timeoutMinutes: 30 } }, path: ["helper", "timeoutMinutes"], oldValue: 30, typed: "1.5", value: 1.5 },
+      { row: ROW.stallMinutes, raw: { helper: { stallMinutes: 15 } }, path: ["helper", "stallMinutes"], oldValue: 15, typed: "2.5", value: 2.5 },
+      { row: ROW.verifyTimeout, raw: { verify: { command: "npm test", timeoutMinutes: 10 } }, path: ["verify", "timeoutMinutes"], oldValue: 10, typed: "0.5", value: 0.5 },
+      { row: ROW.notifyTimeout, raw: { notify: { command: "echo hi", timeoutSeconds: 10 } }, path: ["notify", "timeoutSeconds"], oldValue: 10, typed: "2.5", value: 2.5 },
+      { row: ROW.retainDays, raw: { worktree: { retainDays: 30 } }, path: ["worktree", "retainDays"], oldValue: 30, typed: "7.5", value: 7.5 },
+    ];
+    for (const c of cases) {
+      const data = makeData(c.raw);
+      const opened = openRow(c.row, data);
+      expect(opened.state.form?.field.text).toBe(String(c.oldValue));
+      let state = opened.state;
+      for (let i = 0; i < String(c.oldValue).length; i++) state = press(state, backspace, data);
+      for (const chOf of c.typed) state = press(state, ch(chOf), data);
+      const r = limitsTab.reduce(state, enter, data);
+      expect(r.effects).toHaveLength(1);
+      const edit = r.effects[0]!;
+      expect(edit.type).toBe("edit");
+      if (edit.type === "edit") {
+        expect(edit.edits[0]!.path).toEqual(c.path);
+        expect(edit.edits[0]!.value).toBe(c.value);
+        expect(edit.edits[0]!.expect).toEqual({ value: c.oldValue });
+      }
+    }
+    // maxParallel and maxTurns are z.number().int(): fractions are refused.
+    for (const row of [ROW.maxParallel, ROW.maxTurns]) {
+      const data = makeData({});
+      let state = openRow(row, data).state;
+      for (const chOf of "1.5") state = press(state, ch(chOf), data);
+      const r = limitsTab.reduce(state, enter, data);
+      expect(r.effects).toEqual([]);
+      expect(r.state.form?.error).toBe("Enter a whole number");
+    }
   });
 
   it("space toggles a boolean directly from the list", () => {
@@ -495,6 +551,10 @@ describe("commands", () => {
     expect(opened.state.form?.readOnly).toBe(true);
     expect(opened.state.form?.note).toContain("several lines");
     expect(opened.state.form?.field.text).toBe("line one");
+    // The read-only form cannot save: its hint says enter or esc goes back, not "enter save".
+    const hints = limitsTab.hints(opened.state, data);
+    expect(hints[0]).toBe("enter or esc back");
+    expect(hints.join(" ")).not.toContain("enter save");
   });
 
   it("emptying verify.command deletes the whole verify section, after a confirmation", () => {
@@ -618,6 +678,23 @@ describe("busy, refresh and failed", () => {
     expect(recovered.form?.field.text).toBe("459");
     expect(recovered.form?.error).toBeUndefined();
     expect(limitsTab.busy(recovered)).toBe(true);
+  });
+
+  it("failed with CHANGED returns to the list with the selection kept and shows the reloaded value", () => {
+    const data = makeData({ helper: { timeoutMinutes: 45 } });
+    const opened = openRow(ROW.timeoutMinutes, data);
+    let state = press(opened.state, ch("9"), data); // "459"
+    const r = limitsTab.reduce(state, enter, data);
+    expect(r.effects.length).toBe(1);
+    const reloaded = makeData({ helper: { timeoutMinutes: 60 } });
+    const refreshed = limitsTab.refresh(r.state, reloaded);
+    const changed = limitsTab.failed!(refreshed, "The file was changed outside; nothing was written.", reloaded, "CHANGED");
+    expect(changed.form).toBeUndefined();
+    expect(changed.question).toBeUndefined();
+    expect(changed.draft).toBeUndefined();
+    expect(changed.cursor).toBe(ROW.timeoutMinutes);
+    expect(limitsTab.busy(changed)).toBe(false);
+    expect(viewText(changed, reloaded, 100, 40)).toContain("60 minutes");
   });
 
   it("refresh keeps the selection and an open form", () => {

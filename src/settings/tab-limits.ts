@@ -32,25 +32,25 @@ export interface LimitsRow {
 /** The row table. The coverage test compares these paths with `configSchema`. */
 export const limitsRows: LimitsRow[] = [
   { group: "Helpers", label: "parallel helpers", path: ["maxParallel"], kind: "int" },
-  { group: "Helpers", label: "time limit", path: ["helper", "timeoutMinutes"], kind: "int", unit: "minutes" },
-  { group: "Helpers", label: "stall limit", path: ["helper", "stallMinutes"], kind: "int", unit: "minutes" },
+  { group: "Helpers", label: "time limit", path: ["helper", "timeoutMinutes"], kind: "number", unit: "minutes" },
+  { group: "Helpers", label: "stall limit", path: ["helper", "stallMinutes"], kind: "number", unit: "minutes" },
   { group: "Helpers", label: "turn cap", path: ["helper", "maxTurns"], kind: "int", unsetText: "no cap" },
   { group: "Helpers", label: "budget cap", path: ["helper", "maxBudgetUsd"], kind: "number", unsetText: "none" },
   { group: "Helpers", label: "web access", path: ["helper", "web"], kind: "bool" },
   { group: "Helpers", label: "allowed domains", path: ["helper", "allowedDomains"], kind: "list" },
   { group: "Helpers", label: "local ports", path: ["helper", "allowLocalBinding"], kind: "bool" },
   { group: "Checks", label: "command", path: ["verify", "command"], kind: "text" },
-  { group: "Checks", label: "time limit", path: ["verify", "timeoutMinutes"], kind: "int", unit: "minutes" },
+  { group: "Checks", label: "time limit", path: ["verify", "timeoutMinutes"], kind: "number", unit: "minutes" },
   { group: "Checks", label: "before merge", path: ["verify", "preMerge"], kind: "bool" },
   { group: "Checks", label: "after merge", path: ["verify", "postMerge"], kind: "bool" },
   { group: "Checks", label: "cache", path: ["verify", "cache"], kind: "bool" },
   { group: "Notifications", label: "command", path: ["notify", "command"], kind: "text", unsandboxed: true },
   { group: "Notifications", label: "events", path: ["notify", "on"], kind: "events" },
-  { group: "Notifications", label: "time limit", path: ["notify", "timeoutSeconds"], kind: "int", unit: "seconds" },
+  { group: "Notifications", label: "time limit", path: ["notify", "timeoutSeconds"], kind: "number", unit: "seconds" },
   { group: "Worktrees", label: "setup", path: ["worktree", "setup"], kind: "text" },
   { group: "Worktrees", label: "teardown", path: ["worktree", "teardown"], kind: "text", unsandboxed: true },
   { group: "Worktrees", label: "linked paths", path: ["worktree", "link"], kind: "list" },
-  { group: "Worktrees", label: "days to keep", path: ["worktree", "retainDays"], kind: "int", unit: "days", unsetText: "none" },
+  { group: "Worktrees", label: "days to keep", path: ["worktree", "retainDays"], kind: "number", unit: "days", unsetText: "none" },
   { group: "Mode", label: "mode", path: [], kind: "mode" },
 ];
 
@@ -352,6 +352,10 @@ function openDeleteQuestion(state: LimitsState, rowIndex: number, row: LimitsRow
 // ---------------------------------------------------------------------------
 
 function toggleBool(state: LimitsState, row: LimitsRow, data: SettingsData): { state: LimitsState; effects: Effect[] } {
+  const section = row.path[0];
+  if ((section === "verify" || section === "notify") && row.path[1] !== "command" && !sectionPresent(data, section)) {
+    return { state: { ...state, notice: "set a command first" }, effects: [] };
+  }
   const effective = valueAtPath(data.config, row.path);
   const next = effective !== true;
   const error = validateCandidate(data.rawRepo, row.path, next);
@@ -664,6 +668,7 @@ export const limitsTab: Tab<LimitsState> = {
 
   hints(state: LimitsState): string[] {
     if (state.form !== undefined) {
+      if (state.form.readOnly === true) return ["enter or esc back"];
       return state.form.kind === "checks"
         ? ["space toggle  enter save  esc back"]
         : ["enter save  esc back"];
@@ -680,11 +685,16 @@ export const limitsTab: Tab<LimitsState> = {
   },
 
   /**
-   * A failed effect reopens the submitted form with the typed text. The message is not put into the
-   * form: the shell already shows it in red above the footer, so showing it here too would duplicate
-   * it. `form.error` stays for the tab's own validation messages.
+   * A failed effect reopens the submitted form with the typed text, except when the file changed
+   * outside (CHANGED): then the form returns to the list, which shows the reloaded value. The
+   * message is not put into the form: the shell already shows it in red above the footer, so
+   * showing it here too would duplicate it. `form.error` stays for the tab's own validation
+   * messages.
    */
-  failed(state: LimitsState, _message: string, _data: SettingsData): LimitsState {
+  failed(state: LimitsState, _message: string, _data: SettingsData, code?: string): LimitsState {
+    if (code === "CHANGED") {
+      return { ...state, form: undefined, question: undefined, draft: undefined };
+    }
     if (state.draft !== undefined) {
       return { ...state, form: { ...state.draft.form }, question: undefined };
     }
