@@ -20,17 +20,18 @@ const RULES = [
   "Finish with a short summary of what you changed.",
 ].join("\n");
 
-const real = (id, commit, tests, prompt, testCommit = commit) => ({
-  id, role: "coder", source: "real", snapshot: `${commit}^`, needsModules: true, prompt: prompt.trim() + "\n" + RULES,
+/** The change's own files come from the snapshots `ID/start`, `ID/hidden` and `ID/reference`. */
+const real = (id, tests, prompt) => ({
+  id, role: "coder", source: "real", snapshot: `${id}/start`, needsModules: true, prompt: prompt.trim() + "\n" + RULES,
   allowed: [/^src\//, /^tests\//],
   verify: "npx tsc --noEmit",
-  hidden: { commit: testCommit, tests },
-  referenceCommit: commit,
+  hidden: { snapshot: `${id}/hidden`, tests },
+  reference: `${id}/reference`,
 });
 
 export const CODER_TASKS = [
   ...made,
-  real("watch-narrow-rows", "d848261", ["tests/watch-list.test.ts"], `
+  real("watch-narrow-rows", ["tests/watch-list.test.ts"], `
 Fix two display bugs in the \`harness watch\` job list of this TypeScript repository.
 
 1. When a job row does not fit on one line it is wrapped, and on narrow terminals (for example 20 columns) the elapsed
@@ -40,7 +41,7 @@ Fix two display bugs in the \`harness watch\` job list of this TypeScript reposi
    must not change.
 2. \`stripAnsi\` lets tab characters through, which breaks column widths. Each tab must become two spaces. Newlines are
    still kept.`),
-  real("transcript-paging", "f6d7d2a", ["tests/transcript.test.ts"], `
+  real("transcript-paging", ["tests/transcript.test.ts"], `
 Fix three bugs in how helper transcripts are read and shown (src/transcript.ts) in this TypeScript repository.
 
 1. \`peekPage\` with \`since\` can lose entries. One log line can produce several entries, and they all share that line's
@@ -51,8 +52,8 @@ Fix three bugs in how helper transcripts are read and shown (src/transcript.ts) 
    wrap into dozens of rows. Limit it to 3 displayed rows after wrapping. The hint keeps its wording,
    \`… +N lines (ctrl+o to expand)\`, and N now counts the hidden rows.
 3. Tool results that end in newlines show empty extra lines. Drop trailing newlines from the tool result text before
-   splitting it into lines.`, "fbc652d"), // the change's own test was wrong; this is its corrected version
-  real("watch-readable", "43ce08f", ["tests/watch-format-edges.test.ts", "tests/watch-format.test.ts"], `
+   splitting it into lines.`), // the change's own test was wrong; the hidden one is its corrected version
+  real("watch-readable", ["tests/watch-format-edges.test.ts", "tests/watch-format.test.ts"], `
 Fix four problems in how \`harness watch\` renders a helper's transcript (src/watch-format.ts) in this TypeScript repository.
 
 1. A Bash call that only waits is collapsed to "◌ waiting 45s…" or "◌ waited 45s". Today any \`node -e\` command that
@@ -67,7 +68,7 @@ Fix four problems in how \`harness watch\` renders a helper's transcript (src/wa
 4. \`relPath\` shortens paths inside the worktree but not the worktree path itself. A bare worktree path must become ".",
    for example "cd /w/job && git status" becomes "cd . && git status". A longer path that merely starts with the same
    text, such as /w/job-other, must not change.`),
-  real("cache-config", "310a753", ["tests/mcp-cache-config.test.ts", "tests/config.test.ts"], `
+  real("cache-config", ["tests/mcp-cache-config.test.ts", "tests/config.test.ts"], `
 Add a cache option for helper MCP servers to the configuration of this TypeScript repository (src/config.ts). This task
 covers only the configuration, not a cache.
 
@@ -85,7 +86,7 @@ Export from src/config.ts:
   set), otherwise the server's \`ttlHours\`.
 
 Show the option in the commented example inside \`DEFAULT_CONFIG_YAML\`, as comments only.`),
-  real("effort-setting", "eb80cc5", ["tests/config.test.ts", "tests/profiles.test.ts"], `
+  real("effort-setting", ["tests/config.test.ts", "tests/profiles.test.ts"], `
 Make the reasoning effort of helpers configurable in this TypeScript repository. Helpers are headless Claude Code
 processes, and Claude Code takes the setting as the command line option \`--effort <level>\`.
 
@@ -100,7 +101,7 @@ processes, and Claude Code takes the setting as the command line option \`--effo
 - Every place that launches a helper must use the resolved effort: dispatch, follow-up and the runner. Record the
   effective effort on the job (\`effort\`) when a job is dispatched, and leave the field out when it is unset.
 - Mention the setting in comments of \`DEFAULT_CONFIG_YAML\`, without changing its existing settings.`),
-  real("cache-store", "8108505", ["tests/mcp-cache-store.test.ts"], `
+  real("cache-store", ["tests/mcp-cache-store.test.ts"], `
 Create the module src/mcp-cache-store.ts in this TypeScript repository: a cache on disk for the answers of MCP tools.
 Reuse the helpers in src/lock.ts for locks. No other source file needs to change.
 

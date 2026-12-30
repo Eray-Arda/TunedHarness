@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 // The benchmark is plain JavaScript that runs outside the build.
 const load = (name: string): Promise<any> => import(new URL(`../scripts/benchmark/${name}`, import.meta.url).href);
@@ -8,9 +9,11 @@ const load = (name: string): Promise<any> => import(new URL(`../scripts/benchmar
 const { configYaml, limitEnv, setupById } = await load("setups.mjs");
 const { cleanEnv, redactor, readStream } = await load("run-one.mjs");
 const { gradeCoder, gradeDuty, gradeExplorer, gradeReviewer, grade, splitAnswers } = await load("grade.mjs");
-const { faultCounter, planRuns, isInfraFault, readRecord } = await load("run.mjs");
+const { benchCommit, faultCounter, planRuns, isInfraFault, readRecord } = await load("run.mjs");
 const { clusterInterval, median, pairedDifference, passRate, verdict } = await load("stats.mjs");
-const { CONTEXT_TASKS, MAIN_TASKS } = await load("tasks/index.mjs");
+const { CONTEXT_TASKS, DUTY_TASKS, MAIN_TASKS, ROLE_TASKS } = await load("tasks/index.mjs");
+const { allSnapshots, decodeStore, encodeStore, snapshotFiles } = await load("snapshots.mjs");
+const { hiddenFiles, referenceFiles, taskFiles } = await load("scratch.mjs");
 
 describe("benchmark setups", () => {
   it("gives qwen4 on the DeepSeek runtime one address, its context and the token's name only", () => {
@@ -123,6 +126,73 @@ describe("benchmark plan", () => {
     const by = (role: string) => MAIN_TASKS.filter((t: any) => t.role === role).length;
     expect([by("coder"), by("explorer"), by("reviewer")]).toEqual([12, 6, 6]);
     expect(CONTEXT_TASKS).toHaveLength(4);
+  });
+});
+
+describe("benchmark snapshots", () => {
+  const BENCH = resolve(import.meta.dirname, "../scripts/benchmark");
+  const tasks: any[] = [...MAIN_TASKS, ...DUTY_TASKS, ...CONTEXT_TASKS, ...ROLE_TASKS];
+  it("stores every snapshot a task refers to, and no other", () => {
+    const used = new Set(tasks.flatMap((t) => [t.snapshot, t.hidden?.snapshot, t.reference]).filter(Boolean));
+    for (const name of used) expect(Object.keys(snapshotFiles(name)).length, name).toBeGreaterThan(0);
+    // The two hand-judged reviews take their change from a snapshot directly.
+    expect(Object.keys(allSnapshots()).sort()).toEqual([...used, "review-check/change", "review-editor/change"].sort());
+    expect(() => snapshotFiles("no-such/start")).toThrow("unknown snapshot 'no-such/start'");
+  });
+  it("gives every task files that fit together", () => {
+    for (const t of tasks) {
+      const start = taskFiles(t);
+      expect(Object.keys(start).length, t.id).toBeGreaterThan(0);
+      if (t.source === "real") expect(Object.keys(start), t.id).toEqual(expect.arrayContaining(["package.json", "tsconfig.json"]));
+      if (t.hidden?.tests) {
+        expect(Object.keys(hiddenFiles(t)).sort(), t.id).toEqual([...t.hidden.tests].sort());
+        const reference = Object.entries<Buffer>(referenceFiles(t));
+        expect(reference.length, t.id).toBeGreaterThan(0);
+        for (const [path, data] of reference) expect(start[path]?.equals(data) ?? false, `${t.id} ${path}`).toBe(false);
+      }
+    }
+  });
+  it("holds no planning notes, local settings, agent instructions or benchmark answers", () => {
+    const paths = Object.values<object>(allSnapshots()).flatMap((files) => Object.keys(files));
+    const forbidden = /^(docs\/(superpowers|benchmarks)\/|docs\/HANDOFF\.md$|scripts\/benchmark\/|\.harness\/|\.claude\/|\.mcp\.json$|(AGENTS|CLAUDE)\.md$)/;
+    expect(paths.filter((p) => forbidden.test(p))).toEqual([]);
+    expect(() => encodeStore({ "x/start": { "AGENTS.md": Buffer.from("x") } })).toThrow("must not be in a snapshot");
+  });
+  it("comes back unchanged from packing, whatever the order of the files", () => {
+    const some = { "b/start": { "b.txt": Buffer.from("ü\r\n"), "a.txt": Buffer.from("") }, "a/start": { "a.txt": Buffer.from("ü\r\n") } };
+    const reordered = { "a/start": some["a/start"], "b/start": { "a.txt": some["b/start"]["a.txt"], "b.txt": some["b/start"]["b.txt"] } };
+    expect(decodeStore(encodeStore(some))).toEqual(some);
+    expect(encodeStore(reordered).equals(encodeStore(some))).toBe(true);
+    expect(() => encodeStore({ "x/start": { "a.png": Buffer.from([0xff, 0xfe]) } })).toThrow("not UTF-8");
+  });
+  it("needs no git to build every task", () => {
+    const script = `
+      const { MAIN_TASKS, DUTY_TASKS, CONTEXT_TASKS, ROLE_TASKS } = await import(process.argv[1] + "/tasks/index.mjs");
+      const { hiddenFiles, referenceFiles, taskFiles } = await import(process.argv[1] + "/scratch.mjs");
+      const { benchCommit } = await import(process.argv[1] + "/run.mjs");
+      const tasks = [...MAIN_TASKS, ...DUTY_TASKS, ...CONTEXT_TASKS, ...ROLE_TASKS];
+      for (const t of tasks) { taskFiles(t); if (t.hidden) { hiddenFiles(t); referenceFiles(t); } }
+      console.log(tasks.length, benchCommit());`;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script, BENCH], { encoding: "utf8", env: { PATH: "/nonexistent" } });
+    expect(out.trim()).toBe(`${tasks.length} unknown`);
+  });
+  it("asks the repository itself for nothing but its current commit", () => {
+    const files = readdirSync(BENCH, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".mjs"));
+    const text = files.map((f) => readFileSync(join(BENCH, f), "utf8")).join("\n");
+    expect(text.match(/\bgit\(\s*(?:ROOT|root)\b.*/g)).toEqual([expect.stringContaining('"rev-parse", "--show-toplevel", "--short", "HEAD"')]);
+    expect(text).not.toMatch(/cwd:\s*ROOT\b/);
+  });
+  it("records the commit of a checkout only when it is this repository's own", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bench-commit-"));
+    try {
+      expect(benchCommit(dir)).toBe("unknown");
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: dir, stdio: "ignore" });
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x");
+      expect(benchCommit(dir)).toMatch(/^[0-9a-f]{7,}$/);
+      const inner = mkdtempSync(join(dir, "copy-"));
+      expect(benchCommit(inner)).toBe("unknown");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

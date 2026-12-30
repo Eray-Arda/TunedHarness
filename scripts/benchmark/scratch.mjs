@@ -1,15 +1,13 @@
 // Throwaway repositories for one run, and hidden checks on the branch a helper leaves behind.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { snapshotFiles } from "./snapshots.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const PREFIX = "harness-qwen-bench-";
-/** Notes that describe or contain the answers, and files that only matter to the user's own setup. */
-const NEVER_IN_SNAPSHOT = [/^docs\/superpowers\//, /^docs\/HANDOFF\.md$/, /^docs\/benchmarks\//, /^scripts\/benchmark\//,
-  /^tests\/benchmark-/, /^\.harness\//, /^\.claude\//, /^\.mcp\.json$/, /^AGENTS\.md$/, /^CLAUDE\.md$/];
 
 export function git(cwd, args, opts = {}) {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], ...opts });
@@ -41,18 +39,8 @@ export function writeTree(root, files) {
   }
 }
 
-/** Files of a past commit of this repository, without anything that gives answers away. */
-export function snapshotFiles(ref, extraExclude = []) {
-  const names = git(ROOT, ["ls-tree", "-r", "-z", "--name-only", ref]).split("\0").filter(Boolean);
-  const out = {};
-  for (const name of names) {
-    if ([...NEVER_IN_SNAPSHOT, ...extraExclude].some((re) => re.test(name))) continue;
-    out[name] = execFileSync("git", ["show", `${ref}:${name}`], { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
-  }
-  return out;
-}
-
-export const taskFiles = (task) => ({ ...(task.snapshot ? snapshotFiles(task.snapshot, task.exclude) : {}), ...(task.files ?? {}) });
+/** What a helper starts with: a stored past version of this repository, files written for the benchmark, or both. */
+export const taskFiles = (task) => ({ ...(task.snapshot ? snapshotFiles(task.snapshot) : {}), ...(task.files ?? {}) });
 
 function commitAll(repo, message) {
   const when = "2026-01-01T00:00:00Z";
@@ -95,10 +83,14 @@ export function branchFiles(repo, branch, task) {
   return out;
 }
 
-/** Hidden tests of a real task come from the commit that made the change. */
-export function hiddenFiles(task) {
-  if (task.hidden.source) return { "hidden-check.mjs": task.hidden.source };
-  return Object.fromEntries(task.hidden.tests.map((t) => [t, git(ROOT, ["show", `${task.hidden.commit}:${t}`])]));
+/** Hidden tests of a real task are the ones that came with the change. */
+export const hiddenFiles = (task) => (task.hidden.source ? { "hidden-check.mjs": task.hidden.source } : snapshotFiles(task.hidden.snapshot));
+
+/** A correct answer: the source files of the real change, or the solution written for a made-up project. */
+export function referenceFiles(task) {
+  if (task.reference) return snapshotFiles(task.reference);
+  const dir = join(ROOT, "scripts/benchmark/reference", task.id);
+  return existsSync(dir) ? Object.fromEntries(readdirSync(dir).map((f) => [`src/${f}`, readFileSync(join(dir, f), "utf8")])) : null;
 }
 
 /** Run a task's hidden tests against a set of files, inside the harness's verify sandbox. */

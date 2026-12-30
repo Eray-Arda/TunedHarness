@@ -1,7 +1,8 @@
 // Six review tasks: five changes with planted bugs, one without. Bugs are applied to checked, working code.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { ROOT, git } from "../scratch.mjs";
+import { ROOT } from "../scratch.mjs";
+import { snapshotTexts } from "../snapshots.mjs";
 import { CODER_TASKS } from "./coder.mjs";
 
 const FORMAT = [
@@ -16,7 +17,6 @@ const reference = (id) => {
   const dir = join(ROOT, "scripts/benchmark/reference", id);
   return Object.fromEntries(readdirSync(dir).map((f) => [`src/${f}`, readFileSync(join(dir, f), "utf8")]));
 };
-const commitFiles = (commit, paths) => Object.fromEntries(paths.map((p) => [p, git(ROOT, ["show", `${commit}:${p}`])]));
 
 /** Put the planted bugs into the good code; each text must occur exactly once. */
 export function plant(files, bugs) {
@@ -78,7 +78,7 @@ export const REVIEWER_TASKS = [
       match: [/localeCompare|code.?unit|lexicograph|sort/i] },
   ], made, ["runTasks retries failed attempts"]),
   review("review-logs-clean", "log-report", "Complete the log pipeline", reference("log-report"), [], made),
-  review("review-cache-store", "cache-store", "feat: cache store for MCP answers", commitFiles("8108505", ["src/mcp-cache-store.ts"]), [
+  review("review-cache-store", "cache-store", "feat: cache store for MCP answers", snapshotTexts("cache-store/reference"), [
     { id: "expiry-edge", required: true, file: "src/mcp-cache-store.ts", from: "return now >= entry.expiresAt ? undefined : entry;", to: "return now > entry.expiresAt ? undefined : entry;",
       match: [/expir/i] },
     { id: "key-order", required: true, file: "src/mcp-cache-store.ts", from: "for (const k of Object.keys(src).sort()) out[k]", to: "for (const k of Object.keys(src)) out[k]",
@@ -88,7 +88,7 @@ export const REVIEWER_TASKS = [
     { id: "lock-per-process", required: true, file: "src/mcp-cache-store.ts", from: "withLockSync(`${file}.lock`", to: "withLockSync(`${file}.${process.pid}.lock`", byInspection: true,
       match: [/process\.pid|per.process|pid|concurren|race|mutual/i] },
   ], real("cache-store")),
-  review("review-effort", "effort-setting", "feat: configurable helper effort", commitFiles("eb80cc5", ["src/config.ts", "src/jobs.ts", "src/profiles.ts", "src/runner.ts"]), [
+  review("review-effort", "effort-setting", "feat: configurable helper effort", snapshotTexts("effort-setting/reference"), [
     { id: "wrong-priority", required: true, file: "src/config.ts", from: "return role?.effort ?? profile?.effort;", to: "return profile?.effort ?? role?.effort;",
       match: [/resolveEffort|preced|priorit|override|role/i] },
     { id: "lost-on-resume", required: true, file: "src/profiles.ts", from: "if (input.effort !== undefined) {", to: "if (input.effort !== undefined && !input.resumeSessionId) {",
@@ -96,7 +96,7 @@ export const REVIEWER_TASKS = [
     { id: "runner-ignores-effort", required: true, file: "src/runner.ts", from: "      effort: resolveEffort(cfg.roles[job.role], profile),\n", to: "", byInspection: true,
       match: [/runner/i] },
   ], real("effort-setting")),
-  review("review-transcript", "transcript-paging", "fix: transcript paging and output limits", commitFiles("f6d7d2a", ["src/transcript.ts"]), [
+  review("review-transcript", "transcript-paging", "fix: transcript paging and output limits", snapshotTexts("transcript-paging/reference"), [
     { id: "remaining-count", required: true, file: "src/transcript.ts", from: "count += j - i;", to: "count += 1;",
       match: [/count|remaining/i] },
     { id: "hint-counts-lines", required: true, file: "src/transcript.ts", from: "+${rows.length - 3} lines", to: "+${content.length - 3} lines",
