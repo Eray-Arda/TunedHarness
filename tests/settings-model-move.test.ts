@@ -142,6 +142,13 @@ function planState(data: SettingsData, plan: MovePlan): ModelsState {
   return modelsTab.receive(opening.state, { type: "movePlan", plan }, data);
 }
 
+/** The plan with the cursor walked down to option `index`. */
+function toOption(state: ModelsState, data: SettingsData, plan: MovePlan, index: number): ModelsState {
+  let next = state;
+  for (let i = 0; i < plan.models.length + index; i++) next = press(next, data, down);
+  return next;
+}
+
 function reportState(data: SettingsData, report: string[]): ModelsState {
   const plan = planState(data, PLAN);
   return modelsTab.receive(plan, { type: "moved", report }, data);
@@ -299,16 +306,21 @@ describe("the move plan screen", () => {
       expect(result.state.screen.kind).toBe("move");
       expect(moveOf(result.state).phase).toBe("plan");
     }
-    // Space toggles the box but still moves nothing.
-    const toggled = modelsTab.reduce(state, space, data);
+    // Space on a model row changes nothing; on an option it toggles the box but moves nothing.
+    const onModel = modelsTab.reduce(state, space, data);
+    expect(onModel.effects).toEqual([]);
+    expect(moveOf(onModel.state)).toEqual(moveOf(state));
+    const toggled = modelsTab.reduce(toOption(state, data, PLAN, 0), space, data);
     expect(toggled.effects).toEqual([]);
     expect(moveOf(toggled.state).importKeys).toBe(true);
   });
 
   it("up/down moves the cursor and space toggles each option when ticked", () => {
     const data = makeData();
-    const state = planState(data, PLAN);
-    expect(moveOf(state).cursor).toBe(0);
+    expect(moveOf(planState(data, PLAN)).cursor).toBe(0); // the first model
+    const first = PLAN.models.length; // the rows after the models are the options
+    const state = toOption(planState(data, PLAN), data, PLAN, 0);
+    expect(moveOf(state).cursor).toBe(first);
     expect(moveOf(state).importKeys).toBe(false);
     expect(moveOf(state).storeLimits).toBe(false);
 
@@ -323,7 +335,7 @@ describe("the move plan screen", () => {
 
     // Move down to limits, tick it.
     const downed = press(state, data, down);
-    expect(moveOf(downed).cursor).toBe(1);
+    expect(moveOf(downed).cursor).toBe(first + 1);
     const limits = press(downed, data, space);
     expect(moveOf(limits).storeLimits).toBe(true);
     expect(moveOf(limits).importKeys).toBe(false);
@@ -341,10 +353,9 @@ describe("the move plan screen", () => {
       { type: "applyMove", importKeys: true, storeLimits: true, expect: PLAN },
     ]);
 
-    // Cursor stays within the options.
-    expect(moveOf(press(downed, data, down)).cursor).toBe(1);
-    expect(moveOf(press(downed, data, up)).cursor).toBe(0);
-    expect(moveOf(press(press(downed, data, down), data, down)).cursor).toBe(1);
+    // The cursor stops at the last option.
+    expect(moveOf(press(downed, data, down)).cursor).toBe(first + 1);
+    expect(moveOf(press(downed, data, up)).cursor).toBe(first);
     // Unticking works too.
     expect(moveOf(press(keys, data, space)).importKeys).toBe(false);
   });
@@ -375,6 +386,64 @@ describe("the move plan screen", () => {
     expect(text).not.toContain("\u001b");
     expect(text).toContain("evil  moves to shared");
     expect(text).toContain("save MY_KEY from the environment");
+  });
+
+  it("every row of a long plan can be reached, with exact counts of what is hidden", () => {
+    const data = makeData();
+    const models = Array.from({ length: 10 }, (_, i) => ({ name: `model-${i}`, action: "move" as const }));
+    const plans: MovePlan[] = [
+      { models, envKeys: [] },
+      { models, envKeys: [{ name: "K", destination: "http://h:1" }], limits: { contextWindow: 5 } },
+    ];
+    for (const plan of plans) {
+      const total = models.length + (plan.envKeys.length > 0 ? 2 : 0);
+      for (const height of [3, 4, 5, 8, 11, 13, 14]) {
+        let state = planState(data, plan);
+        for (let row = 0; row < total; row++) {
+          const texts = lineTexts(modelsTab.view(state, data, { width: 40, height }));
+          expect(texts.length).toBeLessThanOrEqual(height);
+          for (const text of texts) expect(displayWidth(text)).toBeLessThanOrEqual(40);
+          expect(texts[0]).toBe("Move this repo's models to shared");
+          expect(texts[texts.length - 1]).toBe("Move these models?");
+          const focused = texts.filter((text) => text.startsWith("▸ "));
+          expect(focused.length).toBe(1);
+          if (row < models.length) expect(focused[0]).toContain(`model-${row}  moves to shared`);
+          const hidden = texts.map((text) => /^… (\d+) more (above|below)$/.exec(text)).filter((m) => m !== null);
+          const shown = texts.length - 2 - hidden.length;
+          // From two markers' room on, the counts and the shown rows add up to the whole plan.
+          if (height >= 5) {
+            expect(shown + hidden.reduce((sum, m) => sum + Number(m[1]), 0)).toBe(total);
+          }
+          state = press(state, data, down);
+        }
+        expect(moveOf(state).cursor).toBe(total - 1); // it stops at the last row
+      }
+    }
+    const at = (state: ModelsState) => lineTexts(modelsTab.view(state, data, { width: 40, height: 8 })).slice(1, -1);
+    let state = planState(data, plans[0]!);
+    expect(at(state)).toEqual([
+      "▸ model-0  moves to shared", ...[1, 2, 3, 4].map((i) => `  model-${i}  moves to shared`), "… 5 more below",
+    ]);
+    for (let i = 0; i < 5; i++) state = press(state, data, down);
+    expect(at(state)).toEqual([
+      "… 5 more above", "▸ model-5  moves to shared", ...[6, 7, 8, 9].map((i) => `  model-${i}  moves to shared`),
+    ]);
+    state = press(planState(data, plans[1]!), data, down);
+    for (let i = 0; i < 4; i++) state = press(state, data, down);
+    expect(at(state)).toEqual([
+      "… 4 more above", "  model-4  moves to shared", "▸ model-5  moves to shared",
+      "  model-6  moves to shared", "  model-7  moves to shared", "… 4 more below",
+    ]);
+  });
+
+  it("offers space only on an option and up/down only when there is more than one row", () => {
+    const data = makeData();
+    const plan = planState(data, PLAN);
+    expect(modelsTab.hints(plan, data)[0]).toBe("up/down move  y move  n or esc back");
+    expect(modelsTab.hints(toOption(plan, data, PLAN, 0), data)[0])
+      .toBe("up/down move  space tick  y move  n or esc back");
+    const single: MovePlan = { models: [{ name: "a", action: "move" }], envKeys: [] };
+    expect(modelsTab.hints(planState(data, single), data)[0]).toBe("y move  n or esc back");
   });
 
   it("cuts a long plan with … N more and keeps the question visible at 40x12", () => {
@@ -456,7 +525,7 @@ describe("results, the report and failures", () => {
     const downed = press(state, data, down);
     const next = modelsTab.view(downed, data, { width: 40, height: 6 });
     expect(lineTexts(next).join("\n")).toContain("Report 1");
-    expect(lineTexts(next).join("\n")).not.toContain("Report 0");
+    expect(lineTexts(next)).toContain("▸ Report 1");
     const upped = press(downed, data, up);
     expect(lineTexts(modelsTab.view(upped, data, { width: 40, height: 6 })).join("\n")).toContain("Report 0");
 
@@ -466,8 +535,25 @@ describe("results, the report and failures", () => {
     const bottomLines = modelsTab.view(bottom, data, { width: 40, height: 6 });
     expect(lineTexts(bottomLines).join("\n")).toContain("Report 19");
     expect(bottomLines.length).toBe(6);
+    for (let i = 0; i < 20; i++) bottom = press(bottom, data, down);
+    expect(moveOf(bottom).cursor).toBe(19);
+    // However often down was pressed at the end, one up moves at once.
     const upOne = modelsTab.view(press(bottom, data, up), data, { width: 40, height: 6 });
-    expect(lineTexts(upOne).join("\n")).toContain("Report 19");
+    expect(lineTexts(upOne)).toContain("▸ Report 18");
+
+    // Walking through long entries shows every wrapped line at some point.
+    const long = Array.from({ length: 12 }, (_, i) =>
+      Array.from({ length: 14 }, (_, w) => `e${i}w${w}xxxx`).join(" "));
+    let walk = reportState(data, long);
+    const seen = new Set<string>();
+    for (let i = 0; i < long.length; i++) {
+      const lines = modelsTab.view(walk, data, { width: 40, height: 8 });
+      expect(lines.length).toBe(8);
+      for (const width of lineWidths(lines)) expect(width).toBeLessThanOrEqual(40);
+      for (const word of lineTexts(lines).join(" ").match(/e\d+w\d+xxxx/g) ?? []) seen.add(word);
+      walk = press(walk, data, down);
+    }
+    expect(seen.size).toBe(12 * 14);
 
     // Long lines wrap inside the width.
     const wrapped = reportState(data, ["a very long report line ".repeat(8)]);

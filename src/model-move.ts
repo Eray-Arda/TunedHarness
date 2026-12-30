@@ -278,25 +278,29 @@ function computePlan(
   const seenKeys = new Set<string>();
   let needsContextWindow = false;
   let needsMaxOutputTokens = false;
+  // The key of a model that leaves the repo: only one that lives solely in the environment is
+  // offered. An already shared model counts too, so a move repeated after a failed repo write
+  // offers the key that the first run did not get to save.
+  const offerKey = (profile: Profile): void => {
+    const credName = credentialName(profile);
+    if (credName === undefined || modelKeySource(profile, env) !== "env") return;
+    const destination = destinationOf(profile);
+    if (destination === undefined || seenKeys.has(`${credName}\u0000${destination}`)) return;
+    seenKeys.add(`${credName}\u0000${destination}`);
+    envKeys.push({ name: credName, destination });
+  };
   for (const [name, profile] of repoEntries) {
     const shared = Object.hasOwn(sharedProfiles, name) ? sharedProfiles[name] : undefined;
     if (shared === undefined) {
       models.push({ name, action: "move" });
-      // The moved model's key: only one that lives solely in the environment is offered for import.
-      const credName = credentialName(profile);
-      if (credName !== undefined && modelKeySource(profile, env) === "env") {
-        const destination = destinationOf(profile);
-        if (destination !== undefined && !seenKeys.has(`${credName}\u0000${destination}`)) {
-          seenKeys.add(`${credName}\u0000${destination}`);
-          envKeys.push({ name: credName, destination });
-        }
-      }
+      offerKey(profile);
       if (resolveRuntime(profile) === "claude-code") {
         if (profile.contextWindow === undefined) needsContextWindow = true;
         if (profile.maxOutputTokens === undefined) needsMaxOutputTokens = true;
       }
     } else if (deepEqual(profile, shared) || sharedAddsOnlyInheritedLimits(profile, shared, env)) {
       models.push({ name, action: "drop-duplicate" });
+      offerKey(profile);
     } else {
       models.push({ name, action: "keep-override" });
     }
@@ -807,12 +811,17 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
     try {
       writeAtomic(repoFile, repoNewText);
     } catch (e) {
+      // The advice comes first: a narrow screen cuts the end of a long message.
+      const keyNote = o.importKeys && plan.envKeys.length > 0
+        ? " No key was saved; the next move offers it again."
+        : "";
+      const cause = `${repoFile}: ${errorText(e)}`;
       throw new HarnessError(
         "IO_ERROR",
         sharedNewText !== undefined
-          ? `${repoFile}: the repo config could not be updated after the models were shared (${errorText(e)}). ` +
-            `The models are now in both files, which is harmless: run the move again to drop the duplicates.`
-          : `${repoFile}: the repo config could not be updated (${errorText(e)}); the file was left unchanged.`,
+          ? `The models are shared now, but are still in the repo config too, which is harmless. ` +
+            `Move again to finish.${keyNote} (${cause})`
+          : `The repo config could not be updated and was left unchanged.${keyNote} (${cause})`,
       );
     }
   }
@@ -832,7 +841,7 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
       } catch (e) {
         failedKeyNames.add(name);
         keyLines.push(
-          `Could not save key ${name} (${redact(errorText(e), value)}). The models were still moved; ` +
+          `Could not save key ${name} (${redact(errorText(e), value)}). The rest of the move was completed; ` +
             `save the key later with \`harness settings\`.`,
         );
       }
@@ -841,7 +850,7 @@ function applyMoveLocked(repoRoot: string, o: MoveOptions, env: NodeJS.ProcessEn
 
   const modelLines = plan.models.map(({ name, action }) => {
     if (action === "move") return `Moved model '${name}' to the shared models file and removed it from the repo config.`;
-    if (action === "drop-duplicate") return `Removed the identical duplicate '${name}' from the repo config.`;
+    if (action === "drop-duplicate") return `Removed '${name}' from the repo config; it is already shared.`;
     return `Kept '${name}' in the repo config as an override; it differs from the shared model.`;
   });
   const hintLines: string[] = [];

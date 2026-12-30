@@ -140,6 +140,8 @@ const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const visible = (s: string): string => s.replace(ANSI_RE, "");
 const lastFrame = (output: { chunks: string[] }): string =>
   visible(output.chunks[output.chunks.length - 1] ?? "");
+/** The last frame with wrapped lines joined: a long temp path may break inside a file name. */
+const unwrapped = (output: { chunks: string[] }): string => lastFrame(output).replace(/\s*\n\s*/g, "");
 const configFile = (): string => join(repo, ".harness", "config.yaml");
 const writeConfig = (text: string): void => writeFileSync(configFile(), text);
 
@@ -993,7 +995,7 @@ describe("a blocked repo tab recovers", () => {
       active.push({ input, promise });
       await sleep(20);
       expect(lastFrame(output)).toContain("Invalid config");
-      expect(lastFrame(output)).toContain("config.yaml");
+      expect(unwrapped(output)).toContain("config.yaml");
       input.emitData("a"); // the add wizard must not open on the error screen
       await sleep(20);
       expect(lastFrame(output)).toContain("Invalid config");
@@ -1015,7 +1017,7 @@ describe("a blocked repo tab recovers", () => {
       active.push({ input, promise });
       await sleep(20);
       expect(lastFrame(output)).toContain("Invalid config");
-      expect(lastFrame(output)).toContain("models.yaml");
+      expect(unwrapped(output)).toContain("models.yaml");
       input.emitData("k");
       await sleep(20);
       expect(lastFrame(output)).toContain("Invalid config");
@@ -1036,7 +1038,7 @@ describe("a blocked repo tab recovers", () => {
     active.push({ input, promise });
     await sleep(20);
     expect(lastFrame(output)).toContain("Invalid config");
-    expect(lastFrame(output)).toContain("config.yaml");
+    expect(unwrapped(output)).toContain("config.yaml");
     input.emitData("k"); // no key input opens
     await sleep(20);
     expect(lastFrame(output)).toContain("Invalid config");
@@ -1211,7 +1213,9 @@ profiles:
     const planText = visible(output.chunks.join(""));
     expect(planText).toContain("p  moves to shared");
     expect(planText).toContain("save MOVE_KEY from the environment");
-    // Tick the environment key option, then confirm.
+    // Move past the model to the environment key option, tick it, then confirm.
+    input.emitData(K.down);
+    await sleep(10);
     input.emitData(" ");
     await sleep(10);
     input.emitData("y");

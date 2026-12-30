@@ -216,10 +216,12 @@ When the Models tab opens and this repo's config defines models of its own, one 
 `m` shows a plan first. For each model in this repo:
 
 - not shared yet: moved to `$HARNESS_HOME/models.yaml` with its comments, and removed from the repo config;
-- identical to the shared model of the same name: removed from the repo config;
+- identical to the shared model of the same name, or different only because the shared one stores the limits this repo's model inherits from the environment: removed from the repo config;
 - different under the same name: left in the repo as an override, and the plan says so.
 
-If a moved model's key is only in the environment, it offers to save that key. If inherited `CLAUDE_CODE_MAX_CONTEXT_TOKENS` or `CLAUDE_CODE_MAX_OUTPUT_TOKENS` values apply, it offers to store them on the moved models. At the end it lists what you may now remove by hand, such as a LaunchAgent, without touching it.
+Up / down walk through the models and then the options below them; a long plan says how many rows are hidden above and below. Space ticks an option, `y` moves, and `n` or Esc goes back without changing anything.
+
+If the key of a model that is moved or already shared is only in the environment, it offers to save that key. If inherited `CLAUDE_CODE_MAX_CONTEXT_TOKENS` or `CLAUDE_CODE_MAX_OUTPUT_TOKENS` values apply, it offers to store them on the moved models. At the end it lists what you may now remove by hand, such as a LaunchAgent, without touching it; up / down walk through that report. If the repo config cannot be written after the models were shared, nothing is lost: run the move again and it finishes and offers the key again.
 
 ## Helper MCP servers (`harness mcp`)
 

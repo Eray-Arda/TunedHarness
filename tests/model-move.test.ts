@@ -150,7 +150,7 @@ profiles:
     expect(shared.other!.model).toBe("other-m");
     // The override still wins in this repo; the shared copy of it is untouched.
     expect(loadConfig(repo, env).profiles.other!.model).toBe("repo-m");
-    expect(report.some((line) => line.includes("identical duplicate 'go'"))).toBe(true);
+    expect(report.some((line) => line.includes("Removed 'go' from the repo config; it is already shared."))).toBe(true);
     expect(report.some((line) => line.includes("override") && line.includes("'other'"))).toBe(true);
   });
 
@@ -168,7 +168,7 @@ profiles:
 
     const e = codeOf(() => applyMove(repo, { importKeys: false, storeLimits: false }, env));
     expect(e.code).toBe("IO_ERROR");
-    expect(e.message).toContain("both files");
+    expect(e.message).toMatch(/^The models are shared now, but are still in the repo config too, which is harmless\. Move again to finish\./);
     // The shared file got the model; the repo config still has it.
     expect(readSharedProfiles(env).go!.model).toBe("m1");
     expect(readText(join(sealed, "config.yaml"))).toContain("go:");
@@ -176,9 +176,62 @@ profiles:
     // Once the directory is writable again, the second run drops the duplicates.
     chmodSync(sealed, 0o700);
     const report = applyMove(repo, { importKeys: false, storeLimits: false }, env);
-    expect(report.some((line) => line.includes("identical duplicate 'go'"))).toBe(true);
+    expect(report.some((line) => line.includes("Removed 'go' from the repo config; it is already shared."))).toBe(true);
     expect(readText(join(sealed, "config.yaml"))).not.toContain("go:");
     expect(loadConfig(repo, env).roles.coder!.profile).toBe("go");
+  });
+
+  it("offers a ticked key again after a failed repo write, and saves it on the second move", () => {
+    const { env } = makeHome();
+    const withKey = { ...env, LOCAL_TOKEN: "TOP-SECRET-842" };
+    const repo = mkdtempSync(join(tmpdir(), "harness-move-key-symlink-"));
+    dirs.push(repo);
+    mkdirSync(join(repo, ".harness"));
+    const sealed = mkdtempSync(join(tmpdir(), "harness-move-key-sealed-"));
+    sealedDirs.push(sealed);
+    writeFileSync(join(sealed, "config.yaml"), `roles:
+  coder: { profile: local }
+profiles:
+  local: { backend: custom, baseUrl: "http://h:8080", model: m, tokenEnv: LOCAL_TOKEN }
+`);
+    chmodSync(sealed, 0o500);
+    symlinkSync(join(sealed, "config.yaml"), join(repo, ".harness", "config.yaml"));
+
+    const e = codeOf(() => applyMove(repo, { importKeys: true, storeLimits: false }, withKey));
+    expect(e.code).toBe("IO_ERROR");
+    expect(e.message).toContain("No key was saved; the next move offers it again.");
+    expect(e.message).not.toContain("TOP-SECRET-842");
+    expect(listModelKeys(withKey)).toEqual([]);
+    // Without a ticked key the error does not talk about keys.
+    expect(codeOf(() => applyMove(repo, { importKeys: false, storeLimits: false }, withKey)).message)
+      .not.toContain("No key was saved");
+
+    chmodSync(sealed, 0o700);
+    const plan = planMove(repo, withKey);
+    expect(plan).toEqual({
+      models: [{ name: "local", action: "drop-duplicate" }],
+      envKeys: [{ name: "LOCAL_TOKEN", destination: "http://h:8080" }],
+    });
+    const report = applyMove(repo, { importKeys: true, storeLimits: false, expect: plan }, withKey);
+    expect(report).toContain("Saved key LOCAL_TOKEN for http://h:8080.");
+    expect(report.join("\n")).not.toContain("TOP-SECRET-842");
+    expect(listModelKeys(withKey)).toEqual([{ name: "LOCAL_TOKEN", destination: "http://h:8080" }]);
+    expect(readText(join(sealed, "config.yaml"))).not.toContain("local:");
+  });
+
+  it("does not offer the key of a model that stays as an override", () => {
+    const { env } = makeHome(`profiles:
+  local: { backend: custom, baseUrl: "http://h:8080", model: other, tokenEnv: LOCAL_TOKEN }
+`);
+    const repo = makeRepo(`roles:
+  coder: { profile: local }
+profiles:
+  local: { backend: custom, baseUrl: "http://h:8080", model: m, tokenEnv: LOCAL_TOKEN }
+`);
+    expect(planMove(repo, { ...env, LOCAL_TOKEN: "x-842" })).toEqual({
+      models: [{ name: "local", action: "keep-override" }],
+      envKeys: [],
+    });
   });
 
   it("drops a duplicate after a failed repo write stored inherited limits on the shared copy", () => {
@@ -206,7 +259,7 @@ profiles:
 
     chmodSync(sealed, 0o700);
     const report = applyMove(repo, { importKeys: false, storeLimits: true }, envLimits);
-    expect(report.some((line) => line.includes("identical duplicate 'go'"))).toBe(true);
+    expect(report.some((line) => line.includes("Removed 'go' from the repo config; it is already shared."))).toBe(true);
     expect(readText(join(sealed, "config.yaml"))).not.toContain("go:");
     expect(loadConfig(repo, envLimits).roles.coder!.profile).toBe("go");
 
@@ -505,7 +558,7 @@ profiles:
     const badValue = "line-one\nline-two";
     const report2 = applyMove(repo2, { importKeys: true, storeLimits: false }, { ...env2, OPENCODE_API_KEY: badValue });
     expect(report2.some((line) => line.startsWith("Could not save key OPENCODE_API_KEY"))).toBe(true);
-    expect(report2.some((line) => line.includes("The models were still moved"))).toBe(true);
+    expect(report2.some((line) => line.includes("The rest of the move was completed"))).toBe(true);
     expect(report2.every((line) => !line.includes("You can now remove OPENCODE_API_KEY"))).toBe(true);
     for (const line of report2) {
       expect(line).not.toContain("line-one");

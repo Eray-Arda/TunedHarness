@@ -22,11 +22,9 @@ export interface MoveScreenState {
   /** Tick boxes on the plan screen; both start unticked. */
   importKeys: boolean;
   storeLimits: boolean;
-  /** Cursor over the offered option rows (0 when there are none). */
+  /** The focused row: on the plan its models, then its options; on the report its lines. */
   cursor: number;
   report?: string[];
-  /** First wrapped report line shown; the view clamps it to the screen. */
-  scroll: number;
   /** Set once y emitted applyMove, so a second y before the report emits nothing. */
   sent?: boolean;
 }
@@ -56,7 +54,6 @@ export function startMove(backSelected: string): MoveScreenState {
     importKeys: false,
     storeLimits: false,
     cursor: 0,
-    scroll: 0,
   };
 }
 
@@ -110,9 +107,15 @@ export function receiveMove(
   }
   if (result.type === "moved") {
     if (state.phase !== "plan") return state;
-    return { ...state, phase: "report", report: result.report, scroll: 0, sent: false };
+    return { ...state, phase: "report", report: result.report, cursor: 0, sent: false };
   }
   return state;
+}
+
+/** One step up or down over `rows` rows, staying inside them. */
+function moveCursor(state: MoveScreenState, direction: "up" | "down", rows: number): MoveReduceResult {
+  const cursor = Math.max(0, Math.min(state.cursor + (direction === "up" ? -1 : 1), rows - 1));
+  return { state: cursor === state.cursor ? state : { ...state, cursor }, effects: [] };
 }
 
 export function reduceMove(
@@ -132,12 +135,8 @@ export function reduceMove(
 
   if (state.phase === "report") {
     if (key.name === "enter" || key.name === "escape") return leave;
-    if (key.name === "up") {
-      const scroll = Math.max(0, state.scroll - 1);
-      return scroll === state.scroll ? { state, effects: [] } : { state: { ...state, scroll }, effects: [] };
-    }
-    if (key.name === "down") {
-      return { state: { ...state, scroll: state.scroll + 1 }, effects: [] };
+    if (key.name === "up" || key.name === "down") {
+      return moveCursor(state, key.name, state.report?.length ?? 0);
     }
     return { state, effects: [] };
   }
@@ -152,15 +151,12 @@ export function reduceMove(
   }
   const options = moveOptions(plan);
   if (key.name === "up" || key.name === "down") {
-    if (options.length === 0) return { state, effects: [] };
-    const delta = key.name === "up" ? -1 : 1;
-    const cursor = Math.min(Math.max(state.cursor + delta, 0), options.length - 1);
-    return cursor === state.cursor ? { state, effects: [] } : { state: { ...state, cursor }, effects: [] };
+    return moveCursor(state, key.name, plan.models.length + options.length);
   }
   if (key.name === "char" && key.ch === " ") {
-    if (options.length === 0) return { state, effects: [] };
-    const cursor = Math.min(Math.max(state.cursor, 0), options.length - 1);
-    const option = options[cursor]!;
+    const option = options[state.cursor - plan.models.length];
+    // A model row has nothing to tick.
+    if (option === undefined) return { state, effects: [] };
     if (option.id === "keys") {
       return { state: { ...state, importKeys: !state.importKeys }, effects: [] };
     }
@@ -211,6 +207,37 @@ function clipLine(line: Line, width: number): Line {
   return out;
 }
 
+/**
+ * The part of `lines` that fits `budget` rows and contains the focused lines [from, to), with dim
+ * markers counting the lines hidden above and below. A focused entry taller than the window shows
+ * its beginning. One row of room shows the focused line only, two rows add one marker.
+ */
+function windowAround(lines: Line[], from: number, to: number, budget: number, width: number): Line[] {
+  const total = lines.length;
+  if (total <= budget) return lines;
+  if (budget <= 0) return [];
+  const marker = (count: number, side: "above" | "below"): Line =>
+    [span(truncate(`… ${count} more ${side}`, width), "dim")];
+  if (budget === 1) return lines.slice(from, from + 1);
+  if (budget === 2) {
+    const below = total - from - 1;
+    return below > 0
+      ? [lines[from]!, marker(below, "below")]
+      : [marker(from, "above"), lines[from]!];
+  }
+  // One marker when the focus fits on the first or the last page, else one on each side.
+  const page = budget - 1;
+  if (from === 0 || to <= page) return [...lines.slice(0, page), marker(total - page, "below")];
+  if (from >= total - page) return [marker(total - page, "above"), ...lines.slice(total - page)];
+  const rows = budget - 2;
+  const start = from - Math.max(0, Math.floor((rows - (to - from)) / 2));
+  return [
+    marker(start, "above"),
+    ...lines.slice(start, start + rows),
+    marker(total - start - rows, "below"),
+  ];
+}
+
 function loadingLines(width: number, height: number): Line[] {
   const lines: Line[] = [
     [span(truncate("Move this repo's models to shared", width), "bold")],
@@ -232,18 +259,21 @@ function planLines(state: MoveScreenState, width: number, height: number): Line[
 
   const lines: Line[] = [[span(truncate("Move this repo's models to shared", width), "bold")]];
   const content: Line[] = [];
-  for (const model of plan.models) {
+  plan.models.forEach((model, i) => {
+    const focused = i === state.cursor;
     const phrase = model.action === "move"
       ? "moves to shared"
       : model.action === "drop-duplicate"
         ? "already shared, removed here"
         : "differs from shared, stays in this repo";
-    content.push([span(truncate(`${safeText(model.name)}  ${phrase}`, width))]);
-  }
+    content.push([
+      span(focused ? "▸ " : "  ", focused ? "accent" : undefined),
+      span(truncate(`${safeText(model.name)}  ${phrase}`, Math.max(1, width - 2)), focused ? "bold" : undefined),
+    ]);
+  });
   const options = moveOptions(plan);
-  const cursor = Math.min(Math.max(state.cursor, 0), Math.max(0, options.length - 1));
   options.forEach((option, i) => {
-    const focused = i === cursor;
+    const focused = plan.models.length + i === state.cursor;
     const on = option.id === "keys" ? state.importKeys : state.storeLimits;
     const prefix = focused ? "▸ " : "  ";
     const box = on ? "[x] " : "[ ] ";
@@ -256,41 +286,27 @@ function planLines(state: MoveScreenState, width: number, height: number): Line[
   });
 
   const budget = Math.max(0, height - lines.length - footer.length);
-  let shown: Line[];
-  if (content.length <= budget) {
-    shown = content;
-  } else if (budget <= 0) {
-    shown = [];
-  } else if (budget === 1) {
-    shown = [[span(truncate(`… ${content.length} more`, width), "dim")]];
-  } else {
-    const rows = budget - 1;
-    const cursorIndex = options.length > 0 ? plan.models.length + cursor : 0;
-    let start = Math.max(0, cursorIndex - Math.floor(rows / 2));
-    start = Math.min(start, Math.max(0, content.length - rows));
-    shown = content.slice(start, start + rows);
-    shown.push([span(truncate(`… ${content.length - rows} more`, width), "dim")]);
-  }
-  lines.push(...shown);
+  lines.push(...windowAround(content, state.cursor, state.cursor + 1, budget, width));
   lines.push(...footer);
   return lines.slice(0, height);
 }
 
 function reportLines(state: MoveScreenState, width: number, height: number): Line[] {
   const report = state.report ?? [];
-  const wrapped: Line[] = [];
-  if (report.length === 0) {
-    wrapped.push([span(truncate("Done.", width), "dim")]);
-  } else {
-    for (const line of report) {
-      for (const part of wrap(safeText(line), width)) {
-        wrapped.push([span(part)]);
-      }
-    }
-  }
-  const maxScroll = Math.max(0, wrapped.length - height);
-  const scroll = Math.min(Math.max(0, Math.floor(state.scroll)), maxScroll);
-  return wrapped.slice(scroll, scroll + height);
+  if (report.length === 0) return [[span(truncate("Done.", width), "dim")]];
+  const lines: Line[] = [];
+  let from = 0;
+  let to = 1;
+  report.forEach((entry, i) => {
+    const focused = i === state.cursor;
+    if (focused) from = lines.length;
+    wrap(safeText(entry), Math.max(1, width - 2)).forEach((part, j) => {
+      const first = focused && j === 0;
+      lines.push([span(first ? "▸ " : "  ", first ? "accent" : undefined), span(part)]);
+    });
+    if (focused) to = lines.length;
+  });
+  return windowAround(lines, from, to, height, width);
 }
 
 export function moveView(
@@ -319,12 +335,23 @@ function sortHints(hints: string[]): string[] {
 export function moveHints(state: MoveScreenState, _data: SettingsData): string[] {
   if (state.phase === "loading") return sortHints(["esc back"]);
   if (state.phase === "report") {
-    return sortHints(["up/down scroll  enter or esc back", "enter or esc back", "esc back"]);
+    return sortHints([
+      ...((state.report?.length ?? 0) > 1 ? ["up/down scroll  enter or esc back"] : []),
+      "enter or esc back",
+      "esc back",
+    ]);
   }
   const plan = state.plan;
   if (plan === undefined) return sortHints(["esc back"]);
-  if (!planHasWork(plan)) return sortHints(["n or esc back", "esc back"]);
-  if (moveOptions(plan).length > 0) {
+  if (!planHasWork(plan)) {
+    return sortHints([
+      ...(plan.models.length > 1 ? ["up/down move  n or esc back"] : []),
+      "n or esc back",
+      "esc back",
+    ]);
+  }
+  const options = moveOptions(plan);
+  if (state.cursor >= plan.models.length && options.length > 0) {
     return sortHints([
       "up/down move  space tick  y move  n or esc back",
       "space tick  y move  n or esc back",
@@ -332,5 +359,9 @@ export function moveHints(state: MoveScreenState, _data: SettingsData): string[]
       "n or esc back",
     ]);
   }
-  return sortHints(["y move  n or esc back", "n or esc back"]);
+  return sortHints([
+    ...(plan.models.length + options.length > 1 ? ["up/down move  y move  n or esc back"] : []),
+    "y move  n or esc back",
+    "n or esc back",
+  ]);
 }
