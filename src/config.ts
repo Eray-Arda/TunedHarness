@@ -121,7 +121,10 @@ export interface HarnessConfig {
     setup?: string;
     /** Optional command run via `sh -c` inside the worktree just before it is removed. */
     teardown?: string;
+    /** Paths symlinked from the main tree. A Claude Code helper's sandbox cannot read through the link. */
     link: string[];
+    /** Paths copied from the main tree, so a helper can read and write its own copy. */
+    copy: string[];
     /** Auto-prune merged/cancelled/failed jobs whose endedAt is older than this many days; unset disables. */
     retainDays?: number;
   };
@@ -413,10 +416,24 @@ export const configSchema = z.object({
       setup: z.string().optional(),
       teardown: z.string().optional(),
       link: z.array(linkPath).default([]),
+      copy: z.array(linkPath).default([]),
       retainDays: z.number().positive().optional(),
     })
-    .default({ link: [] }),
+    .superRefine((wt, ctx) => {
+      const inside = (a: string, b: string) => a === b || a.startsWith(`${b}/`);
+      for (const path of wt.copy) {
+        if (wt.link.some((l) => inside(path, l) || inside(l, path))) {
+          ctx.addIssue({ code: "custom", path: ["copy"], message: `'${path}' overlaps a worktree.link path; a path cannot be in both worktree.link and worktree.copy` });
+        }
+      }
+    })
+    .default({ link: [], copy: [] }),
 });
+
+/** Paths the harness puts in a worktree from the main tree: never committed or merged, whether linked or copied. */
+export function sharedWorktreePaths(worktree: Pick<HarnessConfig["worktree"], "link" | "copy">): string[] {
+  return [...worktree.link, ...worktree.copy];
+}
 
 /** Where a profile came from when repo and shared `models.yaml` are merged. */
 export type ProfileSource = "shared" | "repo" | "repo-override";
@@ -623,7 +640,8 @@ ${profiles}# helper:
 # worktree:
 #   setup: npm ci           # run via sh -c inside each new worktree
 #   teardown: rm -rf ./dist # optional; runs UNSANDBOXED in a tree the helper edited, before removal (2 min timeout; failures logged to teardown.log, never block removal)
-#   link: [node_modules]    # paths symlinked from the main tree
+#   copy: [node_modules]    # gitignored paths copied from the main tree, so helpers can run tools from them; verify always gets a fresh copy
+#   link: [big-assets]      # paths symlinked from the main tree; Claude Code helpers cannot read them, verify can
 #   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;
 }

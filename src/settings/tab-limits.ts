@@ -50,6 +50,7 @@ export const limitsRows: LimitsRow[] = [
   { group: "Worktrees", label: "setup", path: ["worktree", "setup"], kind: "text" },
   { group: "Worktrees", label: "teardown", path: ["worktree", "teardown"], kind: "text", unsandboxed: true },
   { group: "Worktrees", label: "linked paths", path: ["worktree", "link"], kind: "list" },
+  { group: "Worktrees", label: "copied paths", path: ["worktree", "copy"], kind: "list" },
   { group: "Worktrees", label: "days to keep", path: ["worktree", "retainDays"], kind: "number", unit: "days", unsetText: "none" },
   { group: "Mode", label: "mode", path: [], kind: "mode" },
 ];

@@ -39,8 +39,9 @@ const ROW = {
   setup: 16,
   teardown: 17,
   link: 18,
-  retainDays: 19,
-  mode: 20,
+  copy: 19,
+  retainDays: 20,
+  mode: 21,
 } as const;
 
 /** Build SettingsData whose `config` is the schema's effective view of `rawRepo`. */

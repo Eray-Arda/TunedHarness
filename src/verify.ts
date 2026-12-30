@@ -8,6 +8,7 @@ import {
   loadConfig,
   mcpEnvNames,
   type HarnessConfig,
+  sharedWorktreePaths,
 } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { readVerifyCache, resolveVerifyCacheContext, writeVerifyCache } from "./verify-cache.js";
@@ -420,7 +421,7 @@ function discoveredHelper(cwd: string): HarnessConfig["helper"] | undefined {
 
 /**
  * Run the configured `verify` command in `cwd` with the harness's usual environment and secret scrubbing.
- * Passing results are cached by command + git tree sha + a fingerprint of the configured `worktree.link`
+ * Passing results are cached by command + git tree sha + a fingerprint of the configured `worktree.link` and `worktree.copy`
  * paths for clean worktrees; a hit does not spawn the sandbox and returns the stored record with `cached: true`.
  * `opts.run` overrides the sandboxed runner for tests; `opts.link` overrides the configured link list.
  * `opts.helper` supplies MCP env names to scrub; when omitted the main repo config is loaded best-effort.
@@ -440,7 +441,7 @@ export async function runConfiguredVerification(
       let linkPaths = opts.link;
       if (linkPaths === undefined && base) {
         try {
-          linkPaths = loadConfig(base.repoRoot).worktree.link;
+          linkPaths = sharedWorktreePaths(loadConfig(base.repoRoot).worktree);
         } catch { /* no usable config: no linked paths to fingerprint */ }
       }
       cacheCtx = linkPaths && linkPaths.length > 0

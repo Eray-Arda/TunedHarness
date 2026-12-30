@@ -1,6 +1,7 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { HarnessError } from "./errors.js";
 import type { HarnessConfig } from "./config.js";
 
@@ -323,6 +324,46 @@ export function linkWorktreePaths(repoRoot: string, wtPath: string, link: string
     if (!existsSync(src) || existsSync(dest)) continue;
     mkdirSync(dirname(dest), { recursive: true });
     symlinkSync(src, dest);
+  }
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Copy `copy` paths from the main tree into a worktree, sharing disk blocks where the file system can
+ * (APFS, Btrfs, XFS). An existing path is kept, unless `refresh` is set: then it is replaced, so that a
+ * check never runs on dependencies a helper changed. Paths with tracked files are the project's own
+ * content and are never replaced.
+ */
+export async function copyWorktreePaths(
+  repoRoot: string,
+  wtPath: string,
+  copy: string[],
+  opts: { refresh?: boolean } = {},
+): Promise<void> {
+  const root = realpathSync(wtPath);
+  for (const rel of copy) {
+    const src = join(repoRoot, rel);
+    const dest = join(root, rel);
+    // A helper may have swapped a parent directory for a link: never delete or write through it.
+    let parent = dirname(dest);
+    while (lstatSync(parent, { throwIfNoEntry: false }) === undefined) parent = dirname(parent);
+    const real = realpathSync(parent);
+    if (real !== root && !real.startsWith(root + sep)) {
+      throw new HarnessError("COPY_FAILED", `worktree.copy path '${rel}' leads outside the worktree`);
+    }
+    if (lstatSync(dest, { throwIfNoEntry: false }) !== undefined) {
+      if (!opts.refresh || worktreeGit(wtPath, ["ls-files", "-z", "--", `:(literal)${rel}`]) !== "") continue;
+      rmSync(dest, { recursive: true, force: true });
+    }
+    if (!existsSync(src)) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    const flags = process.platform === "darwin" ? ["-Rc"] : ["-R", "--reflink=auto"];
+    try {
+      await execFileAsync("cp", [...flags, realpathSync(src), dest]);
+    } catch (e) {
+      throw new HarnessError("COPY_FAILED", `could not copy worktree.copy path '${rel}': ${gitFailMessage(e).slice(-1000)}`);
+    }
   }
 }
 
