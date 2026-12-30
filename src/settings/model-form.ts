@@ -149,6 +149,7 @@ export function keyStateWord(source: ModelKeySource): string {
   switch (source) {
     case "saved": return "key saved";
     case "env": return "key from environment";
+    case "env-refused": return "environment key not used";
     case "not-needed": return "key not needed";
     case "login": return "Claude login";
     case "missing": return "key missing";

@@ -149,6 +149,14 @@ helper:
       command: npx
       env: [MCP_SHARED_TOKEN]
 `);
+    // The user's own shared models send this variable to the same server.
+    writeFileSync(modelsFile({ HARNESS_HOME: home }), `profiles:
+  mine:
+    backend: custom
+    baseUrl: http://localhost:8086
+    model: m
+    tokenEnv: MCP_SHARED_TOKEN
+`);
     setKey("MCP_SHARED_TOKEN", "stored-token-value", { HARNESS_HOME: home });
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HARNESS_HOME: home };
     const lines: string[] = [];

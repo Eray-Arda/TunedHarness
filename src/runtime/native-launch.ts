@@ -5,6 +5,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { credentialName, isReservedMcpEnvName, NO_KEY_TOKEN, type Effort, type HarnessConfig, type NativeConfig, type Profile, type ThinkingFormat, serversForRole } from "../config.js";
 import { HarnessError } from "../errors.js";
+import { envModelKey, modelKeyError } from "../model-keys.js";
 import { harnessHome } from "../paths.js";
 import type { HelperLaunch } from "../profiles.js";
 import type { McpCacheProxyConfig } from "../mcp-cache.js";
@@ -173,10 +174,11 @@ function writePrivate(file: string, value: unknown): void {
 
 export function buildNativeLaunch(input: NativeLaunchInput): HelperLaunch {
   const credential = nativeCredentialName(input.profile);
-  // A saved key (modelKey) wins over the environment variable; it is sent only to the route
-  // variable below, never placed into the environment under the credential's own name.
-  const token = input.modelKey ?? (credential !== undefined ? input.env[credential] : undefined);
-  if (credential && !token) throw new HarnessError("MISSING_TOKEN", `Profile '${input.profileName}' needs ${credential}, or save the key with \`harness settings\`.`);
+  // A saved key (modelKey) wins over the environment variable, which counts only when the user
+  // allows it for this server; the token is sent only to the route variable below, never placed
+  // into the environment under the credential's own name.
+  const token = input.modelKey ?? envModelKey(input.profile, input.env);
+  if (credential && !token) throw modelKeyError(input.profileName, input.profile, input.env);
   const servers = serversForRole(input.helper, input.role);
   for (const [name, server] of Object.entries(servers)) {
     for (const key of server.env ?? []) {

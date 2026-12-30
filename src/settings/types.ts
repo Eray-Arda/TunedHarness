@@ -36,7 +36,8 @@ export interface KeyRow {
   destination?: string;
   /** Model or server names that use this key; empty when nothing here uses it. */
   usedBy: string[];
-  state: "saved" | "env" | "missing";
+  /** "env-refused": set in the environment, but not used for this destination (see `envKeyAllowed`). */
+  state: "saved" | "env" | "env-refused" | "missing";
 }
 
 /** Everything the tabs show, loaded once and reloaded after every save. */

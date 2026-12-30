@@ -8,7 +8,7 @@ import {
 import { HarnessError } from "./errors.js";
 import { repoRootOf } from "./git.js";
 import { keyStatus, launchEnv } from "./helper-mcp/keys.js";
-import { modelKeySource, type ModelKeySource } from "./model-keys.js";
+import { envKeyRefusal, modelKeySource, type ModelKeySource } from "./model-keys.js";
 import { getMode } from "./state.js";
 import { harnessHome } from "./paths.js";
 import { verifySandboxAvailable } from "./verify.js";
@@ -18,6 +18,7 @@ import { NATIVE_VERSION, resolveNativeInstallation } from "./runtime/native-laun
 const KEY_STATE_TEXT: Record<ModelKeySource, string> = {
   saved: "key saved",
   env: "key from environment",
+  "env-refused": "key in environment, not used for this address (run `harness settings`)",
   "not-needed": "key not needed",
   login: "uses your Claude login",
   missing: "key missing (run `harness settings`)",
@@ -74,6 +75,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
   if (cfg) {
     const required = new Set<string>();
     const missing = new Set<string>();
+    const refused = new Set<string>();
     const mcpNames = mcpEnvNames(cfg.helper);
     const mcpStatus = new Map(keyStatus(mcpNames, env).map((s) => [s.name, s] as const));
     // Launch environment: process env plus stored MCP keys, so a stored key of the same name counts.
@@ -100,14 +102,20 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       const state = keyState(profile);
       // A damaged store leaves the state unknown; fall back to the launch environment.
       if (state === undefined ? !launch[name] : state === "missing") missing.add(name);
+      if (state === "env-refused") refused.add(envKeyRefusal(profile, launch) ?? name);
     }
     for (const name of mcpNames) {
       required.add(name);
       if (!mcpStatus.get(name)?.set) missing.add(name);
     }
+    for (const refusal of refused) {
+      warn("tokens", `${refusal}; if you trust this address, save the key for it with \`harness settings\` or add the model to your shared models (helpers using it fail dispatch)`);
+    }
     if (missing.size > 0) {
       const who = mcpNames.length > 0 ? "helpers and MCP servers" : "helpers using those profiles";
       warn("tokens", `missing from this environment: ${[...missing].join(", ")} (${who} fail dispatch)`);
+    } else if (refused.size > 0) {
+      // The warnings above already say which variables are not used.
     } else if (required.size > 0) {
       ok("tokens", `${[...required].join(", ")} set (values not shown)`);
     } else {

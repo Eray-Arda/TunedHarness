@@ -1214,7 +1214,7 @@ profiles:
     await waitFor(() => visible(output.chunks.join("")).includes("Move these models?"));
     const planText = visible(output.chunks.join(""));
     expect(planText).toContain("p  moves to shared");
-    expect(planText).toContain("save MOVE_KEY from the environment");
+    expect(planText).toContain("save MOVE_KEY for http://h:8080 from the environment");
     // Move past the model to the environment key option, tick it, then confirm.
     input.emitData(K.down);
     await sleep(10);

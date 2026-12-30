@@ -43,7 +43,10 @@ import { modelsFile } from "./shared-models.js";
 /** What a move would do: every repo model's fate, the keys it could import, and inherited limits. */
 export interface MovePlan {
   models: { name: string; action: "move" | "drop-duplicate" | "keep-override" }[];
-  /** Keys needed by moved models that are only in the environment; names and destinations, never values. */
+  /**
+   * Keys needed by moved models that are only in the environment; names and destinations, never values.
+   * Once a model is shared its variable may be sent to that destination, so the screen shows both.
+   */
   envKeys: { name: string; destination: string }[];
   /** Inherited CLAUDE_CODE_MAX_* values, offered only for limits a moved claude-code model lacks. */
   limits?: { contextWindow?: number; maxOutputTokens?: number };
@@ -279,11 +282,14 @@ function computePlan(
   let needsContextWindow = false;
   let needsMaxOutputTokens = false;
   // The key of a model that leaves the repo: only one that lives solely in the environment is
-  // offered. An already shared model counts too, so a move repeated after a failed repo write
+  // offered, also when it may not be used for a repo model's address yet: the user confirms that
+  // address here. An already shared model counts too, so a move repeated after a failed repo write
   // offers the key that the first run did not get to save.
   const offerKey = (profile: Profile): void => {
     const credName = credentialName(profile);
-    if (credName === undefined || modelKeySource(profile, env) !== "env") return;
+    if (credName === undefined) return;
+    const source = modelKeySource(profile, env);
+    if (source !== "env" && source !== "env-refused") return;
     const destination = destinationOf(profile);
     if (destination === undefined || seenKeys.has(`${credName}\u0000${destination}`)) return;
     seenKeys.add(`${credName}\u0000${destination}`);

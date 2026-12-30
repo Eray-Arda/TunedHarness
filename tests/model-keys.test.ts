@@ -67,8 +67,12 @@ describe("model key store", () => {
     saveModelKey({ name: "LOCAL_TOKEN", destination: "https://h.test" }, "saved-value", envAt());
     expect(resolveModelKey(profile, E)).toBe("saved-value");
     expect(modelKeySource(profile, E)).toBe("saved");
-    // Without a saved key the environment variable is used and reported as "env".
+    // Without a saved key the environment variable is used and reported as "env", once the user's
+    // own shared models send it to this server.
     deleteModelKey({ name: "LOCAL_TOKEN", destination: "https://h.test" }, envAt());
+    expect(resolveModelKey(profile, E)).toBeUndefined();
+    expect(modelKeySource(profile, E)).toBe("env-refused");
+    writeFileSync(join(home, "models.yaml"), JSON.stringify({ profiles: { shared: profile } }));
     expect(resolveModelKey(profile, E)).toBe("env-value");
     expect(modelKeySource(profile, E)).toBe("env");
     expect(modelKeySource(profile, { HARNESS_HOME: home })).toBe("missing");

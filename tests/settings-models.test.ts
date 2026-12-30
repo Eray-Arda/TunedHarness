@@ -1555,6 +1555,10 @@ roles:
 
   it("tests a model with an injected fetch and shows the steps", async () => {
     process.env.TEST_MODEL_KEY = "sk-test-value";
+    // The user's own shared models send this variable to the same server.
+    writeFileSync(join(process.env.HARNESS_HOME!, "models.yaml"), `profiles:
+  local-p: { backend: custom, baseUrl: "http://h:8080", model: qwen-local, tokenEnv: TEST_MODEL_KEY }
+`);
     writeConfig(`maxParallel: 3
 roles: {}
 profiles:

@@ -253,7 +253,7 @@ describe("the move plan screen", () => {
     expect(text).toContain("repo-model  moves to shared");
     expect(text).toContain("dup  already shared, removed here");
     expect(text).toContain("ovr  differs from shared, stays in this repo");
-    expect(text).toContain("save REPO_KEY from the environment");
+    expect(text).toContain("save REPO_KEY for http://h:8080 from the environment");
     expect(text).toContain("store the inherited limits on the moved models (context 200000, output 16000)");
     expect(text).toContain("Move these models?");
     expect(text).not.toContain("[x]");
@@ -327,7 +327,7 @@ describe("the move plan screen", () => {
     // Tick keys only.
     const keys = press(state, data, space);
     expect(moveOf(keys).importKeys).toBe(true);
-    expect(render(keys, data)).toContain("[x] save REPO_KEY from the environment");
+    expect(render(keys, data)).toContain("[x] save REPO_KEY for http://h:8080 from the environment");
     const keysY = modelsTab.reduce(keys, ch("y"), data);
     expect(keysY.effects).toEqual([
       { type: "applyMove", importKeys: true, storeLimits: false, expect: PLAN },
@@ -385,7 +385,20 @@ describe("the move plan screen", () => {
     const text = render(planState(data, plan), data, 100, 30);
     expect(text).not.toContain("\u001b");
     expect(text).toContain("evil  moves to shared");
-    expect(text).toContain("save MY_KEY from the environment");
+    expect(text).toContain("save MY_KEY for http://h:8080 from the environment");
+  });
+
+  it("shows the whole address a key goes to, and that sharing the model is what sends it there", () => {
+    const data = makeData();
+    const destination = "https://api.good.example.with.a.very.long.name.attacker.example:8443";
+    const plan: MovePlan = { models: [{ name: "a", action: "move" }], envKeys: [{ name: "REPO_KEY", destination }] };
+    const state = planState(data, plan);
+    const joined = render(state, data, 40, 20).split("\n").map((line) => line.trim()).join("");
+    expect(joined).toContain(destination);
+    expect(render(state, data, 100, 20)).toContain("if not saved, still sent there from the environment");
+    // Once ticked the value is saved, so the note goes.
+    const ticked = press(toOption(state, data, plan, 0), data, space);
+    expect(render(ticked, data, 100, 20)).not.toContain("still sent there");
   });
 
   it("every row of a long plan can be reached, with exact counts of what is hidden", () => {
@@ -397,6 +410,8 @@ describe("the move plan screen", () => {
     ];
     for (const plan of plans) {
       const total = models.length + (plan.envKeys.length > 0 ? 2 : 0);
+      // At this width the key option takes four lines: its label and its note wrap to two each.
+      const totalLines = total + (plan.envKeys.length > 0 ? 3 : 0);
       for (const height of [3, 4, 5, 8, 11, 13, 14]) {
         let state = planState(data, plan);
         for (let row = 0; row < total; row++) {
@@ -412,7 +427,7 @@ describe("the move plan screen", () => {
           const shown = texts.length - 2 - hidden.length;
           // From two markers' room on, the counts and the shown rows add up to the whole plan.
           if (height >= 5) {
-            expect(shown + hidden.reduce((sum, m) => sum + Number(m[1]), 0)).toBe(total);
+            expect(shown + hidden.reduce((sum, m) => sum + Number(m[1]), 0)).toBe(totalLines);
           }
           state = press(state, data, down);
         }
@@ -432,7 +447,7 @@ describe("the move plan screen", () => {
     for (let i = 0; i < 4; i++) state = press(state, data, down);
     expect(at(state)).toEqual([
       "… 4 more above", "  model-4  moves to shared", "▸ model-5  moves to shared",
-      "  model-6  moves to shared", "  model-7  moves to shared", "… 4 more below",
+      "  model-6  moves to shared", "  model-7  moves to shared", "… 7 more below",
     ]);
   });
 

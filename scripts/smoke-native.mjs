@@ -190,6 +190,11 @@ helper:
   maxTurns: 40
 `);
 
+  // A token from the environment is only sent where the user's shared models say so.
+  if (custom) {
+    writeFileSync(join(harnessHomeDir, "models.yaml"), `profiles:\n  go-native:\n    runtime: deepseek-harness\n${profileYaml}\n`, { mode: 0o600 });
+  }
+
   // Keep the scratch harness home isolated, but point the runner at the already-resolved
   // installation so a managed runtime under the user's real HARNESS_HOME is still found.
   process.env.HARNESS_HOME = harnessHomeDir;

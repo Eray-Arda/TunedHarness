@@ -32,6 +32,8 @@ const names = ["OTHER_TOKEN", "OPENCODE_API_KEY", "OWN_TOKEN"];
 
 function launch(profile: Profile, extra: Partial<Parameters<typeof buildHelperLaunch>[0]> = {}) {
   const root = tmp();
+  // The user's own shared models allow a custom profile's variable for its server (envKeyAllowed).
+  if (profile.backend === "custom") writeFileSync(join(root, "models.yaml"), JSON.stringify({ profiles: { shared: profile } }));
   const l = buildHelperLaunch({
     profileName: "p", profile, role: "coder", worktree: join(root, "wt"), prompt: "t", effort: "high",
     env: { ...env, HARNESS_HOME: root }, configRoot: join(root, "runs"), tokenEnvNames: names, ...extra,

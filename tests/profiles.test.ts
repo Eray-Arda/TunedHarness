@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { buildHelperLaunch, HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
@@ -11,6 +11,10 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "harness-home-"));
 });
 const GO = "https://opencode.ai/inference/go/anthropic";
+/** The user's own shared model that lets a variable go to this server (see envKeyAllowed). */
+function shareModel(baseUrl: string, tokenEnv: string): void {
+  writeFileSync(join(home, "models.yaml"), JSON.stringify({ profiles: { shared: { backend: "custom", model: "m", baseUrl, tokenEnv } } }));
+}
 function build(
   profile: any,
   env: Record<string, string>,
@@ -191,6 +195,7 @@ describe("buildHelperLaunch", () => {
   });
 
   it("custom: baseUrl and tokenEnv", () => {
+    shareModel("https://x.example/api", "MY_TOK");
     const l = build({ backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "MY_TOK" }, { MY_TOK: "secret9" });
     expect(l.env.ANTHROPIC_AUTH_TOKEN).toBe("secret9");
     expect(l.env.ANTHROPIC_BASE_URL).toBe("https://x.example/api");
@@ -203,6 +208,7 @@ describe("buildHelperLaunch", () => {
   });
 
   it("custom: shows every tool at once, because tool search needs a server that expands tool references", () => {
+    shareModel("https://x.example/api", "MY_TOK");
     const custom = { backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "MY_TOK" } as const;
     expect(build(custom, { MY_TOK: "secret9" }).env.ENABLE_TOOL_SEARCH).toBe("false");
     expect(build(custom, { MY_TOK: "secret9", ENABLE_TOOL_SEARCH: "auto" }).env.ENABLE_TOOL_SEARCH).toBe("auto");
@@ -210,6 +216,7 @@ describe("buildHelperLaunch", () => {
   });
 
   it("custom tokenEnv equal to a default credential var is not duplicated", () => {
+    shareModel("https://x.example/api", "ANTHROPIC_API_KEY");
     const l = build(
       { backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "ANTHROPIC_API_KEY" },
       { ANTHROPIC_API_KEY: "secret" },

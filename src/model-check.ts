@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { NO_KEY_TOKEN, credentialName, resolveRuntime, type Profile } from "./config.js";
-import { resolveModelKey } from "./model-keys.js";
+import { envKeyRefusal, resolveModelKey } from "./model-keys.js";
 import { NATIVE_VERSION, nativeBaseUrl, resolveNativeInstallation } from "./runtime/native-launch.js";
 import { safeText } from "./watch-format.js";
 import { truncate } from "./text.js";
@@ -114,7 +114,8 @@ function message(text: string, key?: string): string {
 }
 
 /**
- * Resolve the draft's key: the typed key when not empty, else the saved store or environment. A
+ * Resolve the draft's key: the typed key when not empty, else the saved store or an allowed
+ * environment variable (`envKeyAllowed`). A
  * damaged model-keys.json (BAD_KEYS) is reported as `error`, never thrown, so neither listModels
  * nor testModel rejects because of it.
  */
@@ -126,6 +127,14 @@ function resolveDraftKey(draft: ModelDraft, env: NodeJS.ProcessEnv): { key?: str
     // The store error names the file only; it never carries a key value, so no redaction is needed.
     return { error: message(e instanceof Error ? e.message : String(e)) };
   }
+}
+
+/** Why there is no key to send: the variable may not go to this server, or there is none at all. */
+function noKeyText(profile: Profile, cred: string, env: NodeJS.ProcessEnv): string {
+  const refusal = envKeyRefusal(profile, env);
+  return refusal !== undefined
+    ? `${refusal}. Save the key for this address.`
+    : `No key for this server: save one or set ${cred}.`;
 }
 
 function networkText(e: unknown): string {
@@ -600,7 +609,7 @@ export async function listModels(draft: ModelDraft, o: CheckOptions = {}): Promi
   const key = resolved.key;
   const cred = credentialName(profile);
   if (cred !== undefined && !key) {
-    return { ok: false, message: message(`No key for this server: save one or set ${cred}.`, key) };
+    return { ok: false, message: message(noKeyText(profile, cred, env)) };
   }
   const sendKey = key ?? NO_KEY_TOKEN;
   const ctrl = new AbortController();
@@ -713,7 +722,7 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
   const key = resolved.key;
   const cred = credentialName(profile);
   if (cred !== undefined && !key) {
-    steps.push({ step: "key", ok: false, detail: message(`No key for this server: save one or set ${cred}.`, key) });
+    steps.push({ step: "key", ok: false, detail: message(noKeyText(profile, cred, env)) });
     return { steps };
   }
   const sendKey = key ?? NO_KEY_TOKEN;
