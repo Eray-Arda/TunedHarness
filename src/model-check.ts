@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { NO_KEY_TOKEN, credentialName, resolveRuntime, type Profile } from "./config.js";
 import { resolveModelKey } from "./model-keys.js";
 import { NATIVE_VERSION, nativeBaseUrl, resolveNativeInstallation } from "./runtime/native-launch.js";
@@ -94,7 +95,12 @@ function oneLine(text: string): string {
 /** Replace the key wherever it appears: raw, URL-encoded or JSON-escaped. */
 function redactKey(text: string, key: string | undefined): string {
   if (key === undefined || key === "" || key === NO_KEY_TOKEN) return text;
-  const variants = [key, encodeURIComponent(key), JSON.stringify(key).slice(1, -1)];
+  const variants = [key, JSON.stringify(key).slice(1, -1)];
+  try {
+    variants.push(encodeURIComponent(key));
+  } catch {
+    // A key with a lone surrogate has no URL-encoded form.
+  }
   let out = text;
   for (const variant of variants) {
     if (variant !== "" && out.includes(variant)) out = out.split(variant).join("***");
@@ -108,12 +114,12 @@ function message(text: string, key?: string): string {
 }
 
 /**
- * Resolve the draft's key: the typed key when present, else the saved store or environment. A
+ * Resolve the draft's key: the typed key when not empty, else the saved store or environment. A
  * damaged model-keys.json (BAD_KEYS) is reported as `error`, never thrown, so neither listModels
  * nor testModel rejects because of it.
  */
 function resolveDraftKey(draft: ModelDraft, env: NodeJS.ProcessEnv): { key?: string; error?: string } {
-  if (draft.key !== undefined) return { key: draft.key };
+  if (draft.key) return { key: draft.key };
   try {
     return { key: resolveModelKey(draft.profile, env) };
   } catch (e) {
@@ -134,6 +140,7 @@ function networkText(e: unknown): string {
 
 function findErrorMessage(obj: Record<string, unknown> | undefined): string | undefined {
   const err = obj?.error;
+  if (typeof err === "string" && err !== "") return err;
   if (typeof err === "object" && err !== null) {
     const record = err as Record<string, unknown>;
     const m = record.message;
@@ -463,7 +470,8 @@ function eventInfo(ev: SseEvent): EventInfo {
     parsed = undefined;
   }
   const obj = isPlainObject(parsed) ? parsed : undefined;
-  if (ev.event === "error" || obj?.type === "error" || obj?.error !== undefined) {
+  // Some servers send `error: null` or `tool_call: null` in every normal chunk.
+  if (ev.event === "error" || obj?.type === "error" || Boolean(obj?.error)) {
     return { error: errorText(obj) };
   }
   if (obj?.type === "content_block_start") {
@@ -481,7 +489,7 @@ function eventInfo(ev: SseEvent): EventInfo {
       if (typeof delta !== "object" || delta === null) continue;
       const calls = (delta as Record<string, unknown>).tool_calls;
       if (Array.isArray(calls) && calls.length > 0) return { toolCall: true, output: true };
-      if ((delta as Record<string, unknown>).tool_call !== undefined) return { toolCall: true, output: true };
+      if (nonEmptyOutput((delta as Record<string, unknown>).tool_call)) return { toolCall: true, output: true };
       if (
         nonEmptyOutput((delta as Record<string, unknown>).content) ||
         nonEmptyOutput((delta as Record<string, unknown>).reasoning_content) ||
@@ -722,7 +730,11 @@ export async function testModel(draft: ModelDraft, o: CheckOptions = {}): Promis
     const signal = o.signal ? AbortSignal.any([ctrl.signal, o.signal]) : ctrl.signal;
     const res = await fetchImpl(target.url, {
       method: "POST",
-      headers: requestHeaders(target.api, sendKey),
+      headers: {
+        ...requestHeaders(target.api, sendKey),
+        // OpenCode Go refuses a request without a session id (HTTP 400 MissingSessionID).
+        ...(profile.backend === "opencode-go" ? { "x-opencode-session": randomUUID() } : {}),
+      },
       body: JSON.stringify(requestBody(target.api, profile.model)),
       redirect: "error",
       signal,

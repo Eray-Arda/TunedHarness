@@ -195,6 +195,13 @@ describe("buildHelperLaunch MCP config", () => {
     expect(d).toEqual([...BASE_DISALLOWED, "WebFetch", "WebSearch"]);
   });
 
+  it("preamble tells helpers to search with exa first and brave only as a fallback", () => {
+    for (const p of [HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE]) {
+      expect(p).toMatch(/search with mcp__exa__\.\.\. first/i);
+      expect(p).toMatch(/mcp__brave__\.\.\. only if exa is missing, fails or is rate-limited/i);
+    }
+  });
+
   it("preamble mentions WebFetch and mcp__brave__ and keeps the existing no-network sentence", () => {
     for (const p of [HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE]) {
       expect(p).toContain("WebFetch");

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs exactly one job in its own process and writes one record.
-//   node scripts/benchmark/run-one.mjs --task ID --setup ID --rep N --out DIR [--context N] [--tag NAME]
+//   node scripts/benchmark/run-one.mjs --task ID --setup ID --rep N --out DIR [--context N] [--tag NAME] [--variant NAME]
 // Needs BENCH_QWEN_URL (and BENCH_QWEN_TOKEN) for qwen4 setups, OPENCODE_API_KEY for DeepSeek ones.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
 import { LIMITS, configYaml, limitEnv, setupById } from "./setups.mjs";
+import { roleInstructions } from "./instructions.mjs";
 import { ROOT, branchFiles, createScratchRepo, makeBase, removeBase, runHidden } from "./scratch.mjs";
 
 const FINAL = new Set(["done", "failed", "cancelled", "merged"]);
@@ -98,7 +99,7 @@ async function main() {
   const setup = setupById(arg("setup"));
   const context = Number(arg("context") ?? LIMITS.qwenContext);
   const outDir = arg("out");
-  const record = { task: task.id, role: task.role, source: task.source, setup: setup.id, rep: Number(arg("rep") ?? 1), tag: arg("tag") ?? null,
+  const record = { task: task.id, role: task.role, source: task.source, setup: setup.id, rep: Number(arg("rep") ?? 1), tag: arg("tag") ?? null, variant: arg("variant") ?? null,
     context: setup.lane === "qwen" ? context : null, benchCommit: process.env.BENCH_COMMIT ?? null, startedAt: new Date().toISOString() };
   const redact = redactor(process.env);
   const base = makeBase();
@@ -116,6 +117,7 @@ async function main() {
     const { repo } = createScratchRepo(base, task, configYaml(setup, {
       qwenUrl: env.BENCH_QWEN_URL, verify: task.verify, web: task.web, contextWindow: context,
       maxParallel: 2, link: task.needsModules ? ["node_modules"] : [], mcpServers: task.mcpServers,
+      instructions: roleInstructions(arg("variant") ?? "none"),
     }));
     manager = new JobManager(repo, { runnerPath: join(ROOT, "dist", "runner.js"), pollMs: 250 });
     const limit = LIMITS.timeoutMinutes * 60 + 420;

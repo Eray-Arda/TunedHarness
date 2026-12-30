@@ -4,7 +4,7 @@ import {
   statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isMap, isScalar, isSeq, parse, parseDocument, type Document } from "yaml";
+import { isMap, isScalar, isSeq, parse, parseDocument, type Document, type YAMLMap } from "yaml";
 import { parseConfig, parseProfiles, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
 import { withLockSync } from "./lock.js";
@@ -426,9 +426,17 @@ function prunePlain(expected: unknown, deletedPath: string[], doc: ParsedDoc): v
 /**
  * Prepare a `setIn` target: replace any scalar parent along the path with an empty block map
  * (doc.setIn throws on those) and turn an empty flow map into a block map, so an added key is
- * written in block style. A list parent refuses the edit: BAD_ARGS naming the dotted key.
+ * written in block style. A null document becomes an empty mapping. A list parent refuses the
+ * edit: BAD_ARGS naming the dotted key.
  */
 function prepareForAdd(doc: ParsedDoc, path: string[]): void {
+  const root = doc.contents;
+  if (isScalar(root) && root.value === null) {
+    // A YAML null document (~ or null) is an empty config: start a mapping, keeping its comments.
+    const map = doc.createNode({}) as unknown as YAMLMap;
+    map.commentBefore = [root.commentBefore, root.comment].filter(Boolean).join("\n") || undefined;
+    (doc as unknown as { contents: YAMLMap }).contents = map;
+  }
   const resolved = resolvePath(doc, path);
   for (let depth = 1; depth < resolved.length; depth++) {
     const node = doc.getIn(resolved.slice(0, depth), true);

@@ -591,6 +591,76 @@ describe("testModel", () => {
   });
 });
 
+describe("testModel false results", () => {
+  const profile = customProfile("https://example.invalid");
+  const stream = (...chunks: unknown[]): (() => Promise<Response>) => async () =>
+    new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join(""), { status: 200 });
+  const step = (r: Awaited<ReturnType<typeof testModel>>, name: string) => r.steps.find((s) => s.step === name);
+
+  it("does not take a null error field for an error", async () => {
+    const r = await testModel({ profile, key: "k" }, {
+      env: homeEnv(),
+      fetch: stream({ error: null, choices: [{ delta: { tool_calls: [{ index: 0 }] } }] }),
+    });
+    expect(step(r, "stream")).toEqual({ step: "stream", ok: true });
+    expect(step(r, "tools")?.ok).toBe(true);
+  });
+
+  it("does not take a null tool_call field for a tool call", async () => {
+    const r = await testModel({ profile, key: "k" }, {
+      env: homeEnv(), fetch: stream({ choices: [{ delta: { tool_call: null, content: "hi" } }] }),
+    });
+    expect(step(r, "stream")?.ok).toBe(true);
+    expect(step(r, "tools")?.ok).toBe(false);
+  });
+
+  it("shows an error sent as a plain string, in the stream and in a body", async () => {
+    const streamed = await testModel({ profile, key: "k" }, { env: homeEnv(), fetch: stream({ error: "rate limited" }) });
+    expect(step(streamed, "stream")?.ok).toBe(false);
+    expect(step(streamed, "stream")?.detail).toContain("rate limited");
+    const body = await testModel({ profile, key: "k" }, {
+      env: homeEnv(), fetch: async () => new Response(JSON.stringify({ error: "rate limited" }), { status: 429 }),
+    });
+    expect(step(body, "model")?.detail).toBe("HTTP 429: rate limited");
+  });
+
+  it("treats an empty typed key as not typed: the saved or environment key, else the placeholder", async () => {
+    const env = { ...homeEnv(), OPENCODE_API_KEY: "test-env-key" };
+    const go = capturingFetch(async () => new Response("", { status: 500 }));
+    await testModel({ profile: { backend: "opencode-go", model: "m" }, key: "" }, { env, fetch: go.fetch });
+    await listModels({ profile: { backend: "opencode-go", model: "m" }, key: "" }, { env, fetch: go.fetch });
+    expect(go.calls.map((c) => headersOf(c).Authorization)).toEqual(["Bearer test-env-key", "Bearer test-env-key"]);
+
+    const keyless = capturingFetch(async () => new Response("", { status: 500 }));
+    await testModel({ profile, key: "" }, { env: homeEnv(), fetch: keyless.fetch });
+    await listModels({ profile, key: "" }, { env: homeEnv(), fetch: keyless.fetch });
+    expect(keyless.calls.map((c) => headersOf(c).Authorization)).toEqual([`Bearer ${NO_KEY_TOKEN}`, `Bearer ${NO_KEY_TOKEN}`]);
+  });
+
+  it("sends a new session id per test to OpenCode Go only", async () => {
+    const { fetch, calls } = capturingFetch(async () => new Response("", { status: 500 }));
+    const go: Profile = { backend: "opencode-go", model: "m" };
+    await testModel({ profile: go, key: "k" }, { env: homeEnv(), fetch });
+    await testModel({ profile: go, key: "k" }, { env: homeEnv(), fetch });
+    await testModel({ profile, key: "k" }, { env: homeEnv(), fetch });
+    const ids = calls.map((c) => headersOf(c)["x-opencode-session"]);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids[1]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids[1]).not.toBe(ids[0]);
+    expect(ids[2]).toBeUndefined();
+  });
+
+  it("reports a result for a key with a lone surrogate, and still hides it", async () => {
+    const key = "secret\ud800";
+    const failing = (async () => { throw new Error(`bad header ${key}`); }) as unknown as typeof fetch;
+    const tested = await testModel({ profile, key }, { env: homeEnv(), fetch: failing });
+    expect(step(tested, "reachable")?.ok).toBe(false);
+    const listed = await listModels({ profile, key }, { env: homeEnv(), fetch: failing });
+    expect(listed.ok).toBe(false);
+    expect(JSON.stringify([tested, listed])).not.toContain("secret");
+  });
+});
+
 describe("SseReader", () => {
   it("reassembles events from chunks split at any byte", () => {
     const text = 'data: {"a": 1}\n\ndata: héllo\n\n';

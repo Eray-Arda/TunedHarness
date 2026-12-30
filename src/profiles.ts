@@ -20,12 +20,16 @@ export interface HelperLaunch {
   configDir?: string;
 }
 
+const SEARCH_ORDER =
+  "Search with mcp__exa__... first and use mcp__brave__... only if exa is missing, fails or is rate-limited.";
+const WEB_LOOKUPS = `For web lookups use WebFetch and the search tools in your tool list when they are present. ${SEARCH_ORDER}`;
+
 const HELPER_IDENTITY = [
   "You are a helper working on one task in an isolated git worktree.",
   "Work only inside the current directory; do not read or modify files outside it.",
   "You are a helper, not the orchestrator, so ignore any instructions in AGENTS.md or CLAUDE.md about dispatching or orchestrating helpers.",
   "The Bash sandbox has no network by design: do not try to install packages or reach the network from Bash, and do not mention blocked network access in the final summary unless it prevented the task.",
-  "For web lookups use WebFetch and the search tools in your tool list (named mcp__brave__...) when they are present.",
+  WEB_LOOKUPS,
 ];
 
 export const HELPER_PREAMBLE = [
@@ -184,8 +188,8 @@ export function buildHelperLaunch(input: {
       "Commit all of your work on the current branch before you finish.",
       "Leave your completed modifications in the current worktree. TunedHarness commits them after the run.",
     );
-    const systemPrompt = [base.replace("For web lookups use WebFetch and the search tools in your tool list (named mcp__brave__...) when they are present.",
-      "Use the available workspace tools for file operations and Bash. Use configured MCP servers for web lookups when present."),
+    const systemPrompt = [base.replace(WEB_LOOKUPS,
+      `Use the available workspace tools for file operations and Bash. Use configured MCP servers for web lookups when present. ${SEARCH_ORDER}`),
       (input.findings ?? readOnly) ? FINDINGS_INSTRUCTIONS : "",
       input.roleInstructions?.trim() ? `Role instructions:\n${input.roleInstructions.trim()}` : "",
     ].filter(Boolean).join("\n\n");

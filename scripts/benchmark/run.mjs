@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Runs one part of the benchmark: pilot, main, duties, parallel or context. Can be stopped and started again.
+// Runs one part of the benchmark: pilot, main, duties, parallel, context or roles. Can be stopped and started again.
+// Part roles compares role instructions on DeepSeek and needs no qwen4 server; --jobs sets how many run at once.
 //   BENCH_QWEN_URL=http://host:port node scripts/benchmark/run.mjs --part pilot --out DIR [--reps N] [--widths 1,4] [--tasks N] [--until EPOCH] [--dry]
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -8,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { runId } from "./run-one.mjs";
 import { ROOT, git } from "./scratch.mjs";
 import { SETUPS } from "./setups.mjs";
-import { CONTEXT_TASKS, DUTY_TASKS, MAIN_TASKS } from "./tasks/index.mjs";
+import { VARIANTS } from "./instructions.mjs";
+import { CONTEXT_TASKS, DUTY_TASKS, MAIN_TASKS, ROLE_TASKS } from "./tasks/index.mjs";
 import { PARALLEL_TASKS } from "./tasks/stress.mjs";
 
 export const MAX_REPEATS = 2;
@@ -24,13 +26,23 @@ function grid(tasks, setups, reps, extra = {}) {
   return out;
 }
 /** Batches run one after another; `width` is the number of jobs at once in each lane. */
-export function planRuns(part, { reps, widths = [1, 2, 4], tasks = CONTEXT_TASKS.length } = {}) {
+export function planRuns(part, { reps, widths = [1, 2, 4], tasks = CONTEXT_TASKS.length, jobs = 6, only } = {}) {
   const ids = (list) => list.map((t) => t.id);
   if (part === "pilot") return [{ width: 1, runs: grid(PILOT, SETUPS, 1, { tag: "pilot" }) }];
   if (part === "main") return [{ width: 1, runs: grid(ids(MAIN_TASKS), SETUPS, reps ?? 3) }];
   if (part === "duties") return [{ width: 1, runs: grid(ids(DUTY_TASKS), SETUPS, reps ?? 2) }];
   if (part === "parallel") return widths.flatMap((n) => QWEN.map((s) => ({ width: n, runs: grid(PARALLEL_TASKS, [s], reps ?? 2, { tag: `p${n}` }) })));
   if (part === "context") return [{ width: 1, runs: [65536, 262144].flatMap((c) => grid(ids(CONTEXT_TASKS).slice(0, tasks), QWEN, reps ?? 2, { tag: `c${c / 1024}k`, context: c })) }];
+  if (part === "roles") {
+    const names = Object.keys(VARIANTS);
+    const list = ids(ROLE_TASKS).filter((id) => !only || only.includes(id));
+    // The order of the variants rotates, so that all of them meet the same server load.
+    const runs = Array.from({ length: reps ?? 3 }, (_, r) => list.flatMap((task, i) => names.map((_n, k) => {
+      const variant = names[(k + i + r) % names.length];
+      return { task, setup: "ds-cc", lane: "deepseek", rep: r + 1, tag: variant, variant };
+    }))).flat();
+    return [{ width: jobs, runs }];
+  }
   throw new Error(`unknown part '${part}'`);
 }
 
@@ -61,7 +73,7 @@ export function faultCounter(limit = 6) {
 
 function runChild(run, out, commit) {
   const args = [join(ROOT, "scripts/benchmark/run-one.mjs"), "--task", run.task, "--setup", run.setup, "--rep", String(run.rep), "--out", out,
-    ...(run.tag ? ["--tag", run.tag] : []), ...(run.context ? ["--context", String(run.context)] : [])];
+    ...(run.tag ? ["--tag", run.tag] : []), ...(run.context ? ["--context", String(run.context)] : []), ...(run.variant ? ["--variant", run.variant] : [])];
   return new Promise((done) => {
     const child = spawn(process.execPath, args, { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, BENCH_COMMIT: commit } });
     child.on("close", done);
@@ -71,13 +83,15 @@ function runChild(run, out, commit) {
 async function main() {
   const arg = (name) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? undefined : process.argv[i + 1]; };
   const batches = planRuns(arg("part"), {
-    reps: arg("reps") && Number(arg("reps")), widths: arg("widths")?.split(",").map(Number), tasks: arg("tasks") && Number(arg("tasks")) });
+    reps: arg("reps") && Number(arg("reps")), widths: arg("widths")?.split(",").map(Number), tasks: arg("tasks") && Number(arg("tasks")),
+    jobs: arg("jobs") && Number(arg("jobs")), only: arg("only")?.split(",") });
   // No run starts after this time (seconds since 1970); one already started is finished, so that slow runs are not dropped.
   const until = Number(arg("until") ?? Infinity) * 1000;
   const out = arg("out");
   const total = batches.reduce((n, b) => n + b.runs.length, 0);
   if (process.argv.includes("--dry")) { console.log(total); return; }
-  if (!process.env.BENCH_QWEN_URL || !process.env.OPENCODE_API_KEY) throw new Error("BENCH_QWEN_URL and OPENCODE_API_KEY must be set");
+  const needsQwen = batches.some((b) => b.runs.some((r) => r.lane === "qwen"));
+  if ((needsQwen && !process.env.BENCH_QWEN_URL) || !process.env.OPENCODE_API_KEY) throw new Error("BENCH_QWEN_URL and OPENCODE_API_KEY must be set");
   mkdirSync(out, { recursive: true });
   const commit = git(ROOT, ["rev-parse", "--short", "HEAD"]).trim();
   const log = (line) => { const l = `${new Date().toISOString().slice(11, 19)} ${line}`; console.log(l); appendFileSync(join(out, "progress.log"), l + "\n"); };
