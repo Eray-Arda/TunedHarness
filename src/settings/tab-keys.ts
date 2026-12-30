@@ -70,6 +70,7 @@ function isSelected(row: KeyRow, selected: RowIdentity | undefined): boolean {
 function stateLabel(row: KeyRow): string {
   if (row.state === "saved") return row.usedBy.length > 0 ? "saved" : "not used here";
   if (row.state === "env") return "from environment";
+  if (row.state === "env-refused") return "environment key not used";
   return "missing";
 }
 
@@ -93,6 +94,16 @@ function purposeLabel(row: KeyRow): string {
 function keyLabel(row: KeyRow): string {
   const destination = row.destination !== undefined && row.destination !== "" ? ` for ${row.destination}` : "";
   return row.kind === "model" ? `model key ${row.name}${destination}` : `key ${row.name}`;
+}
+
+/** Where an imported model key will be sent, for the question; an MCP key has no destination. */
+function importDestination(row: KeyRow | undefined): string {
+  return row?.kind === "model" && row.destination !== undefined ? ` for ${row.destination}` : "";
+}
+
+/** True for a key whose value is in the environment, whether or not it may be used as it is. */
+function inEnvironment(row: KeyRow): boolean {
+  return row.state === "env" || row.state === "env-refused";
 }
 
 /** The reason `setKey` gives for a reserved name, shown before the input would open. */
@@ -146,7 +157,7 @@ function reduceList(state: KeysState, key: Key, rows: KeyRow[]): { state: KeysSt
     };
   }
   if (ch === "i") {
-    if (row.state !== "env") {
+    if (!inEnvironment(row)) {
       return { state: { ...base, notice: "Import is only offered for a key found in the environment." }, effects: [] };
     }
     return {
@@ -240,7 +251,17 @@ function listLines(state: KeysState, data: SettingsData, width: number, height: 
     }
     return lines.slice(0, height);
   }
-  const budget = Math.max(0, height - lines.length);
+  // Why the selected key is not used, under the list; dropped when the screen is short.
+  const selected = rows[clamp(state.cursor, 0, rows.length - 1)]!;
+  const why = selected.state === "env-refused"
+    ? wrap(safeText(
+      `${selected.name} is set in the environment, but only this repo's config sends it to `
+        + `${selected.destination ?? "an address that is not valid"}, so it is not used. `
+        + "If you trust this address, press i or k to save a key for it.",
+    ), width)
+    : [];
+  const explain = lines.length + rows.length + why.length <= height ? why : [];
+  const budget = Math.max(0, height - lines.length - explain.length);
   if (budget <= 0) return lines.slice(0, height);
 
   // Scroll so the cursor stays visible, reserving one line for the hidden count while scrolling.
@@ -301,6 +322,7 @@ function listLines(state: KeysState, data: SettingsData, width: number, height: 
     const hidden = rows.length - start - rowsHeight;
     if (hidden > 0) lines.push([span(`  ${hidden} more`, "dim")]);
   }
+  for (const part of explain) lines.push([span(part, "warn")]);
   return lines.slice(0, height);
 }
 
@@ -322,7 +344,7 @@ function formLines(state: KeysState, width: number, height: number): Line[] {
 function questionLines(state: KeysState, width: number, height: number): Line[] {
   const target = state.target;
   const text = state.asking === "import"
-    ? `Save the current value of ${target?.name ?? "the key"} from the environment?`
+    ? `Save the current value of ${target?.name ?? "the key"} from the environment${importDestination(target)}?`
     : `Delete saved ${target === undefined ? "key" : keyLabel(target)}?`;
   const lines: Line[] = [];
   for (const part of wrap(safeText(text), width)) lines.push([span(part)]);
@@ -395,7 +417,7 @@ export const keysTab: Tab<KeysState> = {
     const parts: string[] = [];
     if (row !== undefined) parts.push("k set key");
     if (row !== undefined && row.state === "saved") parts.push("d delete");
-    if (row !== undefined && row.state === "env") parts.push("i import");
+    if (row !== undefined && inEnvironment(row)) parts.push("i import");
     parts.push("tab next tab", "esc quit");
     // Longest first: the footer takes the first hint that fits the terminal.
     const hints: string[] = [];

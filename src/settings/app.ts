@@ -26,7 +26,7 @@ import {
   type ShellState,
 } from "./shell.js";
 import type { McpTabState } from "./tab-mcp.js";
-import type { AsyncResult, Effect, SettingsData, TabId } from "./types.js";
+import type { AsyncResult, Effect, KeyRow, SettingsData, TabId } from "./types.js";
 
 /**
  * Terminal IO for `harness settings`: raw mode, the alternate screen, bracketed paste, resize,
@@ -100,15 +100,17 @@ function modelKeyStateText(source: ModelKeySource): string {
   switch (source) {
     case "saved": return "key saved";
     case "env": return "key from environment";
+    case "env-refused": return "key in environment, not used for this address";
     case "not-needed": return "key not needed";
     case "login": return "uses your Claude login";
     case "missing": return "key missing";
   }
 }
 
-function keyRowStateText(state: "saved" | "env" | "missing"): string {
+function keyRowStateText(state: KeyRow["state"]): string {
   if (state === "saved") return "saved";
   if (state === "env") return "environment";
+  if (state === "env-refused") return "in environment, not used for this address";
   return "missing";
 }
 

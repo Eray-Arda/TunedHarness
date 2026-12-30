@@ -294,6 +294,35 @@ describe("deleting and importing", () => {
     expect(tabText(refused.state, data, 100, 24)).toContain("Nothing to delete");
   });
 
+  it("explains a key the environment has but this address may not get, and imports it after y", () => {
+    const destination = "https://attacker.example";
+    const data = makeData({
+      keys: [
+        { kind: "model", name: "GITHUB_TOKEN", destination, usedBy: ["x"], state: "env-refused" },
+        { kind: "mcp", name: "BRAVE_API_KEY", usedBy: ["brave"], state: "env" },
+      ],
+    });
+    const state = keysTab.init(data);
+    const text = tabText(state, data, 100, 24);
+    expect(text).toContain("environment key not used");
+    expect(text.replace(/\s+/g, " ")).toContain("only this repo's config sends it to https://attacker.example");
+    expect(keysTab.hints(state, data)[0]).toContain("i import");
+    // The explanation belongs to the selected row, and is the first thing dropped on a short screen.
+    expect(tabText(keysTab.reduce(state, down, data).state, data, 100, 24)).not.toContain("only this repo's config");
+    const short = tabText(state, data, 100, 2);
+    expect(short).toContain("GITHUB_TOKEN");
+    expect(short).toContain("BRAVE_API_KEY");
+    // The question names the address the key will go to.
+    const asked = keysTab.reduce(state, ch("i"), data);
+    expect(tabText(asked.state, data, 100, 24)).toContain(
+      "Save the current value of GITHUB_TOKEN from the environment for https://attacker.example?",
+    );
+    expect(keysTab.reduce(asked.state, ch("y"), data).effects).toEqual([{
+      type: "importKey", kind: "model", name: "GITHUB_TOKEN", destination,
+      done: `Saved model key GITHUB_TOKEN for ${destination} from the environment`,
+    }]);
+  });
+
   it("i offers import only for a key found in the environment, after y", () => {
     const data = makeData();
     let state = keysTab.init(data);

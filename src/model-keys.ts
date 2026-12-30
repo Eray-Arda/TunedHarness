@@ -5,12 +5,17 @@ import { writeAtomic } from "./config-editor.js";
 import { HarnessError } from "./errors.js";
 import { withLockSync } from "./lock.js";
 import { harnessHome } from "./paths.js";
+import { readSharedProfiles } from "./shared-models.js";
 
 /** A saved model key without its value: the credential variable name and the server it belongs to. */
 export interface SavedModelKey { name: string; destination: string }
 
-/** Where a profile's key comes from: the saved store, the environment, no key needed, or the Claude login. */
-export type ModelKeySource = "saved" | "env" | "not-needed" | "login" | "missing";
+/**
+ * Where a profile's key comes from: the saved store, the environment, no key needed, or the Claude
+ * login. "env-refused" means the variable is set but may not be sent to this address (see
+ * `envKeyAllowed`), so the model has no usable key.
+ */
+export type ModelKeySource = "saved" | "env" | "env-refused" | "not-needed" | "login" | "missing";
 
 interface StoreEntry { name: string; destination: string; value: string }
 
@@ -138,9 +143,67 @@ export function deleteModelKey(key: SavedModelKey, env: NodeJS.ProcessEnv = proc
 }
 
 /**
+ * True when the user, not a repo's config, decided that this profile's variable goes to this
+ * profile's server. A repo's `.harness/config.yaml` can name any variable and any address, so an
+ * environment variable is a model key only for:
+ * - `opencode-go`, whose address and variable (OPENCODE_API_KEY) are fixed;
+ * - `deepseek`, whose address is fixed, with DEEPSEEK_API_KEY;
+ * - a variable and destination that one shared model in the user's own `models.yaml` has together.
+ * An unreadable or invalid `models.yaml` allows nothing. This is the only place that decides it.
+ */
+export function envKeyAllowed(profile: Profile, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (profile.backend === "opencode-go") return true;
+  const name = credentialName(profile);
+  const destination = destinationOf(profile);
+  if (name === undefined || destination === undefined) return false;
+  if (profile.backend === "deepseek" && name === "DEEPSEEK_API_KEY") return true;
+  let shared: Record<string, Profile>;
+  try {
+    shared = readSharedProfiles(env);
+  } catch {
+    return false;
+  }
+  return Object.values(shared).some((p) => credentialName(p) === name && destinationOf(p) === destination);
+}
+
+/** The value of the profile's environment variable, only when it may be used for this profile's server. */
+export function envModelKey(profile: Profile, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const name = credentialName(profile);
+  if (name === undefined || !env[name]) return undefined;
+  return envKeyAllowed(profile, env) ? env[name] : undefined;
+}
+
+/**
+ * Why the profile's variable is set but not used, or undefined when it is unset or allowed. Names
+ * the variable and the destination (never a value, nor the user info of an address).
+ */
+export function envKeyRefusal(profile: Profile, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const name = credentialName(profile);
+  if (name === undefined || !env[name] || envKeyAllowed(profile, env)) return undefined;
+  return `${name} is set in the environment but was not sent to ${destinationOf(profile) ?? "this model's address, which is not valid"}`;
+}
+
+/** The launch error for a profile whose key is needed but not available: refused, or simply missing. */
+export function modelKeyError(profileName: string, profile: Profile, env: NodeJS.ProcessEnv): HarnessError {
+  const refusal = envKeyRefusal(profile, env);
+  if (refusal !== undefined) {
+    return new HarnessError(
+      "TOKEN_REFUSED",
+      `Profile '${profileName}': ${refusal}, because a repo's config alone may not decide where a key goes. ` +
+        "If you trust this address, save the key for it with `harness settings`, or add the model to your shared models.",
+    );
+  }
+  return new HarnessError(
+    "MISSING_TOKEN",
+    `Profile '${profileName}' needs the environment variable ${credentialName(profile)} to be set, or save the key with \`harness settings\`.`,
+  );
+}
+
+/**
  * Resolve the key value for a profile: the saved key when its name and destination both match,
- * else the environment variable, else `NO_KEY_TOKEN` when the server needs no key. `anthropic`
- * has no stored key: it resolves to undefined and its source is "login".
+ * else the environment variable when the user allows it for this server (`envKeyAllowed`), else
+ * `NO_KEY_TOKEN` when the server needs no key. `anthropic` has no stored key: it resolves to
+ * undefined and its source is "login".
  */
 export function resolveModelKey(profile: Profile, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const name = credentialName(profile);
@@ -151,7 +214,7 @@ export function resolveModelKey(profile: Profile, env: NodeJS.ProcessEnv = proce
       if (entry.name === name && entry.destination === destination && entry.value !== "") return entry.value;
     }
   }
-  return env[name] || undefined;
+  return envModelKey(profile, env);
 }
 
 /** Where the profile's key comes from; never exposes a value. */
@@ -163,5 +226,6 @@ export function modelKeySource(profile: Profile, env: NodeJS.ProcessEnv = proces
     && readStore(env).some((e) => e.name === name && e.destination === destination && e.value !== "")) {
     return "saved";
   }
-  return env[name] ? "env" : "missing";
+  if (!env[name]) return "missing";
+  return envKeyAllowed(profile, env) ? "env" : "env-refused";
 }

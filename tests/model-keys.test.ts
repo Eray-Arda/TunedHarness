@@ -67,8 +67,12 @@ describe("model key store", () => {
     saveModelKey({ name: "LOCAL_TOKEN", destination: "https://h.test" }, "saved-value", envAt());
     expect(resolveModelKey(profile, E)).toBe("saved-value");
     expect(modelKeySource(profile, E)).toBe("saved");
-    // Without a saved key the environment variable is used and reported as "env".
+    // Without a saved key the environment variable is used and reported as "env", once the user's
+    // own shared models send it to this server.
     deleteModelKey({ name: "LOCAL_TOKEN", destination: "https://h.test" }, envAt());
+    expect(resolveModelKey(profile, E)).toBeUndefined();
+    expect(modelKeySource(profile, E)).toBe("env-refused");
+    writeFileSync(join(home, "models.yaml"), JSON.stringify({ profiles: { shared: profile } }));
     expect(resolveModelKey(profile, E)).toBe("env-value");
     expect(modelKeySource(profile, E)).toBe("env");
     expect(modelKeySource(profile, { HARNESS_HOME: home })).toBe("missing");
@@ -257,7 +261,7 @@ describe("launches with saved keys", () => {
     expect(carrying).toEqual(["ANTHROPIC_AUTH_TOKEN"]);
     // The server config only references ${LOCAL_TOKEN}; the saved value is nowhere in it.
     const mcpFile = launch.args[launch.args.indexOf("--mcp-config") + 1];
-    expect(JSON.parse(readFileSync(mcpFile, "utf8")).mcpServers.srv.env).toEqual({ LOCAL_TOKEN: "${LOCAL_TOKEN}" });
+    expect(JSON.parse(readFileSync(mcpFile, "utf8")).mcpServers.srv.env).toEqual({ ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", LOCAL_TOKEN: "${LOCAL_TOKEN}" });
     expect(readFileSync(mcpFile, "utf8")).not.toContain("saved-value");
   });
 

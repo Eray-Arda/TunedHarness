@@ -102,6 +102,8 @@ describe("native launches", () => {
       tokenEnv: "LOCAL_TOKEN", native: { contextWindow: 262144, maxOutputTokens: 32768, thinkingFormat: "qwen" } };
     // A short, ordinary word: legal for a server that needs no key.
     input.env = { ...input.env, LOCAL_TOKEN: "zq-local" };
+    // The user's own shared models allow the variable for this server (envKeyAllowed).
+    writeFileSync(join(input.env.HARNESS_HOME!, "models.yaml"), JSON.stringify({ profiles: { local: input.profile } }));
     return input;
   };
   it("adds exactly one /v1 to a custom server address", () => {

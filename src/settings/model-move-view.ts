@@ -61,15 +61,12 @@ export interface MoveOption {
   label: string;
 }
 
-/** The option rows the plan offers, in screen order. Labels name keys only, never a value. */
+/** The option rows the plan offers, in screen order. Labels name keys and destinations, never a value. */
 export function moveOptions(plan: MovePlan): MoveOption[] {
   const options: MoveOption[] = [];
   if (plan.envKeys.length > 0) {
-    const names: string[] = [];
-    for (const key of plan.envKeys) {
-      if (!names.includes(key.name)) names.push(key.name);
-    }
-    options.push({ id: "keys", label: `save ${names.join(", ")} from the environment` });
+    const keys = plan.envKeys.map((key) => `${key.name} for ${key.destination}`);
+    options.push({ id: "keys", label: `save ${keys.join(", ")} from the environment` });
   }
   if (plan.limits !== undefined) {
     const parts: string[] = [];
@@ -270,22 +267,40 @@ function planLines(state: MoveScreenState, width: number, height: number): Line[
       span(truncate(`${safeText(model.name)}  ${phrase}`, Math.max(1, width - 2)), focused ? "bold" : undefined),
     ]);
   });
+  // The first and one-past-last content line of the focused row; an option may take several lines.
+  let from = Math.min(state.cursor, plan.models.length);
+  let to = from + 1;
   const options = moveOptions(plan);
   options.forEach((option, i) => {
     const focused = plan.models.length + i === state.cursor;
     const on = option.id === "keys" ? state.importKeys : state.storeLimits;
     const prefix = focused ? "▸ " : "  ";
     const box = on ? "[x] " : "[ ] ";
-    const room = Math.max(0, width - displayWidth(prefix) - displayWidth(box));
-    content.push([
-      span(prefix, focused ? "accent" : undefined),
-      span(box, on ? "ok" : "dim"),
-      span(room > 0 ? truncate(safeText(option.label), room) : "", focused ? "bold" : undefined),
-    ]);
+    const indent = displayWidth(prefix) + displayWidth(box);
+    const room = Math.max(1, width - indent);
+    if (focused) from = content.length;
+    // Wrapped, never cut: the user must be able to read the whole address a key goes to.
+    const label = option.id === "keys" ? wrap(safeText(option.label), room) : [truncate(safeText(option.label), room)];
+    label.forEach((part, j) => {
+      content.push(j === 0
+        ? [
+          span(prefix, focused ? "accent" : undefined),
+          span(box, on ? "ok" : "dim"),
+          span(part, focused ? "bold" : undefined),
+        ]
+        : [span(" ".repeat(indent)), span(part, focused ? "bold" : undefined)]);
+    });
+    if (option.id === "keys" && !on) {
+      // Sharing the model is what lets its variable be used, whether or not the value is saved.
+      for (const part of wrap("if not saved, still sent there from the environment", room)) {
+        content.push([span(" ".repeat(indent)), span(part, "dim")]);
+      }
+    }
+    if (focused) to = content.length;
   });
 
   const budget = Math.max(0, height - lines.length - footer.length);
-  lines.push(...windowAround(content, state.cursor, state.cursor + 1, budget, width));
+  lines.push(...windowAround(content, from, to, budget, width));
   lines.push(...footer);
   return lines.slice(0, height);
 }

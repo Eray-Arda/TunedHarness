@@ -65,7 +65,7 @@ describe("buildHelperLaunch cache-enabled MCP config", () => {
       "-y",
       "@brave/brave-search-mcp-server@2.2.0",
     ]);
-    expect(entry.env).toEqual({ BRAVE_API_KEY: "${BRAVE_API_KEY}" });
+    expect(entry.env).toEqual({ ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", BRAVE_API_KEY: "${BRAVE_API_KEY}" });
   });
 
   it("proxy config carries the absolute cache dir", () => {
@@ -111,7 +111,7 @@ describe("buildHelperLaunch cache-enabled MCP config", () => {
         brave: {
           command: "npx",
           args: ["-y", "@brave/brave-search-mcp-server@2.2.0"],
-          env: { BRAVE_API_KEY: "${BRAVE_API_KEY}" },
+          env: { ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", BRAVE_API_KEY: "${BRAVE_API_KEY}" },
         },
       },
     });

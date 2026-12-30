@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { buildHelperLaunch, HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
@@ -9,6 +9,10 @@ let home: string;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "harness-mcp-home-"));
 });
+/** The user's own shared model that lets a variable go to this server (see envKeyAllowed). */
+function shareModel(baseUrl: string, tokenEnv: string): void {
+  writeFileSync(join(home, "models.yaml"), JSON.stringify({ profiles: { shared: { backend: "custom", model: "m", baseUrl, tokenEnv } } }));
+}
 function build(
   profile: any,
   env: Record<string, string>,
@@ -102,7 +106,7 @@ describe("buildHelperLaunch MCP config", () => {
         brave: {
           command: "npx",
           args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"],
-          env: { BRAVE_API_KEY: "${BRAVE_API_KEY}" },
+          env: { ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", BRAVE_API_KEY: "${BRAVE_API_KEY}" },
         },
       },
     });
@@ -144,6 +148,7 @@ describe("buildHelperLaunch MCP config", () => {
     const goNames = settingsOf(go).json.sandbox.credentials.envVars.map((e: any) => e.name);
     expect(goNames).toContain("BRAVE_API_KEY");
 
+    shareModel("https://x.example/api", "BRAVE_API_KEY");
     const custom = build(
       { backend: "custom", model: "m", baseUrl: "https://x.example/api", tokenEnv: "BRAVE_API_KEY" },
       { BRAVE_API_KEY: "test-key-123" },

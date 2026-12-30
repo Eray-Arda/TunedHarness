@@ -32,6 +32,8 @@ const names = ["OTHER_TOKEN", "OPENCODE_API_KEY", "OWN_TOKEN"];
 
 function launch(profile: Profile, extra: Partial<Parameters<typeof buildHelperLaunch>[0]> = {}) {
   const root = tmp();
+  // The user's own shared models allow a custom profile's variable for its server (envKeyAllowed).
+  if (profile.backend === "custom") writeFileSync(join(root, "models.yaml"), JSON.stringify({ profiles: { shared: profile } }));
   const l = buildHelperLaunch({
     profileName: "p", profile, role: "coder", worktree: join(root, "wt"), prompt: "t", effort: "high",
     env: { ...env, HARNESS_HOME: root }, configRoot: join(root, "runs"), tokenEnvNames: names, ...extra,
@@ -41,12 +43,14 @@ function launch(profile: Profile, extra: Partial<Parameters<typeof buildHelperLa
 }
 
 describe("helper environment", () => {
-  it("drops other profiles' tokens and stray Anthropic secrets", () => {
+  it("drops model tokens, stray Anthropic secrets and variables nobody listed", () => {
     const { env: out, settings } = launch({ backend: "custom", model: "m", baseUrl: "https://x.test", tokenEnv: "OWN_TOKEN" });
-    for (const name of ["OTHER_TOKEN", "OPENCODE_API_KEY", "ANTHROPIC_EXTRA_API_KEY", "ANTHROPIC_OTHER_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+    for (const name of ["OTHER_TOKEN", "OPENCODE_API_KEY", "ANTHROPIC_EXTRA_API_KEY", "ANTHROPIC_OTHER_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "UNRELATED"]) {
       expect(Object.keys(out), name).not.toContain(name);
     }
-    expect(Object.keys(out)).toEqual(expect.arrayContaining(["OWN_TOKEN", "UNRELATED", "ANTHROPIC_AUTH_TOKEN"]));
+    // The profile's own key is sent as the backend token, not under its own name as well.
+    expect(out).toMatchObject({ PATH: env.PATH, ANTHROPIC_AUTH_TOKEN: "dummy" });
+    expect(out).not.toHaveProperty("OWN_TOKEN");
     const denied = settings.sandbox.credentials.envVars.map((v: { name: string }) => v.name);
     expect(denied).toEqual(expect.arrayContaining(["OTHER_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]));
   });

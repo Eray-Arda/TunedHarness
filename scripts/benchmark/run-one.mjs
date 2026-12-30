@@ -114,11 +114,14 @@ async function main() {
   try {
     const { JobManager } = await dist("jobs.js");
     const { runVerification } = await dist("verify.js");
-    const { repo } = createScratchRepo(base, task, configYaml(setup, {
+    const config = configYaml(setup, {
       qwenUrl: env.BENCH_QWEN_URL, verify: task.verify, web: task.web, contextWindow: context,
       maxParallel: 2, link: task.needsModules ? ["node_modules"] : [], mcpServers: task.mcpServers,
       instructions: roleInstructions(arg("variant") ?? "none"),
-    }));
+    });
+    const { repo } = createScratchRepo(base, task, config); // also creates `home`
+    // A token from the environment is only sent where the shared models of this run's home say so.
+    writeFileSync(join(home, "models.yaml"), JSON.stringify({ profiles: JSON.parse(config).profiles }), { mode: 0o600 });
     manager = new JobManager(repo, { runnerPath: join(ROOT, "dist", "runner.js"), pollMs: 250 });
     const limit = LIMITS.timeoutMinutes * 60 + 420;
     if (task.script) {

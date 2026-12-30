@@ -36,10 +36,10 @@ function errorText(e: unknown): string {
   return String(e);
 }
 
-/** Map a model key source to the Keys tab's three states; "not-needed"/"login" need no credential row. */
+/** Map a model key source to the Keys tab's states; "not-needed"/"login" need no credential row. */
 function keyStateOf(source: ModelKeySource): KeyRow["state"] {
   if (source === "saved") return "saved";
-  if (source === "env") return "env";
+  if (source === "env" || source === "env-refused") return source;
   return "missing";
 }
 

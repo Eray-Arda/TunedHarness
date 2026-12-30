@@ -146,7 +146,7 @@ helper:
     expect(file.startsWith(join(home, "profiles"))).toBe(true);
     const text = readFileSync(file, "utf8");
     expect(JSON.parse(text)).toEqual({
-      mcpServers: { shared: { command: "npx", args: [], env: {} } },
+      mcpServers: { shared: { command: "npx", args: [], env: { ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" } } },
     });
     expect(text).not.toContain("explorer-only");
 
