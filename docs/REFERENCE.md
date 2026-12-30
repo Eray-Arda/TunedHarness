@@ -215,6 +215,31 @@ There is no setting in the repo config that turns this off, because the repo cou
 
 This changed: earlier versions sent the variable to whatever address the repo config named. A repo with a `custom` profile whose key was only in the environment needs one of the two steps once.
 
+#### Variables a helper inherits
+
+A Claude Code helper gets only the variables on a fixed list, because the repo's config picks the server that receives its shell output. The list is in `src/helper-env.ts`:
+
+- shell and locale: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `XDG_*`, `CI`, `NODE_ENV` and a few like them;
+- proxy and certificate variables. A proxy address that contains a user name or password is hidden from the helper's shell commands;
+- git identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) and git config file locations;
+- toolchain locations such as `JAVA_HOME`, `GOPATH`, `CARGO_HOME`, `ANDROID_HOME`, `NVM_DIR`, `PNPM_HOME`, `PYENV_ROOT`, `VIRTUAL_ENV` and `SDKROOT`;
+- `HARNESS_*`, `CLAUDE_*` and `DISABLE_*`, except names that end like a secret (`_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD` and similar), and Claude Code's own settings such as `API_TIMEOUT_MS`, `MCP_TIMEOUT` and `BASH_MAX_TIMEOUT_MS`;
+- the variables that this role's helper MCP servers list in `env`.
+
+Everything else stays out, for example `GITHUB_TOKEN`, `DATABASE_URL`, `NODE_OPTIONS`, `SSH_AUTH_SOCK` and `OTEL_*`. The model key is sent as the backend token and is not passed under its own name.
+
+If a build needs another variable, set `HARNESS_HELPER_ENV` to a comma-separated list of names in the environment of the process that starts the server:
+
+```sh
+export HARNESS_HELPER_ENV=BUILD_FLAVOR,PYTHONPATH
+```
+
+A helper's shell can read these variables, and so can the model's server, so do not list secrets. The repo config has no such setting. Model keys, `ANTHROPIC_*` and the other names the harness removes (see the [config reference](#config-reference-harnessconfigyaml)) are ignored in the list. For Codex, `harness init` forwards `HARNESS_HELPER_ENV` itself; add the variables it names to `env_vars` in `.codex/config.toml` too.
+
+A helper MCP server runs outside the sandbox and inherits the same reduced environment, with the model token and the Claude login blanked. If a server needs another variable, list it in the server's `env`. `verify`, `notify` and the worktree commands are not affected by this list, and the native runtime has its own, shorter one.
+
+This changed: earlier versions passed almost every variable.
+
 ### Servers that need no key
 
 A `custom` profile can leave out `tokenEnv` when its server needs no key. The harness then sends the fixed placeholder `no-key` as the token on both runtimes. The Models tab shows `key not needed` and the Keys tab has no row for it. An `anthropic` profile uses your Claude login and stores no key. A helper MCP server whose `env` list is empty needs no key.
@@ -409,7 +434,7 @@ worktree:
   - `custom`: needs `baseUrl` and, when the server requires a key, `tokenEnv` (the name of the key). Save the key with `harness settings`; an environment variable of that name is used only when your own shared models send it to the same address ([rule](#environment-variables-as-keys)). Omit `tokenEnv` for a server that needs no key; the harness sends `no-key`. Works with both runtimes; see [NATIVE_RUNTIME.md](NATIVE_RUNTIME.md#custom-servers) for the DeepSeek runtime. On Claude Code its tool search is switched off (`ENABLE_TOOL_SEARCH=false`, unless you set the variable yourself), because servers that do not expand `tool_reference` blocks would never show the helper WebFetch and MCP tools.
   - `deepseek`: the official DeepSeek API. Requires `runtime: deepseek-harness` and `tokenEnv`. Use `DEEPSEEK_API_KEY`; another variable follows the same rule as `custom`. See [NATIVE_RUNTIME.md](NATIVE_RUNTIME.md).
   - `anthropic`: uses your own Claude login and quota. It scrubs `ANTHROPIC_API_KEY` from the helper's environment, so it bills your Claude subscription, not an API key you happen to have exported. It is not in any default role.
-- For every backend, the helper's environment has exactly these inherited variables removed: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_SMALL_FAST_MODEL`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` and every `ANTHROPIC_DEFAULT_*_MODEL`. Everything else is inherited. Non-`anthropic` backends then set their own base URL, token and config dir.
+- A Claude Code helper inherits only the variables described in [Variables a helper inherits](#variables-a-helper-inherits). For every backend these are removed even when listed in `HARNESS_HELPER_ENV`: every `ANTHROPIC_*` variable, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, `OPENCODE_API_KEY`, `DEEPSEEK_API_KEY` and every profile's `tokenEnv`. `CLAUDE_CODE_OAUTH_TOKEN` is passed for the `anthropic` backend only. Non-`anthropic` backends then set their own base URL, token and config dir.
 - A profile whose token variable is unset and has no saved key for its address fails the dispatch immediately with a message naming the variable (with a hint to save it with `harness settings`); no worktree or branch is left behind.
 - Model ids change over time. They live only in config; `harness init` prints the live list when the key is saved or set.
 - The server writes per-profile helper settings to `$HARNESS_HOME/profiles/<name>.json` (no secrets) and gives non-`anthropic` helpers their own `CLAUDE_CONFIG_DIR` under `$HARNESS_HOME/claude-home/<name>/`, so helpers never see your Claude login and you never have to `/logout`.
@@ -495,6 +520,7 @@ Limits you should know:
 
 ## Troubleshooting
 
+- **A helper's build or tool misses an environment variable** that your shell has: helpers inherit only a fixed list. Name it in `HARNESS_HELPER_ENV`, or, for a helper MCP server, in that server's `env`; see [Variables a helper inherits](#variables-a-helper-inherits).
 From the spike ([spike/FINDINGS.md](../spike/FINDINGS.md)):
 
 - **401 from the wrong host / "Invalid bearer token"**: an inherited `ANTHROPIC_BASE_URL` beats the helper's settings. The runner already spawns helpers with a scrubbed environment; if you see this, you are running a custom `HARNESS_CLAUDE_BIN` or wrapper that re-exports it.

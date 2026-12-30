@@ -261,7 +261,7 @@ describe("launches with saved keys", () => {
     expect(carrying).toEqual(["ANTHROPIC_AUTH_TOKEN"]);
     // The server config only references ${LOCAL_TOKEN}; the saved value is nowhere in it.
     const mcpFile = launch.args[launch.args.indexOf("--mcp-config") + 1];
-    expect(JSON.parse(readFileSync(mcpFile, "utf8")).mcpServers.srv.env).toEqual({ LOCAL_TOKEN: "${LOCAL_TOKEN}" });
+    expect(JSON.parse(readFileSync(mcpFile, "utf8")).mcpServers.srv.env).toEqual({ ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", LOCAL_TOKEN: "${LOCAL_TOKEN}" });
     expect(readFileSync(mcpFile, "utf8")).not.toContain("saved-value");
   });
 

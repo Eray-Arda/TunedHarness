@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "no
 import { fileURLToPath } from "node:url";
 import { CREDENTIAL_ENV_NAMES, SCRUBBED_ENV_NAMES, credentialName, mcpEnvNames, NO_KEY_TOKEN, resolveRuntime, serversForRole, type Effort, type HarnessConfig, type Profile } from "./config.js";
 import { HarnessError } from "./errors.js";
+import { helperEnv, hiddenFromShell } from "./helper-env.js";
 import { envModelKey, modelKeyError, resolveModelKey } from "./model-keys.js";
 import { harnessHome } from "./paths.js";
 import type { McpCacheProxyConfig } from "./mcp-cache.js";
@@ -64,6 +65,8 @@ const BASE_DISALLOWED_TOOLS = [
 ];
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const CREDENTIAL_VARS = CREDENTIAL_ENV_NAMES;
+/** The credentials that can be in a helper CLI's own environment. */
+const BACKEND_CREDENTIALS = ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
 
 const OPENCODE_GO_URL = "https://opencode.ai/inference/go/anthropic";
 
@@ -243,22 +246,17 @@ export function buildHelperLaunch(input: {
     }
   }
 
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(input.env)) {
-    if (v === undefined) continue;
-    if (SCRUBBED.includes(k) || /^ANTHROPIC_DEFAULT_.*_MODEL$/.test(k)) continue;
-    env[k] = v;
+  // Only allowlisted variables are inherited (helper-env.ts); the rules below remain as a second layer.
+  const roleMcpNames = new Set(Object.values(mcpServers).flatMap((s) => s.env ?? []));
+  const env = helperEnv(input.env, roleMcpNames);
+  // Model tokens, this profile's included (it is sent as the backend token below), and other Anthropic
+  // secrets have no business in the helper. Names an MCP server of this role declares stay: it needs them.
+  const tokenNames = [profile.tokenEnv, ...(input.tokenEnvNames ?? [])].filter((n) => n && !roleMcpNames.has(n));
+  for (const name of Object.keys(env)) {
+    if (SCRUBBED.includes(name) || tokenNames.includes(name) || /^ANTHROPIC_(DEFAULT_.*_MODEL|.*_(API_KEY|TOKEN))$/.test(name)) delete env[name];
   }
   env.HARNESS_WORKTREE = worktree;
   if (env.PATH) env.PATH = helperPath(env.PATH, worktree);
-  // Other profiles' tokens and other Anthropic secrets have no business in this helper's shell. Names an
-  // MCP server of this role declares stay: the server needs them.
-  const ownTokenVar = profile.backend === "opencode-go" ? "OPENCODE_API_KEY" : profile.tokenEnv;
-  const roleMcpNames = new Set(Object.values(mcpServers).flatMap((s) => s.env ?? []));
-  const foreign = (input.tokenEnvNames ?? []).filter((n) => n !== ownTokenVar && !roleMcpNames.has(n));
-  for (const name of Object.keys(env)) {
-    if (foreign.includes(name) || /^ANTHROPIC_.*_(API_KEY|TOKEN)$/.test(name)) delete env[name];
-  }
   if (profile.backend !== "anthropic") delete env.CLAUDE_CODE_OAUTH_TOKEN;
   // Per-model limits override inherited CLAUDE_CODE_MAX_* values for this launch only; unset limits let
   // inherited values pass through. These names are neither scrubbed nor reserved.
@@ -311,6 +309,7 @@ export function buildHelperLaunch(input: {
     ...(profile.tokenEnv ? [profile.tokenEnv] : []),
     ...(input.tokenEnvNames ?? []),
     ...mcpEnvVarNames,
+    ...hiddenFromShell(env),
   ])];
 
   const denyWrite: string[] = [];
@@ -395,6 +394,8 @@ export function buildHelperLaunch(input: {
               const serverEnv = {
                 // MCP servers run outside the sandbox: they keep the original lookup order.
                 ...(input.env.PATH ? { PATH: input.env.PATH } : {}),
+                // A server inherits the CLI's environment; empty values keep the backend credential from it.
+                ...Object.fromEntries(BACKEND_CREDENTIALS.map((v) => [v, ""])),
                 ...Object.fromEntries((s.env ?? []).map((v) => [v, `\${${v}}`])),
               };
               if (!s.cache) {

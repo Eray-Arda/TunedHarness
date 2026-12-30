@@ -138,6 +138,6 @@ A = "1"
     await initCmd(r, quiet);
     expect(JSON.parse(readFileSync(join(r, ".mcp.json"), "utf8")).mcpServers.harness)
       .toEqual({ env: { A: "1" }, command: "harness-mcp" });
-    expect((parse(codex(r)) as any).mcp_servers.harness.env_vars).toContain("HARNESS_CLAUDE_BIN");
+    expect((parse(codex(r)) as any).mcp_servers.harness.env_vars).toEqual(expect.arrayContaining(["HARNESS_CLAUDE_BIN", "HARNESS_HELPER_ENV"]));
   });
 });

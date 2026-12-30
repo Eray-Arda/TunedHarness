@@ -11,3 +11,9 @@ if (process.env.HARNESS_HOME === undefined) {
   process.env.HARNESS_HOME = home;
   afterAll(() => rmSync(home, { recursive: true, force: true }));
 }
+
+// A helper only inherits allowlisted variables, so the fake `claude` binary of the tests gets its own
+// settings the way a user passes extra ones. Tests that build an environment themselves do not see this.
+process.env.HARNESS_HELPER_ENV = [
+  "FAKE_MODE", "FAKE_SIDE_DIR", "FAKE_SLEEP_SEC", "FAKE_RESULT_TEXT", "FAKE_STRUCTURED_OUTPUT", "FAKE_WAIT_MS", "FAKE_TURN",
+].join(",");

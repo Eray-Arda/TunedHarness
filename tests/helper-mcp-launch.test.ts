@@ -106,7 +106,7 @@ describe("buildHelperLaunch MCP config", () => {
         brave: {
           command: "npx",
           args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"],
-          env: { BRAVE_API_KEY: "${BRAVE_API_KEY}" },
+          env: { ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", BRAVE_API_KEY: "${BRAVE_API_KEY}" },
         },
       },
     });
