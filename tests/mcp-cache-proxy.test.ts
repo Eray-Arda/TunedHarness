@@ -165,7 +165,7 @@ function makeHarness(opts: { cache?: McpCacheConfig } = {}) {
   return { root, cacheDir, logFile, connect, log };
 }
 
-describe("mcp cache proxy", { timeout: 20_000 }, () => {
+describe("mcp cache proxy", () => {
   it("miss then hit across processes", async () => {
     const h = makeHarness();
     const a = await h.connect();

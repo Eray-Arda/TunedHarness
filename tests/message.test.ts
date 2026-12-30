@@ -159,7 +159,7 @@ afterEach(async () => {
   repos.length = 0;
 });
 
-describe("JobManager.message", { timeout: 25_000 }, () => {
+describe("JobManager.message", () => {
   it("saves to a running job without waiting for the merge lock", async () => {
     const repo = makeRepo();
     const id = "run-lock-free";

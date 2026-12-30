@@ -18,7 +18,7 @@ import { flushNotifications, notifyJob } from "./notify.js";
 import { launchEnv } from "./helper-mcp/keys.js";
 import { resolveModelKey } from "./model-keys.js";
 import { buildHelperLaunch, removeHelperLaunchConfig } from "./profiles.js";
-import { runConfiguredVerification, type VerifyResult } from "./verify.js";
+import { runConfiguredVerification, type VerificationRecord, type VerifyResult } from "./verify.js";
 
 const MAX_ERROR_CHARS = 2000;
 const HELPER_KILL_GRACE_MS = 5000;
@@ -98,11 +98,11 @@ function failureError(
 }
 
 /** One-line reason a configured verify command did not pass. */
-function verifyFailureReason(v: VerifyResult, verify: { timeoutMinutes: number }): string {
+function verifyFailureReason(v: VerifyResult, verify: { timeoutMinutes: number }, record: VerificationRecord): string {
   return v.timedOut
     ? `verification timed out after ${verify.timeoutMinutes} minutes`
     : v.exitCode !== null
-      ? `verification failed (exit ${v.exitCode})`
+      ? `verification failed${record.runs === 2 ? " twice" : ""} (exit ${v.exitCode})`
       : `verification failed (${v.signal ?? "error"})`;
 }
 
@@ -194,6 +194,7 @@ async function main(): Promise<void> {
     const { profileName, profile } = resolveRole(cfg, job.role);
     const readOnly = cfg.roles[job.role].readOnly === true;
     const shared = sharedWorktreePaths(cfg.worktree);
+    const refreshCopies = () => copyWorktreePaths(repoRoot, job.worktree, cfg.worktree.copy, { refresh: true });
     assertRuntimeBinding(job, profileName, profile, readOnly);
     const permissionMode = resolveRuntime(profile) === "deepseek-harness" ? "tuned-native" : "bypassPermissions";
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
@@ -237,12 +238,12 @@ async function main(): Promise<void> {
         if (cancelled()) return;
         const { result: v, record } = await runConfiguredVerification(
           verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
-          { helper: cfg.helper, signal: verifyAbort.signal },
+          { helper: cfg.helper, signal: verifyAbort.signal, beforeSecondRun: refreshCopies },
         );
         if (cancelled()) return;
         if (!v.ok) {
           const tail = record.outputTail ?? "";
-          const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify)}: ${cfg.verify.command}` +
+          const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify, record)}: ${cfg.verify.command}` +
             (tail ? `\n${tail}` : "");
           finish({ state: "failed", verification: record, error: msg.slice(0, MAX_ERROR_CHARS) });
           return;
@@ -708,17 +709,17 @@ async function main(): Promise<void> {
         const head = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
           // The helper could write to its copies: check the work against the main tree's own files.
-          await copyWorktreePaths(repoRoot, job.worktree, cfg.worktree.copy, { refresh: true });
+          await refreshCopies();
           if (abortIfCancelled()) return;
           const { result: v, record } = await runConfiguredVerification(
             verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
-            { helper: cfg.helper, signal: verifyAbort.signal },
+            { helper: cfg.helper, signal: verifyAbort.signal, beforeSecondRun: refreshCopies },
           );
           if (abortIfCancelled()) return;
           const outputTail = record.outputTail ?? "";
           verification = record;
           if (!v.ok) {
-            const reason = verifyFailureReason(v, cfg.verify);
+            const reason = verifyFailureReason(v, cfg.verify, record);
             const msg = `${reason}: ${cfg.verify.command}` + (outputTail ? `\n${outputTail}` : "");
             finish({ ...base, verification, state: "failed", exitCode: 0, error: msg.slice(0, MAX_ERROR_CHARS) });
             return;

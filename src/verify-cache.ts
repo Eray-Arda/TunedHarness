@@ -92,6 +92,21 @@ function git(cwd: string, args: string[]): string {
 }
 
 /**
+ * The HEAD commit of a worktree without uncommitted changes (gitignored files aside); otherwise undefined.
+ * Also undefined with any submodule entry: `git status` would enter it and follow the settings of a
+ * repository that a sandboxed command may have planted there. Never throws.
+ */
+export function cleanHead(cwd: string): string | undefined {
+  try {
+    if (/(^|\0)160000 /.test(git(cwd, ["ls-files", "-s", "-z"]))) return undefined;
+    if (git(cwd, ["status", "--porcelain"]).trim() !== "") return undefined;
+    return git(cwd, ["rev-parse", "HEAD"]).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Resolve the cache context for `cwd` and `command`, or undefined when caching must not be used:
  * not a git worktree, detached from a HEAD tree, or any uncommitted change (untracked included,
  * gitignored files excluded by `git status --porcelain`). Never throws.

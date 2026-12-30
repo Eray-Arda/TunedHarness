@@ -135,7 +135,7 @@ afterEach(async () => {
   }
 });
 
-describe("interrupt messages", { timeout: 30_000 }, () => {
+describe("interrupt messages", () => {
   it("interrupting a running helper delivers the message and the job ends done", async () => {
     process.env.FAKE_MODE = "interruptible";
     const repo = makeRepo();

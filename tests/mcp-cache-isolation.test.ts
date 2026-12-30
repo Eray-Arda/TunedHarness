@@ -83,7 +83,7 @@ ${body}
   };
 }
 
-describe("cache key scope", { timeout: 20_000 }, () => {
+describe("cache key scope", () => {
   it("separates declared env values, shares equal ones, and never writes them", async () => {
     const root = tmp();
     const log = join(root, "fake.log");
@@ -140,7 +140,7 @@ describe("cache key scope", { timeout: 20_000 }, () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("proxy upstream lifecycle", { timeout: 20_000 }, () => {
+describe.skipIf(process.platform === "win32")("proxy upstream lifecycle", () => {
   it("kills the wrapper's grandchildren on shutdown and forwards upstream stderr", async () => {
     const root = tmp();
     const w = wrapper(root, `await import(${JSON.stringify(FAKE)});`);

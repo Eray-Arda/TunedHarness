@@ -13,20 +13,20 @@ function ok(r: ReturnType<typeof parseFindings>) {
 describe("parseFindings hardening 2: linear fence scan", () => {
   it("parses 30000 unterminated openers quickly and returns an error instead of throwing", () => {
     const text = "```json\n".repeat(30000);
-    const started = performance.now();
+    const started = process.cpuUsage(); // processor time, so a busy computer does not count
     const r = parseFindings(text);
-    const elapsed = performance.now() - started;
-    expect(elapsed).toBeLessThan(500);
+    const used = process.cpuUsage(started);
+    expect((used.user + used.system) / 1000).toBeLessThan(500);
     expect("error" in r).toBe(true);
     if ("error" in r) expect(r.error).toMatch(/^invalid findings JSON: /);
   });
 
   it("parses 30000 openers followed by a single closer quickly", () => {
     const text = "```json\n".repeat(30000) + "```";
-    const started = performance.now();
+    const started = process.cpuUsage(); // processor time, so a busy computer does not count
     const r = parseFindings(text);
-    const elapsed = performance.now() - started;
-    expect(elapsed).toBeLessThan(500);
+    const used = process.cpuUsage(started);
+    expect((used.user + used.system) / 1000).toBeLessThan(500);
     expect("error" in r).toBe(true);
     if ("error" in r) expect(r.error).toMatch(/^invalid findings JSON: /);
   });

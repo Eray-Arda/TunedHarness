@@ -80,7 +80,7 @@ afterEach(async () => {
   }
 });
 
-describe("mixed native runtime orchestration", { timeout: 40_000 }, () => {
+describe("mixed native runtime orchestration", () => {
   it("runs a native coder, resumes its session, and lands a dependent legacy job", async () => {
     const native = await manager.dispatch({ role: "native", task: "write-test" });
     const first = (await manager.wait([native.jobId], 20)).jobs[0];

@@ -114,7 +114,7 @@ afterEach(() => {
   }
 });
 
-describe("dependency failure notification and propagation", { timeout: 20_000 }, () => {
+describe("dependency failure notification and propagation", () => {
   it("tick fails dead and missing dependencies once and notifies exactly once", async () => {
     const { repo, marker } = makeRepo();
     const failedDep = writeJob(repo, "dep-failed", { state: "failed" });

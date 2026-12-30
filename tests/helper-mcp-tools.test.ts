@@ -100,7 +100,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) removeTree(d);
 });
 
-describe("helper MCP orchestrator tools", { timeout: 30_000 }, () => {
+describe("helper MCP orchestrator tools", () => {
   it("registers the mcp* tools with next-launch and key-entry guidance and no value input", async () => {
     const client = await connect(repo);
     const { tools } = await client.listTools();

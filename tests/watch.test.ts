@@ -70,6 +70,13 @@ const lineWith = (lines: string[], needle: string): string => {
 };
 
 describe("renderFrame", () => {
+  it("says when a done job passed only on the second gate run", () => {
+    const job = makeJob("job-9d10", {
+      state: "done", endedAt: iso(BASE - 60_000), verification: { command: "npm test", ok: true, runs: 2 },
+    });
+    expect(textOf(render([job]))).toContain("passed on the second gate run");
+  });
+
   it("hides merged/cancelled and old finished jobs by default; --all shows them", () => {
     const jobs = [
       makeJob("job-a1f3", { task: "add watch" }),

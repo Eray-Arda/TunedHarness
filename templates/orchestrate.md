@@ -115,7 +115,9 @@ If the harness tools are not loaded (only listed as deferred tools), load them w
    this). (With `verify.preMerge: false` it runs after the merge instead: if `verification.ok` is
    false the merge is in place and the job is merged, so `followUp` is unavailable; dispatch a new
    coder job to fix forward, or call `revert`.) After merging, run the project's tests yourself and
-   check they pass.
+   check they pass. With `verify.secondRun: true` a failed check is run once more on the same code: a job
+   whose `status`/`wait` shows `gate: "passed on the second gate run"` is usable, but tell the user which
+   test failed first (`verification.firstFailure` in `result`), since that test is unreliable.
 8. `revert` undoes a merged job with a new `git revert` commit; it refuses with a `reason` when it
    cannot (not merged, already reverted, no merge commit, not in HEAD, dirty tree, conflict).
    To land that work again, dispatch from `baseRef: "harness/<jobId>"` after reverting the revert.

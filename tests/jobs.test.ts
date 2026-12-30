@@ -118,7 +118,7 @@ afterEach(async () => {
   }
 });
 
-describe("JobManager", { timeout: 30_000 }, () => {
+describe("JobManager", () => {
   it("dispatch -> wait -> result -> merge", async () => {
     const repo = makeRepo();
     const m = mgr(repo);

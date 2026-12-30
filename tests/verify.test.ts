@@ -320,6 +320,17 @@ describe("runVerification", () => {
     },
   );
 
+  it("keeps the result when its temporary directory cannot be removed", async () => {
+    const r = await runVerification({
+      command: 'mkdir "$TMPDIR/locked" && touch "$TMPDIR/locked/f" && chmod 500 "$TMPDIR/locked" && echo "$TMPDIR"',
+      cwd: dir(), timeoutMs: 10_000, env: envWith(),
+    });
+    const temp = r.output.trim();
+    chmodSync(join(temp, "locked"), 0o700);
+    dirs.push(temp);
+    expect(r).toMatchObject({ ok: true, exitCode: 0 });
+  });
+
   it("times out and kills the command", async () => {
     const start = Date.now();
     const r = await runVerification({ command: "sleep 20", cwd: dir(), timeoutMs: 300, env: envWith() });
@@ -387,7 +398,7 @@ describe("runVerification", () => {
   });
 });
 
-describe("runner with verify: messages and stopping", { timeout: 45_000 }, () => {
+describe("runner with verify: messages and stopping", () => {
   const ROOT = resolve(import.meta.dirname, "..");
   const RUNNER = join(ROOT, "dist", "runner.js");
   const FAKE = join(ROOT, "tests", "fixtures", "fake-claude.mjs");
