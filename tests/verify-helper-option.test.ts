@@ -100,6 +100,6 @@ describe("verifyCommit passes the loaded helper config", { timeout: 20_000 }, ()
     const r = await m.merge("job-verify-helper", "merge");
     expect(r).toMatchObject({ ok: true, merged: true, verified: true });
     expect(state.opts).toHaveLength(1);
-    expect(state.opts[0]).toEqual({ helper: loadConfig(repo).helper });
+    expect(state.opts[0]).toEqual({ helper: loadConfig(repo).helper, beforeSecondRun: expect.any(Function) });
   });
 });

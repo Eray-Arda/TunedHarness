@@ -19,6 +19,7 @@ import { repoRootOf } from "./git.js";
 import { JobManager, jobTotals, jobsDir, type Job, type JobManagerOptions, type JobState } from "./jobs.js";
 import { listMessages, MESSAGE_PREVIEW_CHARS, messageLabel, type MessageFrom } from "./messages.js";
 import { getMode } from "./state.js";
+import { secondRunNote } from "./verify.js";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
@@ -66,6 +67,7 @@ export function compactJob(
     lastActivityAt: job.lastActivityAt,
     ...(job.state === "running" && currentActivity !== undefined ? { currentActivity } : {}),
     error: job.error,
+    ...(secondRunNote(job) !== undefined ? { gate: secondRunNote(job) } : {}),
     permissionDenials: job.permissionDenials,
     dependsOn: job.dependsOn,
     dependsOnMode: job.dependsOnMode,
@@ -329,7 +331,7 @@ export function createServer(
     "result",
     {
       description:
-        "Get a finished job's summary, cost, verification result (when configured), a diff stat, the commits and a ready `diffCommand`. " +
+        "Get a finished job's summary, cost, verification result (when configured; `verification.runs: 2` with `ok: true` means it passed only on a second run, with the first failure in `verification.firstFailure`), a diff stat, the commits and a ready `diffCommand`. " +
         "For a done job it also returns `mergeCheck` ({clean, conflicts, against}): a prediction of whether merging it into the current tree would conflict textually (clean does NOT mean the tests still pass; see `merge` dryRun with verify). " +
         "`against` is the short sha of the HEAD it was computed for: it goes stale when the main branch moves, so re-run `result` or `merge` dryRun right before merging. " +
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
@@ -398,7 +400,8 @@ export function createServer(
         "On success returns `merged:true` and the merge commit. When `verify` is configured (verify.preMerge, default true) a real merge first runs the verify command on the predicted merge result in a throwaway worktree, so the call can take up to verify.timeoutMinutes. " +
         "If it fails the merge is REFUSED with reason VERIFY_FAILED (plus `verification` and a `hint`): nothing was merged, the job stays done, fix it with followUp. If it passes the merge proceeds and `verified:true`. " +
         "With verify.preMerge false the command runs on the merged result after merging instead (verify.postMerge); `verified:false` then means the merge is still in place (ok stays true): the job is merged, so followUp is unavailable; dispatch a new job to fix forward or call `revert`. " +
-        "`verified` mirrors `verification.ok` (absent when no verification ran).",
+        "`verified` mirrors `verification.ok` (absent when no verification ran). " +
+        "`verification.runs: 2` with `ok: true` (only with verify.secondRun) means the command failed once and then passed on the same code: tell the user which test is unreliable (see `verification.firstFailure`).",
       inputSchema: {
         jobId: z.string().describe("Job id."),
         strategy: z.enum(["merge", "squash"]).default("merge").describe("How to integrate the branch."),

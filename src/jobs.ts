@@ -1781,7 +1781,10 @@ export class JobManager {
       addDetachedWorktree(this.repoRoot, wt, commit);
       await copyWorktreePaths(this.repoRoot, wt, cfg.worktree.copy);
       linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
-      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt, { helper: cfg.helper }));
+      ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt, {
+        helper: cfg.helper,
+        beforeSecondRun: () => copyWorktreePaths(this.repoRoot, wt, cfg.worktree.copy, { refresh: true }),
+      }));
     } catch (e) {
       record = {
         command: verify.command, ok: false,

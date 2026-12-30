@@ -6,6 +6,7 @@ import {
   DEFAULT_STALL_MINUTES, JobManager, jobsDir, stallReferenceTime, stallTimeoutMs, type Job, type JobState,
 } from "./jobs.js";
 import { cleanText, displayWidth, padRight, truncate } from "./text.js";
+import { secondRunNote } from "./verify.js";
 import { runWatchApp } from "./watch-app.js";
 
 const RECENT_FINISHED_MS = 10 * 60_000;
@@ -213,6 +214,8 @@ function renderJob(job: Job, input: WatchInput): RenderedJob {
       }
     } else if (job.state === "failed" && job.error) {
       extra = cleanText(job.error.split(/\r?\n/)[0]);
+    } else {
+      extra = secondRunNote(job) ?? "";
     }
     tail = `${padRight(job.state, 8)}${elapsed}${extra ? `   ${extra}` : ""}`.trimEnd();
   }

@@ -32,16 +32,17 @@ const ROW = {
   verifyTimeout: 9,
   verifyPreMerge: 10,
   verifyPostMerge: 11,
-  verifyCache: 12,
-  notifyCommand: 13,
-  notifyOn: 14,
-  notifyTimeout: 15,
-  setup: 16,
-  teardown: 17,
-  link: 18,
-  copy: 19,
-  retainDays: 20,
-  mode: 21,
+  verifySecondRun: 12,
+  verifyCache: 13,
+  notifyCommand: 14,
+  notifyOn: 15,
+  notifyTimeout: 16,
+  setup: 17,
+  teardown: 18,
+  link: 19,
+  copy: 20,
+  retainDays: 21,
+  mode: 22,
 } as const;
 
 /** Build SettingsData whose `config` is the schema's effective view of `rawRepo`. */
@@ -242,7 +243,7 @@ describe("the limits list", () => {
 
   it("says 'set a command first' for the verify bool rows without a verify section, on enter and space", () => {
     const data = makeData({});
-    for (const row of [ROW.verifyPreMerge, ROW.verifyPostMerge, ROW.verifyCache]) {
+    for (const row of [ROW.verifyPreMerge, ROW.verifyPostMerge, ROW.verifySecondRun, ROW.verifyCache]) {
       for (const key of [enter, space]) {
         const state = moveTo(limitsTab.init(data), row, data);
         const r = limitsTab.reduce(state, key, data);
