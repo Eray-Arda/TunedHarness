@@ -32,7 +32,21 @@ import { truncate } from "./text.js";
 export interface ModelDraft { profile: Profile; key?: string }
 
 /** One entry of a server's model list. */
-export interface ListedModel { id: string; contextWindow?: number; maxOutputTokens?: number }
+export interface ListedModel {
+  id: string;
+  /** Display name, when the server gives one that differs from the id. */
+  name?: string;
+  canonicalId?: string;
+  /** Release time in seconds since 1970. */
+  released?: number;
+  /** What the server says the model can do; undefined when it does not say. */
+  chat?: boolean;
+  tools?: boolean;
+  /** Listed for Claude-style `/v1/messages` requests; undefined when the server does not say. */
+  messagesApi?: boolean;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+}
 
 export type ModelListResult = { ok: true; models: ListedModel[] } | { ok: false; message: string };
 
@@ -55,6 +69,10 @@ export interface CheckOptions {
   signal?: AbortSignal;
   /** Claude login check; the default runs `claude auth status`. The signal aborts the child. */
   claudeStatus?: (signal?: AbortSignal) => Promise<boolean>;
+  /** List address to use instead of the default one; refused when it is not on the profile's own origin. */
+  listUrl?: string;
+  /** List without a key, for a public list: no Authorization header is sent. */
+  anonymous?: boolean;
 }
 
 const LIST_TIMEOUT_MS = 15_000;
@@ -220,13 +238,18 @@ function parseModelList(raw: unknown, key: string | undefined): ListedModel[] | 
       : typeof record.name === "string" && record.name !== "" ? record.name
         : undefined;
     if (rawId === undefined) continue;
-    const id = redactKey(safeText(rawId).trim(), key).slice(0, MAX_ID_CHARS);
+    const clean = (text: string): string => redactKey(safeText(text).trim(), key).slice(0, MAX_ID_CHARS);
+    const id = clean(rawId);
     if (id === "" || seen.has(id)) continue;
     seen.add(id);
-    const model: ListedModel = { id };
+    const model: ListedModel = { id, ...modelDetails(record, id, clean) };
     for (const field of CONTEXT_FIELDS) {
       const value = positiveInt(record[field]);
       if (value !== undefined) { model.contextWindow = value; break; }
+    }
+    if (model.contextWindow === undefined && isRecord(record.limit)) {
+      const value = positiveInt(record.limit.context);
+      if (value !== undefined) model.contextWindow = value;
     }
     for (const field of OUTPUT_FIELDS) {
       const value = positiveInt(record[field]);
@@ -235,6 +258,36 @@ function parseModelList(raw: unknown, key: string | undefined): ListedModel[] | 
     models.push(model);
   }
   return models;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Display name, release date and abilities, from the fields the known providers use. Absent means "not said". */
+function modelDetails(record: Record<string, unknown>, id: string, clean: (text: string) => string): Partial<ListedModel> {
+  const details: Partial<ListedModel> = {};
+  const text = (value: unknown): string | undefined =>
+    typeof value === "string" && clean(value) !== "" ? clean(value) : undefined;
+  const name = text(record.name);
+  if (name !== undefined && name !== id) details.name = name;
+  const canonical = text(record.canonical_id) ?? text(record.canonical_slug);
+  if (canonical !== undefined && canonical !== id) details.canonicalId = canonical;
+  const day = typeof record.release_date === "string" ? Date.parse(record.release_date) / 1000 : undefined;
+  const released = positiveInt(record.released) ?? positiveInt(day) ?? positiveInt(record.created);
+  if (released !== undefined) details.released = released;
+  const outputs = isRecord(record.architecture) ? record.architecture.output_modalities : undefined;
+  if (typeof record.type === "string") details.chat = record.type === "chat" || record.type === "language";
+  else if (Array.isArray(outputs)) details.chat = outputs.includes("text");
+  const ability = isRecord(record.capabilities) ? record.capabilities.tools : undefined;
+  if (isRecord(ability) && typeof ability.supported === "boolean") {
+    details.tools = ability.supported;
+  } else if (Array.isArray(record.supported_parameters) || Array.isArray(record.tags)) {
+    const listed = [record.supported_parameters, record.tags].flatMap((v) => (Array.isArray(v) ? v : []));
+    details.tools = listed.includes("tools") || listed.includes("tool-use");
+  }
+  if (isRecord(record.api)) details.messagesApi = Object.hasOwn(record.api, "messages");
+  return details;
 }
 
 /**
@@ -301,6 +354,14 @@ function listUrl(profile: Profile): string | undefined {
   if (profile.backend === "deepseek") return DEEPSEEK_MODELS;
   if (profile.backend === "custom" && profile.baseUrl) return `${customRoot(profile.baseUrl)}/models`;
   return undefined;
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
 }
 
 function testTarget(profile: Profile): { url: string; api: "anthropic" | "openai" } | undefined {
@@ -601,13 +662,18 @@ export async function listModels(draft: ModelDraft, o: CheckOptions = {}): Promi
   const fetchImpl = o.fetch ?? globalThis.fetch;
   const { profile } = draft;
   if (profile.backend === "anthropic") return { ok: false, message: "type a model name" };
-  const url = listUrl(profile);
-  if (url === undefined) return { ok: false, message: "This profile has no server address." };
+  const own = listUrl(profile);
+  if (own === undefined) return { ok: false, message: "This profile has no server address." };
+  const url = o.listUrl ?? own;
+  // The key goes with the request, so a list address may never point at another server.
+  if (!sameOrigin(url, own)) {
+    return { ok: false, message: "The model list address is not on the provider's own server." };
+  }
   const resolved = resolveDraftKey(draft, env);
   if (resolved.error !== undefined) return { ok: false, message: resolved.error };
   const key = resolved.key;
   const cred = credentialName(profile);
-  if (cred !== undefined && !key) {
+  if (cred !== undefined && !key && !o.anonymous) {
     return { ok: false, message: message(noKeyText(profile, cred, env)) };
   }
   const sendKey = key ?? NO_KEY_TOKEN;
@@ -618,7 +684,7 @@ export async function listModels(draft: ModelDraft, o: CheckOptions = {}): Promi
     const signal = o.signal ? AbortSignal.any([ctrl.signal, o.signal]) : ctrl.signal;
     const res = await fetchImpl(url, {
       method: "GET",
-      headers: { Authorization: `Bearer ${sendKey}`, Accept: "application/json" },
+      headers: { ...(o.anonymous ? {} : { Authorization: `Bearer ${sendKey}` }), Accept: "application/json" },
       redirect: "error",
       signal,
     });

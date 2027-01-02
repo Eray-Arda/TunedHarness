@@ -1,0 +1,223 @@
+{
+ "data": [
+  {
+   "id": "big-pickle",
+   "name": "Big Pickle",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2025-10-17",
+   "limit": {
+    "context": 200000,
+    "input": 160000,
+    "output": 32000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "mimo-v2.6-flash-free",
+   "name": "MiMo-V2.6-Flash Free",
+   "canonical_id": "xiaomi/mimo-v2.6-flash",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-09-22",
+   "limit": {
+    "context": 200000,
+    "output": 32000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "claude-fable-5",
+   "name": "Claude Fable 5",
+   "canonical_id": "anthropic/claude-fable-5",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-06-09",
+   "limit": {
+    "context": 1000000,
+    "output": 128000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "messages": {}
+   }
+  },
+  {
+   "id": "claude-fable-5-1",
+   "name": "Claude Fable 5.1",
+   "canonical_id": "anthropic/claude-fable-5-1",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-09-01",
+   "limit": {
+    "context": 1000000,
+    "output": 128000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "messages": {}
+   }
+  },
+  {
+   "id": "claude-haiku-4-5",
+   "name": "Claude Haiku 4.5",
+   "canonical_id": "anthropic/claude-haiku-4-5",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2025-10-15",
+   "limit": {
+    "context": 200000,
+    "output": 64000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "messages": {}
+   }
+  },
+  {
+   "id": "jev-1.13",
+   "name": "Jev 1.13",
+   "canonical_id": "typesafe/jev-1.13.0",
+   "type": "decision",
+   "created": 1798897050,
+   "release_date": "2026-09-15",
+   "limit": {
+    "context": 64000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": false
+    }
+   },
+   "api": {
+    "systemone": {}
+   }
+  },
+  {
+   "id": "gpt-image-2.5-sunburst",
+   "name": "GPT Image 2.5 Sunburst",
+   "canonical_id": "openai/gpt-image-2.5-sunburst",
+   "type": "image",
+   "created": 1798897050,
+   "release_date": "2026-09-08",
+   "limit": {
+    "context": 0,
+    "output": 0
+   },
+   "capabilities": {
+    "tools": {
+     "supported": false
+    }
+   },
+   "api": {
+    "images": {}
+   }
+  },
+  {
+   "id": "deepseek-v4.1-flash-free",
+   "name": "DeepSeek V4.1 Flash 1214 Free",
+   "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-12-14",
+   "limit": {
+    "context": 200000,
+    "output": 32000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "deepseek-v4.1-flash",
+   "name": "DeepSeek V4.1 Flash 1214",
+   "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-12-14",
+   "limit": {
+    "context": 1000000,
+    "output": 384000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "deepseek-v4.1-flash-ultra-fast",
+   "name": "DeepSeek V4.1 Flash 1214 Ultra Fast",
+   "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-12-07",
+   "limit": {
+    "context": 1000000,
+    "output": 384000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "deepseek-v4.1-flash-fast",
+   "name": "DeepSeek V4.1 Flash 1214 Fast",
+   "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-12-15",
+   "limit": {
+    "context": 1000000,
+    "output": 384000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  }
+ ]
+}

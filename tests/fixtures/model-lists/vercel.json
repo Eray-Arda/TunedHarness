@@ -1,0 +1,465 @@
+{
+ "data": [
+  {
+   "id": "alibaba/qwen-3-14b",
+   "name": "Qwen3-14B",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1745798400,
+   "context_window": 40960,
+   "max_tokens": 16384,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "alibaba/qwen-3-30b",
+   "name": "Qwen3-30B-A3B",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1745798400,
+   "context_window": 40960,
+   "max_tokens": 16384,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "alibaba/qwen-3-32b",
+   "name": "Qwen 3 32B",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1745798400,
+   "context_window": 128000,
+   "max_tokens": 8192,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "alibaba/qwen3-coder-30b-a3b",
+   "name": "Qwen 3 Coder 30B A3B Instruct",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1753920000,
+   "context_window": 262144,
+   "max_tokens": 8192,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "alibaba/qwen3-coder-next",
+   "name": "Qwen3 Coder Next",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1753142400,
+   "context_window": 256000,
+   "max_tokens": 256000,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "tool-use",
+    "structured-output",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "alibaba/happywan",
+   "name": "HappyWan",
+   "type": "video",
+   "created": 1755815280,
+   "released": 1796601600,
+   "context_window": 0,
+   "max_tokens": 0,
+   "tags": [
+    "vision",
+    "video-input",
+    "audio-input"
+   ]
+  },
+  {
+   "id": "alibaba/happywan-prime",
+   "name": "HappyWan Prime",
+   "type": "video",
+   "created": 1755815280,
+   "released": 1796601600,
+   "context_window": 0,
+   "max_tokens": 0,
+   "tags": [
+    "vision",
+    "video-input",
+    "audio-input"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4-flash",
+   "name": "DeepSeek V4 Flash",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1776902400,
+   "context_window": 1000000,
+   "max_tokens": 384000,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "implicit-caching",
+    "open-weights",
+    "structured-output"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4-flash-0731",
+   "name": "DeepSeek V4 Flash 0731",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1776902400,
+   "context_window": 1000000,
+   "max_tokens": 384000,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "implicit-caching",
+    "open-weights",
+    "structured-output"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4-flash-vision-exp",
+   "name": "DeepSeek V4 Flash Vision Exp",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1787270400,
+   "context_window": 1048576,
+   "max_tokens": 1048576,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "implicit-caching",
+    "vision",
+    "structured-output",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash",
+   "name": "DeepSeek V4.1 Flash",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1788825600,
+   "context_window": 1048576,
+   "max_tokens": 32768,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "implicit-caching",
+    "vision",
+    "structured-output",
+    "open-weights",
+    "file-input"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1017",
+   "name": "DeepSeek V4.1 Flash 1017",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1792195200,
+   "context_window": 1048576,
+   "max_tokens": 262144,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "structured-output",
+    "tool-use",
+    "vision",
+    "open-weights",
+    "file-input"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1017-fast",
+   "name": "DeepSeek V4.1 Flash 1017 Fast",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1792195200,
+   "context_window": 1048576,
+   "max_tokens": 262144,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "structured-output",
+    "tool-use",
+    "vision",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1017-ultrafast",
+   "name": "DeepSeek V4.1 Flash 1017 Ultrafast",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1793923200,
+   "context_window": 1048576,
+   "max_tokens": 1048576,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "structured-output",
+    "tool-use",
+    "vision",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1214",
+   "name": "DeepSeek V4.1 Flash 1214",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1797206400,
+   "context_window": 1048576,
+   "max_tokens": 262144,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "structured-output",
+    "tool-use",
+    "vision",
+    "open-weights",
+    "file-input"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1214-fast",
+   "name": "DeepSeek V4.1 Flash 1214 Fast",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1797206400,
+   "context_window": 1048576,
+   "max_tokens": 262144,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "structured-output",
+    "tool-use",
+    "vision",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1214-ultrafast",
+   "name": "DeepSeek V4.1 Flash 1214 Ultrafast",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1797811200,
+   "context_window": 1048576,
+   "max_tokens": 1048576,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "implicit-caching",
+    "reasoning",
+    "structured-output",
+    "tool-use",
+    "vision",
+    "open-weights"
+   ]
+  },
+  {
+   "id": "deepseek/deepseek-v4.1-flash-fast",
+   "name": "DeepSeek V4.1 Flash Fast",
+   "type": "language",
+   "created": 1755815280,
+   "released": 1790640000,
+   "context_window": 1048576,
+   "max_tokens": 32768,
+   "supported_parameters": [
+    "max_tokens",
+    "temperature",
+    "stop",
+    "tools",
+    "tool_choice",
+    "reasoning",
+    "include_reasoning",
+    "response_format",
+    "structured_outputs"
+   ],
+   "tags": [
+    "reasoning",
+    "tool-use",
+    "implicit-caching",
+    "vision",
+    "structured-output",
+    "open-weights"
+   ]
+  }
+ ]
+}
