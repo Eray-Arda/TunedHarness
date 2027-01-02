@@ -62,6 +62,16 @@ describe("harnessHome", () => {
 describe("buildHelperLaunch", () => {
   const goProfile = { backend: "opencode-go", model: "glm-5.3" };
 
+  it("a Claude short name is never mapped to itself, which Claude Code would reject as an unknown model", () => {
+    for (const model of ["sonnet", "opus", "haiku"]) {
+      const l = build({ backend: "anthropic", model }, {});
+      expect(l.args[l.args.indexOf("--model") + 1]).toBe(model);
+      expect(Object.values(settingsOf(l).json.env)).not.toContain(model);
+    }
+    // A full model id still applies to every tier, so a helper's side requests use it too.
+    expect(settingsOf(build({ backend: "anthropic", model: "claude-x-1" }, {})).json.env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("claude-x-1");
+  });
+
   it("opencode-go: env, settings, no token in file", () => {
     const l = build(goProfile, { OPENCODE_API_KEY: "k" });
     expect(l.env.ANTHROPIC_AUTH_TOKEN).toBe("k");
@@ -162,7 +172,7 @@ describe("buildHelperLaunch", () => {
     expect(s.text).not.toContain("ANTHROPIC_BASE_URL");
     expect(s.text).not.toContain('"t"');
     expect(s.text).not.toContain('"a"');
-    expect(s.json.env.ANTHROPIC_SMALL_FAST_MODEL).toBe("sonnet");
+    expect(s.json.env.ANTHROPIC_SMALL_FAST_MODEL).toBeUndefined();
   });
 
   it("opencode-go overrides an inherited evil base URL", () => {
