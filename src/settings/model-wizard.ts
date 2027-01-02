@@ -8,7 +8,8 @@ import {
   type Runtime,
 } from "../config.js";
 import { destinationOf } from "../model-keys.js";
-import { MODEL_PRESETS, normalizeAddress, suggestKeyName, suggestName } from "../model-presets.js";
+import { modelPresets, normalizeAddress, suggestKeyName, suggestName } from "../model-presets.js";
+import type { ModelPreset } from "../model-presets.js";
 import { displayWidth, padRight, truncate, wrap } from "../text.js";
 import { safeText, type Line, type Span, type Style } from "../watch-format.js";
 import type { Key } from "../watch-state.js";
@@ -41,7 +42,7 @@ import type {
  * clearWizardSecrets, on leaving, on failure recovery and after finishing.
  */
 
-export { MODEL_PRESETS, normalizeAddress, suggestKeyName, suggestName } from "../model-presets.js";
+export { modelPresets, normalizeAddress, suggestKeyName, suggestName } from "../model-presets.js";
 
 export type WizardStep =
   | "preset"
@@ -168,11 +169,15 @@ function rawAt(raw: unknown, path: string[]): unknown {
   return current;
 }
 
-function fixedCredName(backend: Backend): string | undefined {
-  if (backend === "opencode-go") return "OPENCODE_API_KEY";
-  if (backend === "deepseek") return "DEEPSEEK_API_KEY";
-  return undefined;
+/** The preset under the cursor on the first step, the chosen one afterwards. */
+function presetOf(state: WizardState): ModelPreset {
+  const presets = modelPresets();
+  const chosen = state.step === "preset" ? undefined : presets.find((p) => p.id === state.presetId);
+  return chosen ?? presets[clamp(state.presetCursor, 0, presets.length - 1)]!;
 }
+
+/** The key name of a known provider; undefined for the user's own server and for Claude. */
+const fixedCredName = (state: WizardState): string | undefined => presetOf(state).tokenEnv;
 
 function currentDestination(state: WizardState): string | undefined {
   if (state.backend === "custom") {
@@ -202,7 +207,7 @@ function envRow(data: SettingsData, name: string, destination: string): KeyRow |
 function envRowsFor(state: WizardState, data: SettingsData): KeyRow[] {
   const destination = currentDestination(state);
   if (destination === undefined) return [];
-  const fixed = fixedCredName(state.backend);
+  const fixed = fixedCredName(state);
   const seen = new Set<string>();
   const out: KeyRow[] = [];
   for (const key of data.keys) {
@@ -220,7 +225,7 @@ function envRowsFor(state: WizardState, data: SettingsData): KeyRow[] {
 function savedKeyFor(state: WizardState, data: SettingsData): KeyRow | undefined {
   const destination = currentDestination(state);
   if (destination === undefined) return undefined;
-  const fixed = fixedCredName(state.backend);
+  const fixed = fixedCredName(state);
   const matches = data.keys.filter(
     (k) =>
       k.kind === "model" &&
@@ -260,7 +265,7 @@ function customCredentialName(state: WizardState, data: SettingsData): string | 
   if (state.keyChoice === "typed") {
     const baseName =
       state.name.trim() !== "" ? state.name.trim() : state.model.trim() !== "" ? state.model.trim() : "model";
-    return suggestKeyName(baseName, takenCredentialNames(data));
+    return fixedCredName(state) ?? suggestKeyName(baseName, takenCredentialNames(data));
   }
   return undefined;
 }
@@ -271,7 +276,7 @@ function keyPlan(state: WizardState, data: SettingsData): KeyPlan {
   const destination = currentDestination(state);
   if (destination === undefined) return { kind: "missing" };
   const name =
-    state.backend === "custom" ? customCredentialName(state, data) : fixedCredName(state.backend);
+    state.backend === "custom" ? customCredentialName(state, data) : fixedCredName(state);
   if (state.keyChoice === "typed") {
     if (state.typedKey !== undefined && name !== undefined) {
       return { kind: "entered", name, destination, value: state.typedKey };
@@ -324,10 +329,10 @@ function validateModelName(name: string, data: SettingsData): string | undefined
   return undefined;
 }
 
-function stepsFor(backend: Backend, data: SettingsData): WizardStep[] {
+function stepsFor(preset: ModelPreset, data: SettingsData): WizardStep[] {
   const steps: WizardStep[] = ["preset"];
-  if (backend === "custom") steps.push("address");
-  if (backend !== "anthropic") steps.push("key");
+  if (preset.backend === "custom" && preset.baseUrl === undefined) steps.push("address");
+  if (preset.backend !== "anthropic") steps.push("key");
   steps.push("model", "limits", "name", "test");
   if (data.repoRoot !== undefined && data.config !== undefined) steps.push("roles");
   steps.push("summary");
@@ -356,7 +361,7 @@ function keyOptions(
     });
   }
   options.push({ id: "enter", label: "enter a key" });
-  if (state.backend === "custom") options.push({ id: "none", label: "no key needed" });
+  if (presetOf(state).id === "custom") options.push({ id: "none", label: "no key needed" });
   return options;
 }
 
@@ -415,7 +420,7 @@ export function wizardName(state: WizardState): string {
 // ---------------------------------------------------------------------------
 
 export function startWizard(_data: SettingsData, backSelected = ""): WizardState {
-  const first = MODEL_PRESETS[0]!;
+  const first = modelPresets()[0]!;
   return {
     backSelected,
     presetId: "",
@@ -474,14 +479,14 @@ export function startWizard(_data: SettingsData, backSelected = ""): WizardState
 
 function resetForPreset(
   state: WizardState,
-  preset: { backend: Backend; runtime: Runtime },
+  preset: ModelPreset,
 ): WizardState {
   return {
     ...state,
     backend: preset.backend,
     runtime: preset.runtime,
     address: { text: "" },
-    baseUrl: undefined,
+    baseUrl: preset.baseUrl,
     keyChoice: null,
     keyCursor: 0,
     keyInput: "",
@@ -646,7 +651,7 @@ function prepareStep(state: WizardState, data: SettingsData, effects: Effect[]):
 }
 
 function advance(state: WizardState, data: SettingsData, effects: Effect[]): WizardState {
-  const steps = stepsFor(state.backend, data);
+  const steps = stepsFor(presetOf(state), data);
   const at = steps.indexOf(state.step);
   if (at < 0 || at + 1 >= steps.length) return state;
   const next: WizardState = { ...state, step: steps[at + 1]! };
@@ -654,12 +659,12 @@ function advance(state: WizardState, data: SettingsData, effects: Effect[]): Wiz
 }
 
 function goPrev(state: WizardState, data: SettingsData): WizardState {
-  const steps = stepsFor(state.backend, data);
+  const steps = stepsFor(presetOf(state), data);
   const at = steps.indexOf(state.step);
   if (at <= 0) return state;
   const prev = steps[at - 1]!;
   if (prev === "preset") {
-    const index = MODEL_PRESETS.findIndex((p) => p.id === state.presetId);
+    const index = modelPresets().findIndex((p) => p.id === state.presetId);
     return { ...state, step: prev, presetCursor: index >= 0 ? index : 0 };
   }
   return { ...state, step: prev };
@@ -731,14 +736,15 @@ function escapeStep(state: WizardState, data: SettingsData): WizardReduceResult 
 // ---------------------------------------------------------------------------
 
 function reducePreset(state: WizardState, key: Key, data: SettingsData): WizardReduceResult {
-  const last = MODEL_PRESETS.length - 1;
+  const presets = modelPresets();
+  const last = presets.length - 1;
   const cursor = clamp(state.presetCursor, 0, last);
   if (key.name === "up" || key.name === "down") {
     const delta = key.name === "up" ? -1 : 1;
     return { state: { ...state, presetCursor: clamp(cursor + delta, 0, last) }, effects: [] };
   }
   if (key.name === "enter") {
-    const preset = MODEL_PRESETS[cursor]!;
+    const preset = presets[cursor]!;
     const base = state.presetId === preset.id ? state : resetForPreset(state, preset);
     const next: WizardState = {
       ...base,
@@ -1363,10 +1369,10 @@ export function restoreWizardAfterFailure(state: WizardState, data: SettingsData
     const destination = currentDestination(state);
     const name =
       state.backend === "custom"
-        ? state.name.trim() !== ""
+        ? fixedCredName(state) ?? (state.name.trim() !== ""
           ? suggestKeyName(state.name.trim(), takenCredentialNames(data))
-          : undefined
-        : fixedCredName(state.backend);
+          : undefined)
+        : fixedCredName(state);
     const saved =
       destination !== undefined && name !== undefined ? savedRow(data, name, destination) : undefined;
     if (saved !== undefined) {
@@ -1431,11 +1437,7 @@ function pushWrapped(
 }
 
 function headingLines(state: WizardState, data: SettingsData, width: number): Line[] {
-  const backend =
-    state.step === "preset"
-      ? MODEL_PRESETS[clamp(state.presetCursor, 0, MODEL_PRESETS.length - 1)]!.backend
-      : state.backend;
-  const steps = stepsFor(backend, data);
+  const steps = stepsFor(presetOf(state), data);
   const at = Math.max(0, steps.indexOf(state.step));
   const label = `step ${at + 1} of ${steps.length}`;
   const full = `Add a model  ${label}`;
@@ -1448,8 +1450,9 @@ function headingLines(state: WizardState, data: SettingsData, width: number): Li
 function presetView(state: WizardState, data: SettingsData, width: number, height: number): Line[] {
   const lines = headingLines(state, data, width);
   lines.push([span(truncate("Choose a model provider:", width), "dim")]);
-  const cursor = clamp(state.presetCursor, 0, MODEL_PRESETS.length - 1);
-  MODEL_PRESETS.forEach((preset, i) => {
+  const presets = modelPresets();
+  const cursor = clamp(state.presetCursor, 0, presets.length - 1);
+  presets.forEach((preset, i) => {
     const focused = i === cursor;
     lines.push([
       span(focused ? "▸ " : "  ", focused ? "accent" : undefined),

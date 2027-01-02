@@ -7,6 +7,7 @@ import { launchEnv, setKey, unsetKey } from "../helper-mcp/keys.js";
 import { listModels, testModel } from "../model-check.js";
 import { deleteModelKey, saveModelKey } from "../model-keys.js";
 import { applyMove, planMove } from "../model-move.js";
+import { offeredModels, providerForProfile } from "../providers.js";
 import { truncate } from "../text.js";
 import { safeText } from "../watch-format.js";
 import type { AsyncResult, Effect } from "./types.js";
@@ -226,9 +227,13 @@ export function runEffectSync(effect: Effect, ctx: EffectContext): string | unde
       const ctrl = new AbortController();
       ctx.trackAbort(effect.id, ctrl);
       // The launch environment, so an MCP-store key counts here as it does for a real helper.
-      void listModels(effect.draft, { env: launchEnvOf(ctx), fetch: ctx.fetch, signal: ctrl.signal })
+      const provider = providerForProfile(effect.draft.profile);
+      void listModels(effect.draft, {
+        env: launchEnvOf(ctx), fetch: ctx.fetch, signal: ctrl.signal, ...(provider?.listUrl ? { listUrl: provider.listUrl } : {}),
+      })
         .then((result) => {
-          if (!ctrl.signal.aborted) ctx.deliver({ type: "models", id: effect.id, result });
+          const shown = result.ok && provider ? { ...result, models: offeredModels(provider, result.models) } : result;
+          if (!ctrl.signal.aborted) ctx.deliver({ type: "models", id: effect.id, result: shown });
         })
         .catch((e: unknown) => {
           // An unexpected rejection is still a result: the tab must not wait forever.

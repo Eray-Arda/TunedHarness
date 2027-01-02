@@ -19,13 +19,19 @@ Read its `.harness/config.yaml` first. These keys run commands with your user's 
 
 An MCP server can be handed keys. Listing a variable name in its `env` gives it that variable, or the key saved under that name in `$HARNESS_HOME/secrets.env`. So a config can hand any variable you have set to a command it chooses. Other variables are limited to [a fixed list](docs/REFERENCE.md#variables-a-helper-inherits) and the model key is blanked, but do not count on that to stop a hostile server: as an unsandboxed program it can read your saved key files and other processes.
 
-`verify.command` comes from the same file. It runs in a sandbox with key variables removed, but it sees the rest of your environment.
+`verify.command` comes from the same file. It runs in a sandbox with key variables removed, but it sees the rest of your environment. Without a `verify` section the first job looks for the project's own test command (`npm test`, `cargo test` and so on) and runs it in that same sandbox, without network. `detectTests: false` stops that.
 
 Also check:
 
 - `worktree.copy` and `worktree.link`: they bring paths from your checkout to helpers and checks. A link committed in the repository cannot make `worktree.copy` bring in files from outside it; links you made yourself are followed.
 - `.harness/jobs`, only if you unpacked the project from an archive instead of cloning it: delete it. The harness ignores job records that git tracks, but it cannot tell where untracked ones came from.
 - `.mcp.json`, `.claude/` and `.codex/config.toml`: your own host session (Claude Code or Codex) reads them under its own trust rules. `harness init` keeps an existing `harness` server entry, so check its command.
+
+## What the setup chooses for you
+
+- `harness init` in a terminal proposes **autonomous** mode for a repo that had no harness config: the orchestrator then dispatches and merges without asking. It is a row on the page; choose supervised to approve each step. Without a terminal the mode is never changed, and a repo whose mode was never set is supervised.
+- New configs give helpers web search through Exa's public server, without a key. Search queries and the addresses of pages helpers read go to exa.ai. It runs `mcp-remote` through `npx`, outside the sandbox like every MCP server. Switch it off on the setup page or with `harness mcp remove exa`.
+- If a repository comes with a config that names its own model server, setup sends it no key and no request.
 
 ## What counts
 

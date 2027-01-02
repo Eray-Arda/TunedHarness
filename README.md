@@ -41,7 +41,7 @@ flowchart LR
 
 - Node.js 22 or newer, and git
 - The [`claude` CLI](https://code.claude.com/docs), 2.1.314 or newer recommended. Helpers need it even if you orchestrate with Codex.
-- A key for the helper backend, saved with `harness settings` (or set in `OPENCODE_API_KEY`)
+- A key for the provider your helpers use, or a Claude login. `harness init` asks for it
 - macOS, or Linux/WSL with `bubblewrap` and `socat`. Development happens on macOS; Linux has had much less testing. Native Windows is not supported.
 
 ## Quick start
@@ -59,13 +59,25 @@ Set up a project (it needs at least one commit):
 ```sh
 cd your-repo
 harness init
-harness settings        # press a in Models to add a model and enter its key there
-harness doctor
 git add .gitignore
 git commit -m "Set up TunedHarness"
 ```
 
-In `harness settings`, press `a` in the Models tab. Choose a preset (OpenCode Go, Claude, DeepSeek) or a custom server, enter the key, choose a model from the server's list, test it and tick the roles that should use it. Nothing is written until the final summary confirms it.
+In a terminal, `harness init` opens a short setup:
+
+```
+Select your provider
+
+▸ OpenCode Go              open models, subscription
+  Claude                   your Claude login, no key
+  Local or custom server   Ollama, LM Studio, your own address
+```
+
+Choose a provider and paste its key. The model list is fetched from the provider each time, and DeepSeek V4.1 Flash 1214 is chosen for every role when the provider has it. The last page shows everything filled in: a model for each role, web search through Exa without a key, and the mode. Change what you like and press Save. Nothing is written before that, the key included.
+
+New repos set up this way start in **autonomous** mode: the orchestrator dispatches and merges without asking you. Choose **supervised** on the page, or later with `harness mode supervised`, to approve each step.
+
+The next repo on the same computer opens on the filled-in page, so Enter is enough. `harness settings` changes models, keys and limits later, and `harness doctor` checks the setup.
 
 Models and keys are shared by every repo. A new model is saved once in `$HARNESS_HOME/models.yaml` and its key in `$HARNESS_HOME/model-keys.json`. A saved key is used only for the server address it was entered for, wins over the environment, and is never shown. A key that is only in an environment variable [works for OpenCode Go, DeepSeek and your shared models](docs/REFERENCE.md#environment-variables-as-keys), so a repo's config cannot send it elsewhere. A repo can still override a model by name in its own `.harness/config.yaml`.
 
@@ -94,11 +106,13 @@ verify:
   command: npm test             # a job must pass this before it can merge
 ```
 
+You can leave `verify` out. The first job then looks for your project's test command, tries it once on unchanged code, and uses it as the check if it passes. See [found tests](docs/REFERENCE.md#found-tests).
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `harness init` | Set up the current repo |
+| `harness init` | Set up the current repo (`--no-input` asks nothing) |
 | `harness doctor` | Check the setup and explain what is missing |
 | `harness settings` | Change models, keys, roles, MCP servers and limits in a terminal screen |
 | `harness mode [supervised\|autonomous]` | Show or change how much needs your approval |
@@ -110,7 +124,7 @@ verify:
 
 ## Security
 
-Helpers run without permission prompts, so they are confined instead: file tools are limited to the worktree, shell commands run in an OS sandbox with no network by default, and Claude Code helpers have credentials hidden from their shell commands. The experimental native runtime [does not give that last guarantee on macOS](docs/NATIVE_RUNTIME.md#current-limits). This is built to stop mistakes, **not a determined attacker**. Some commands in `.harness/config.yaml`, including helper MCP servers, run outside the sandbox with your privileges and can get at your keys, so [read that file first](SECURITY.md#before-you-run-it-in-a-repository-you-do-not-trust) in a repo you do not trust. Your code is sent to whichever model provider you configure. Read [what confines helpers and the known limits](docs/REFERENCE.md#how-helpers-run-and-what-confines-them) before using it on a sensitive repo, and report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+Helpers run without permission prompts, so they are confined instead: file tools are limited to the worktree, shell commands run in an OS sandbox with no network by default, and Claude Code helpers have credentials hidden from their shell commands. The experimental native runtime [does not give that last guarantee on macOS](docs/NATIVE_RUNTIME.md#current-limits). This is built to stop mistakes, **not a determined attacker**. Some commands in `.harness/config.yaml`, including helper MCP servers, run outside the sandbox with your privileges and can get at your keys, so [read that file first](SECURITY.md#before-you-run-it-in-a-repository-you-do-not-trust) in a repo you do not trust. Your code is sent to whichever model provider you configure, and helpers' web searches go to Exa unless you switch search off. Read [what confines helpers and the known limits](docs/REFERENCE.md#how-helpers-run-and-what-confines-them) before using it on a sensitive repo, and report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
@@ -121,7 +135,7 @@ Helpers run without permission prompts, so they are confined instead: file tools
 
 ## Status
 
-Version 0.1.0, an early release. Config keys and tools may still change. It is not published on npm.
+Version 0.1.0, an early release. Config keys and tools may still change. It is [on npm](https://www.npmjs.com/package/tuned-harness).
 
 TunedHarness is an independent project, not affiliated with Anthropic, OpenAI, OpenCode or DeepSeek.
 

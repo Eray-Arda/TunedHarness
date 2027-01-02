@@ -1,4 +1,5 @@
 import type { Backend, Runtime } from "./config.js";
+import { visibleProviders } from "./providers.js";
 
 /**
  * Presets and pure helpers for the add-model wizard. `suggestKeyName` is not a copy of the
@@ -7,13 +8,33 @@ import type { Backend, Runtime } from "./config.js";
 
 export { generateKeyName as suggestKeyName } from "./settings/model-form.js";
 
-/** The four starting points offered on the wizard's first question. */
-export const MODEL_PRESETS: { id: string; title: string; backend: Backend; runtime: Runtime }[] = [
-  { id: "opencode-go", title: "OpenCode Go", backend: "opencode-go", runtime: "claude-code" },
-  { id: "claude", title: "Claude (your Claude login)", backend: "anthropic", runtime: "claude-code" },
-  { id: "deepseek", title: "DeepSeek (official API)", backend: "deepseek", runtime: "deepseek-harness" },
-  { id: "custom", title: "Custom server", backend: "custom", runtime: "claude-code" },
-];
+/** A starting point of the wizard's first question. */
+export interface ModelPreset {
+  id: string;
+  title: string;
+  backend: Backend;
+  runtime: Runtime;
+  /** A known provider's address; the wizard then asks for neither address nor key name. */
+  baseUrl?: string;
+  tokenEnv?: string;
+}
+
+/**
+ * The providers `harness init` offers, as starting points. DeepSeek on its own runtime stays until
+ * DeepSeek is one of them.
+ */
+export function modelPresets(env: NodeJS.ProcessEnv = process.env): ModelPreset[] {
+  const presets = visibleProviders(env).map((p): ModelPreset => ({
+    id: p.id, title: `${p.title} (${p.note})`, backend: p.backend, runtime: "claude-code", baseUrl: p.baseUrl, tokenEnv: p.tokenEnv,
+  }));
+  if (!presets.some((p) => p.id === "deepseek")) {
+    presets.splice(-1, 0, {
+      id: "deepseek", title: "DeepSeek (official API, DeepSeek runtime)", backend: "deepseek", runtime: "deepseek-harness",
+      tokenEnv: "DEEPSEEK_API_KEY",
+    });
+  }
+  return presets;
+}
 
 /**
  * Normalize a server address: trim it, default a missing scheme to http, accept only http and
