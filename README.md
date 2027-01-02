@@ -131,11 +131,12 @@ Helpers run without permission prompts, so they are confined instead: file tools
 - [Reference](docs/REFERENCE.md): every command, config key and tool behaviour
 - [Troubleshooting](docs/REFERENCE.md#troubleshooting): errors and what to do about them
 - [Native DeepSeek runtime](docs/NATIVE_RUNTIME.md): an experimental, opt-in alternative to Claude Code helpers. Its confinement is weaker on macOS; read its limits first
+- [Changelog](CHANGELOG.md): what changed in each version
 - [Contributing](CONTRIBUTING.md)
 
 ## Status
 
-Version 0.1.0, an early release. Config keys and tools may still change. It is [on npm](https://www.npmjs.com/package/tuned-harness).
+Version 0.2.0, an early release. Config keys and tools may still change. It is [on npm](https://www.npmjs.com/package/tuned-harness).
 
 TunedHarness is an independent project, not affiliated with Anthropic, OpenAI, OpenCode or DeepSeek.
 

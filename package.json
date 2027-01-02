@@ -1,6 +1,6 @@
 {
   "name": "tuned-harness",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Let Claude Code or Codex plan and review while cheaper models do the work in parallel git worktrees.",
   "license": "MIT",
   "author": "Arda Eray Başparmak",
