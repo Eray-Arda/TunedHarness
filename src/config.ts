@@ -128,6 +128,8 @@ export interface HarnessConfig {
     /** Auto-prune merged/cancelled/failed jobs whose endedAt is older than this many days; unset disables. */
     retainDays?: number;
   };
+  /** Find and use the repo's test command when there is no `verify`. */
+  detectTests: boolean;
   /** Optional sandboxed command run in the worktree after a helper changes files. */
   verify?: {
     command: string;
@@ -404,6 +406,8 @@ export const configSchema = z.object({
       timeoutSeconds: z.number().positive().default(10),
     })
     .optional(),
+  /** Without `verify`: find the repo's test command and use it as the check once it has passed on unchanged code. */
+  detectTests: z.boolean().default(true),
   verify: z
     .object({
       command: z.string().trim().min(1),
@@ -630,6 +634,7 @@ ${profiles}# helper:
 #           brave_news_search: 2
 #           brave_summarizer: 0
 #         ignoreCaseArgs: [query] # arguments compared without letter case
+# detectTests: true         # without verify: find this repo's test command, try it once, and use it as the check if it passes (default true)
 # verify:                   # optional sandboxed check run after a helper commits changes
 #   command: npm test       # failure/timeout fails the job with the output tail
 #   timeoutMinutes: 10
