@@ -159,7 +159,7 @@ describe.skipIf(sandboxed)("jobs in a repo without a configured check", { timeou
     const { repo, mgr } = setup(ADD);
     const doctor = (): string => {
       const lines: string[] = [];
-      doctorCmd(repo, (l: string) => { lines.push(l); });
+      doctorCmd(repo, (l: string) => { lines.push(l); }, { probeBins: false });
       return lines.find((l) => l.includes("verify")) ?? "";
     };
     expect(doctor()).toContain("npm test (found automatically, not tried yet");

@@ -1,13 +1,12 @@
-import { StringDecoder } from "node:string_decoder";
 import { HarnessError } from "../errors.js";
 import { assertServersUnchanged } from "../helper-mcp/config-edit.js";
 import { launchEnv } from "../helper-mcp/keys.js";
 import { probeServer, redactProbeResult, type ProbeResult } from "../helper-mcp/probe.js";
 import type { HarnessConfig, ProfileSource } from "../config.js";
 import type { ModelKeySource } from "../model-keys.js";
-import { truncate } from "../text.js";
-import { renderLine, safeText } from "../watch-format.js";
-import { createKeyParser } from "../watch-state.js";
+import { errorText, runScreen, type ScreenHandle, type ScreenInput, type ScreenOutput } from "../terminal-screen.js";
+import { safeText } from "../watch-format.js";
+import type { Key } from "../watch-state.js";
 import { runEffectSync, type EffectContext } from "./actions.js";
 import { loadSettingsData } from "./data.js";
 import {
@@ -29,11 +28,12 @@ import type { McpTabState } from "./tab-mcp.js";
 import type { AsyncResult, Effect, KeyRow, SettingsData, TabId } from "./types.js";
 
 /**
- * Terminal IO for `harness settings`: raw mode, the alternate screen, bracketed paste, resize,
- * signals and uncaught errors, with the terminal restored exactly once on every way out — the same
- * protections the `harness mcp` console had. The interactive loop lives here; `mcp-console-app.ts`
- * keeps only the plain print. Drawing never throws the user out: a render error shows one line.
+ * `harness settings` on the shared terminal loop (`terminal-screen.ts`): it runs the effects the tabs
+ * ask for, reloads the data, and owns the running requests and server probes. `mcp-console-app.ts`
+ * keeps only the plain print.
  */
+
+export { renderErrorText } from "../terminal-screen.js";
 
 export interface RunSettingsOptions {
   cwd: string;
@@ -45,50 +45,8 @@ export interface RunSettingsOptions {
   fetch?: typeof fetch;
 }
 
-interface SettingsInput {
-  isTTY?: boolean;
-  setRawMode?: (mode: boolean) => unknown;
-  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
-  off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
-  resume(): unknown;
-  pause(): unknown;
-}
-
-interface SettingsOutput {
-  isTTY?: boolean;
-  columns?: number;
-  rows?: number;
-  write(s: string): unknown;
-  on?(event: "resize", listener: () => void): unknown;
-  off?(event: "resize", listener: () => void): unknown;
-}
-
-const ENTER_ALT = "\x1b[?1049h";
-const LEAVE_ALT = "\x1b[?1049l";
-const PASTE_ON = "\x1b[?2004h";
-const PASTE_OFF = "\x1b[?2004l";
-const HIDE_CURSOR = "\x1b[?25l";
-const SHOW_CURSOR = "\x1b[?25h";
-const CURSOR_HOME = "\x1b[H";
-const CLEAR_LINE = "\x1b[K";
-const CLEAR_BELOW = "\x1b[J";
-const TICK_MS = 120;
 /** While a repo tab is blocked, the data reloads about every 2 s, so a fixed file shows itself. */
 const BLOCKED_RELOAD_MS = 2000;
-
-function errorText(e: unknown): string {
-  if (e instanceof Error && e.message) return e.message;
-  if (typeof e === "string" && e.length > 0) return e;
-  return String(e);
-}
-
-/**
- * The text of the one line drawn when rendering itself failed: control characters removed (a raw
- * escape sequence must never reach the terminal) and cut to the width.
- */
-export function renderErrorText(message: string, width: number): string {
-  return truncate(safeText(message), Math.max(1, width));
-}
 
 function sourceText(source: ProfileSource): string {
   if (source === "repo-override") return "this repo, overrides shared";
@@ -121,7 +79,7 @@ function serverKeyStateText(key: { set: boolean; source: "store" | "env" | null 
 }
 
 /** The plain summary printed without a TTY: models, roles, servers and key states, never a value. */
-function renderPlainSummary(output: SettingsOutput, data: SettingsData): void {
+function renderPlainSummary(output: ScreenOutput, data: SettingsData): void {
   const lines: string[] = [];
   lines.push("Models:");
   if (data.models.length === 0) lines.push("  (none)");
@@ -155,8 +113,8 @@ function renderPlainSummary(output: SettingsOutput, data: SettingsData): void {
 }
 
 export async function runSettings(o: RunSettingsOptions): Promise<void> {
-  const input = (o.input ?? process.stdin) as unknown as SettingsInput;
-  const output = (o.output ?? process.stdout) as unknown as SettingsOutput;
+  const input = (o.input ?? process.stdin) as unknown as ScreenInput;
+  const output = (o.output ?? process.stdout) as unknown as ScreenOutput;
 
   let data = loadSettingsData({ cwd: o.cwd, env: process.env });
 
@@ -166,84 +124,9 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     return;
   }
 
-  let quitting = false;
-  let interrupted = false;
-  let rawSet = false;
-  let restored = false;
-  let hasFatal = false;
-  let fatal: unknown;
-  let quitResolve!: () => void;
-  const quitPromise = new Promise<void>((resolve) => {
-    quitResolve = resolve;
-  });
-
-  const requestQuit = (): void => {
-    if (quitting) return;
-    quitting = true;
-    quitResolve();
-  };
-
-  const fail = (e: unknown): void => {
-    if (!hasFatal) {
-      hasFatal = true;
-      fatal = e;
-    }
-    requestQuit();
-  };
-
-  const safeWrite = (s: string): void => {
-    try {
-      output.write(s);
-    } catch {
-      /* restoring the terminal must continue */
-    }
-  };
-
-  const restoreTerminal = (): void => {
-    if (restored) return;
-    restored = true;
-    safeWrite(PASTE_OFF);
-    safeWrite(SHOW_CURSOR);
-    safeWrite(LEAVE_ALT);
-    if (rawSet) {
-      try {
-        input.setRawMode?.(false);
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-
-  const sizeNow = (): { columns: number; rows: number } => {
-    const rawColumns = output.columns;
-    const rawRows = output.rows;
-    const columns = typeof rawColumns === "number" && Number.isFinite(rawColumns) && rawColumns > 0
-      ? Math.floor(rawColumns)
-      : 80;
-    const rows = typeof rawRows === "number" && Number.isFinite(rawRows) && rawRows > 0
-      ? Math.floor(rawRows)
-      : 24;
-    return { columns, rows };
-  };
-
+  let screen!: ScreenHandle;
+  const renderCurrent = (): void => screen.redraw();
   let shellState: ShellState = initialShell(data, o.tab ?? "models");
-
-  /** Draw the frame; a render error shows one line instead of throwing the user out. */
-  const renderCurrent = (): void => {
-    try {
-      const size = sizeNow();
-      const lines = viewShell(shellState, data, { width: size.columns, height: size.rows });
-      const rendered = lines.slice(0, size.rows).map((line) => renderLine(line, size.columns, true));
-      safeWrite(CURSOR_HOME + rendered.map((l) => l + CLEAR_LINE).join("\r\n") + CLEAR_BELOW);
-    } catch (e) {
-      try {
-        const size = sizeNow();
-        safeWrite(CURSOR_HOME + renderErrorText(errorText(e), size.columns - 1) + CLEAR_LINE + CLEAR_BELOW);
-      } catch {
-        /* closed output */
-      }
-    }
-  };
 
   const reloadData = (): void => {
     data = loadSettingsData({ cwd: o.cwd, env: process.env });
@@ -297,7 +180,7 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     const apply = (result: ProbeResult): void => {
       // Only remove the entry when it is still this probe's own controller.
       if (probes.get(name) === ctrl) probes.delete(name);
-      if (quitting || seq !== probeSeq) return;
+      if (screen.quitting || seq !== probeSeq) return;
       const tab = probeTabs.get(name) ?? "mcp";
       shellState = deliverToShell(shellState, tab, { type: "probe", name, result }, data);
       // Draw only what is visible: a result for a tab that is not active changes no visible line.
@@ -343,7 +226,7 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     },
     fetch: o.fetch,
     deliver: (result: AsyncResult): void => {
-      if (quitting) return;
+      if (screen.quitting) return;
       const tab = routeResult(result, requestTabs, probeTabs);
       shellState = deliverToShell(shellState, tab, result, data);
       // Draw only what is visible: a result for a tab that is not active changes no visible line.
@@ -361,15 +244,15 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     trackAbort: (id: number, ctrl: AbortController): void => {
       aborts.set(id, ctrl);
     },
-    requestQuit,
-    isQuitting: (): boolean => quitting,
+    requestQuit: () => screen.quit(),
+    isQuitting: (): boolean => screen.quitting,
     setStatus: (kind, text): void => {
-      if (quitting) return; // a completion after the quit must not draw over the restored terminal
+      if (screen.quitting) return; // a completion after the quit must not draw over the restored terminal
       shellState = withShellStatus(shellState, kind, text);
       renderCurrent();
     },
     reload: (): void => {
-      if (quitting) return;
+      if (screen.quitting) return;
       reloadData();
       renderCurrent();
     },
@@ -444,9 +327,9 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
       }
     }
     for (const effect of effects) {
-      if (quitting) return false;
+      if (screen.quitting) return false;
       if (isQuit(effect)) {
-        requestQuit();
+        screen.quit();
         return false;
       }
       try {
@@ -490,12 +373,9 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     }
   };
 
-  const feed = createKeyParser();
-  const handleChunk = (chunk: string): void => {
-    if (!chunk) return;
-    const keys = feed(chunk);
+  const onKeys = (keys: Key[]): void => {
     for (const key of keys) {
-      if (quitting) break;
+      if (screen.quitting) break;
       shellState = clearShellStatus(shellState);
       // A blocked repo tab reloads on every key press, so a file fixed in another terminal (or
       // `harness init` run elsewhere) shows at once, on this very key.
@@ -509,29 +389,12 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
       registerIssuing(issuing, result.effects);
       const ok = runEffects(result.effects);
       abortStaleProbes();
-      if (quitting) break;
+      if (screen.quitting) break;
       if (!ok) break; // as the old console did: a failed effect ends the chunk
     }
-    renderCurrent();
-  };
-
-  const decoder = new StringDecoder("utf8");
-  const onData = (d: Buffer | string): void => {
-    try {
-      const chunk = typeof d === "string" ? d : decoder.write(d);
-      handleChunk(chunk);
-    } catch (e) {
-      fail(e);
-    }
-  };
-
-  const onResize = (): void => {
-    if (quitting) return;
-    renderCurrent();
   };
 
   const onTick = (): void => {
-    if (quitting) return;
     // While a repo tab is blocked, reload about every 2 s: the tab shows as soon as the file
     // becomes valid. Nothing reloads while nothing is blocked.
     if (activeTabBlocked(shellState, data)) {
@@ -548,70 +411,19 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
     renderCurrent();
   };
 
-  const onSigint = (): void => {
-    interrupted = true;
-    requestQuit();
-  };
-  const onSigterm = (): void => {
-    requestQuit();
-  };
-  const onUncaught = (e: unknown): void => {
-    fail(e);
-  };
-  const onProcessExit = (): void => {
-    restoreTerminal();
-  };
-
-  let timer: NodeJS.Timeout | undefined;
-  let resizeAttached = false;
   try {
-    process.on("SIGINT", onSigint);
-    process.on("SIGTERM", onSigterm);
-    process.on("uncaughtException", onUncaught);
-    process.on("exit", onProcessExit);
-
-    input.setRawMode?.(true);
-    rawSet = true;
-    safeWrite(ENTER_ALT);
-    safeWrite(PASTE_ON);
-    safeWrite(HIDE_CURSOR);
-    if (typeof output.on === "function") {
-      output.on?.("resize", onResize);
-      resizeAttached = true;
-    }
-    input.on("data", onData);
-    input.resume();
-
-    renderCurrent();
-    timer = setInterval(onTick, TICK_MS);
-    await quitPromise;
-    if (hasFatal) throw fatal;
+    const { interrupted } = await runScreen({ input, output }, (handle) => {
+      screen = handle;
+      return {
+        onKeys,
+        onTick,
+        draw: (size) => viewShell(shellState, data, size),
+        // Every way out clears typed secrets from every tab.
+        onClose: () => { shellState = clearAllSecrets(shellState); },
+      };
+    });
+    if (interrupted) process.exitCode = 130;
   } finally {
-    if (timer !== undefined) clearInterval(timer);
-    // Every way out clears typed secrets from every tab.
-    shellState = clearAllSecrets(shellState);
-    restoreTerminal();
-    process.removeListener("SIGINT", onSigint);
-    process.removeListener("SIGTERM", onSigterm);
-    process.removeListener("uncaughtException", onUncaught);
-    process.removeListener("exit", onProcessExit);
-    if (resizeAttached) {
-      try {
-        output.off?.("resize", onResize);
-      } catch {
-        /* ignore */
-      }
-    }
-    try {
-      input.off("data", onData);
-    } catch {
-      /* ignore */
-    }
-    try {
-      input.pause();
-    } catch {
-      /* ignore */
-    }
     // Leaving the app aborts running work. MCP server probes end with it: their child processes
     // are terminated instead of keeping the process alive until the probe timeout.
     for (const ctrl of aborts.values()) {
@@ -630,6 +442,5 @@ export async function runSettings(o: RunSettingsOptions): Promise<void> {
       }
     }
     probes.clear();
-    if (interrupted) process.exitCode = 130;
   }
 }
