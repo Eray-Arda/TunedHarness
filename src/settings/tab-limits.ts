@@ -44,6 +44,7 @@ export const limitsRows: LimitsRow[] = [
   { group: "Checks", label: "after merge", path: ["verify", "postMerge"], kind: "bool" },
   { group: "Checks", label: "second run", path: ["verify", "secondRun"], kind: "bool" },
   { group: "Checks", label: "cache", path: ["verify", "cache"], kind: "bool" },
+  { group: "Checks", label: "find tests", path: ["detectTests"], kind: "bool" },
   { group: "Notifications", label: "command", path: ["notify", "command"], kind: "text", unsandboxed: true },
   { group: "Notifications", label: "events", path: ["notify", "on"], kind: "events" },
   { group: "Notifications", label: "time limit", path: ["notify", "timeoutSeconds"], kind: "number", unit: "seconds" },

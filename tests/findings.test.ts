@@ -3,7 +3,8 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseFindings } from "../src/findings.js";
-import { DEFAULT_CONFIG_YAML, loadConfig, roleFindings, type HarnessConfig } from "../src/config.js";
+import { loadConfig, roleFindings, type HarnessConfig } from "../src/config.js";
+import { DEFAULT_CONFIG_YAML } from "./fixtures/default-config.js";
 import { buildHelperLaunch, FINDINGS_INSTRUCTIONS, HELPER_PREAMBLE, HELPER_READONLY_PREAMBLE } from "../src/profiles.js";
 
 function fence(obj: unknown): string {

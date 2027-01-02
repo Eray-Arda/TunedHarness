@@ -3,7 +3,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { loadConfig, resolveEffort, resolveRole, resolveRuntime, roleFindings, sharedWorktreePaths } from "./config.js";
+import { alreadyFailing, tryTests, withDetectedTests, type TestNote } from "./auto-verify.js";
+import { loadConfig, resolveEffort, resolveRole, resolveRuntime, roleFindings, sharedWorktreePaths, type HarnessConfig } from "./config.js";
 import { parseFindings } from "./findings.js";
 import {
   assertWorktreeIntact, commitLeftovers, dirtyFiles, hasGitlinks, headSha, isRegisteredWorktree, mergeDependencyBranches,
@@ -189,12 +190,26 @@ async function main(): Promise<void> {
   };
 
   let launchConfigDir: string | undefined;
+  const testAbort = new AbortController();
+  let testAttempt: Promise<TestNote> | undefined;
   try {
-    const cfg = loadConfig(repoRoot);
+    const configured = loadConfig(repoRoot);
+    const cfg = withDetectedTests(repoRoot, configured);
+    /** A check the harness found by itself must not blame a job for tests that fail without its work. */
+    const failsWithout = async (commit: string): Promise<TestNote | undefined> => {
+      if (configured.verify) return undefined;
+      patchJob(jobDir, (j) => (j.state === "running"
+        ? { lastActivity: "the tests failed: trying them without this job's work", lastActivityAt: new Date().toISOString() }
+        : null));
+      return alreadyFailing({ repoRoot, cfg: configured, commit, jobId: job.id, signal: verifyAbort.signal });
+    };
     const { profileName, profile } = resolveRole(cfg, job.role);
     const readOnly = cfg.roles[job.role].readOnly === true;
     const shared = sharedWorktreePaths(cfg.worktree);
-    const refreshCopies = () => copyWorktreePaths(repoRoot, job.worktree, cfg.worktree.copy, { refresh: true });
+    const verifyOptions = (c: HarnessConfig) => ({
+      helper: c.helper, signal: verifyAbort.signal, link: sharedWorktreePaths(c.worktree),
+      beforeSecondRun: () => copyWorktreePaths(repoRoot, job.worktree, c.worktree.copy, { refresh: true }),
+    });
     assertRuntimeBinding(job, profileName, profile, readOnly);
     const permissionMode = resolveRuntime(profile) === "deepseek-harness" ? "tuned-native" : "bypassPermissions";
     const commonGitDir = resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]).trim());
@@ -238,10 +253,13 @@ async function main(): Promise<void> {
         if (cancelled()) return;
         const { result: v, record } = await runConfiguredVerification(
           verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
-          { helper: cfg.helper, signal: verifyAbort.signal, beforeSecondRun: refreshCopies },
+          verifyOptions(cfg),
         );
         if (cancelled()) return;
-        if (!v.ok) {
+        // In "merged" mode the worktree is the main branch itself; otherwise it is the base plus the dependencies.
+        const blameless = v.ok ? undefined : await failsWithout(job.dependsOnMode === "merged" ? ownBase : job.baseRef);
+        if (cancelled()) return;
+        if (!v.ok && !blameless) {
           const tail = record.outputTail ?? "";
           const msg = `dependencies do not pass verify together: ${verifyFailureReason(v, cfg.verify, record)}: ${cfg.verify.command}` +
             (tail ? `\n${tail}` : "");
@@ -324,6 +342,7 @@ async function main(): Promise<void> {
 
     await yieldToSignals();
     if (cancelled()) return;
+    const startCommit = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
     const child = spawn(launch.bin, launch.args, {
       cwd: job.worktree,
       env: launch.env,
@@ -331,6 +350,14 @@ async function main(): Promise<void> {
       detached: true,
     });
     helperChild = child;
+    // No check is set up and nothing is known about this repo's tests: try them on the code the helper
+    // starts from while it works, so the answer is ready when the helper is done.
+    if (!readOnly && !resumed && !cfg.verify) {
+      testAttempt = tryTests({
+        repoRoot, cfg, commit: startCommit, jobId: job.id,
+        signal: AbortSignal.any([verifyAbort.signal, testAbort.signal]),
+      });
+    }
     if (child.pid !== undefined) {
       const processStart = helperProcessStart(child.pid);
       patchJob(jobDir, (j) => (j.state === "running" ? { helperPid: child.pid, helperProcessStart: processStart } : null));
@@ -705,22 +732,34 @@ async function main(): Promise<void> {
       }
       if (abortIfCancelled()) return;
       let verification: Job["verification"];
-      if (cfg.verify && !readOnly) {
+      let gate = cfg;
+      // Without changes there is nothing to check, so the job does not wait for the answer.
+      if (testAttempt && worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim() !== job.baseRef) {
+        patchJob(jobDir, (j) => (j.state === "running"
+          ? { lastActivity: "waiting for the first test run of this repo", lastActivityAt: new Date().toISOString() }
+          : null));
+        base.testNote = await testAttempt;
+        if (abortIfCancelled()) return;
+        gate = withDetectedTests(repoRoot, cfg);
+      }
+      if (gate.verify && !readOnly) {
         const head = worktreeGit(job.worktree, ["rev-parse", "HEAD"]).trim();
         if (head !== job.baseRef) {
           // The helper could write to its copies: check the work against the main tree's own files.
-          await refreshCopies();
+          await copyWorktreePaths(repoRoot, job.worktree, gate.worktree.copy, { refresh: true });
           if (abortIfCancelled()) return;
           const { result: v, record } = await runConfiguredVerification(
-            verifyConfigFor(cfg.verify, job.worktree), cfg.profiles, job.worktree,
-            { helper: cfg.helper, signal: verifyAbort.signal, beforeSecondRun: refreshCopies },
+            verifyConfigFor(gate.verify, job.worktree), gate.profiles, job.worktree, verifyOptions(gate),
           );
           if (abortIfCancelled()) return;
           const outputTail = record.outputTail ?? "";
-          verification = record;
-          if (!v.ok) {
-            const reason = verifyFailureReason(v, cfg.verify, record);
-            const msg = `${reason}: ${cfg.verify.command}` + (outputTail ? `\n${outputTail}` : "");
+          const blameless = v.ok ? undefined : await failsWithout(readJob(jobDir).ownBase ?? job.baseRef);
+          if (abortIfCancelled()) return;
+          if (blameless) base.testNote = blameless;
+          else verification = record;
+          if (!v.ok && !blameless) {
+            const reason = verifyFailureReason(v, gate.verify, record);
+            const msg = `${reason}: ${gate.verify.command}` + (outputTail ? `\n${outputTail}` : "");
             finish({ ...base, verification, state: "failed", exitCode: 0, error: msg.slice(0, MAX_ERROR_CHARS) });
             return;
           }
@@ -762,6 +801,9 @@ async function main(): Promise<void> {
   } catch (e) {
     if (!cancelled()) finish({ state: "failed", error: (e as Error).message });
   } finally {
+    // A job that ended early no longer needs the answer: stop the try and let it remove its worktree.
+    testAbort.abort();
+    await testAttempt;
     // The helper has exited; remove only this launch's config dir (job prune/clean handles crashes).
     if (launchConfigDir) removeHelperLaunchConfig({ configDir: launchConfigDir });
   }

@@ -8,6 +8,7 @@ import { HarnessError } from "./errors.js";
 import { helperEnv, hiddenFromShell } from "./helper-env.js";
 import { envModelKey, modelKeyError, resolveModelKey } from "./model-keys.js";
 import { harnessHome } from "./paths.js";
+import { CLAUDE_ALIASES } from "./providers.js";
 import type { McpCacheProxyConfig } from "./mcp-cache.js";
 import { buildNativeLaunch } from "./runtime/native-launch.js";
 
@@ -339,10 +340,13 @@ export function buildHelperLaunch(input: {
     },
     env: {
       ...(baseUrl ? { ANTHROPIC_BASE_URL: baseUrl } : {}),
-      ANTHROPIC_DEFAULT_OPUS_MODEL: profile.model,
-      ANTHROPIC_DEFAULT_SONNET_MODEL: profile.model,
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: profile.model,
-      ANTHROPIC_SMALL_FAST_MODEL: profile.model,
+      // Claude Code resolves its own short names; `sonnet` mapped to "sonnet" would be an unknown model.
+      ...(profile.backend === "anthropic" && (CLAUDE_ALIASES as readonly string[]).includes(profile.model) ? {} : {
+        ANTHROPIC_DEFAULT_OPUS_MODEL: profile.model,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: profile.model,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: profile.model,
+        ANTHROPIC_SMALL_FAST_MODEL: profile.model,
+      }),
     },
     hooks: {
       PreToolUse: [

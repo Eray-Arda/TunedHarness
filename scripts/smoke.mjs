@@ -4,7 +4,7 @@
 // is observable), then checks it edited + committed + mergeable and that network,
 // credentials, and reads outside the worktree are blocked.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,9 +43,13 @@ git(repo, "commit", "-q", "-m", "init");
 
 const env = { ...process.env, HARNESS_HOME: harnessHome, HARNESS_SKIP_MODEL_PROBE: "1" };
 execFileSync(process.execPath, [CLI, "init"], { cwd: repo, env, stdio: "ignore" });
-// Keep the job short; the smoke test itself waits up to 4 minutes.
-const cfgFile = join(repo, ".harness", "config.yaml");
-writeFileSync(cfgFile, readFileSync(cfgFile, "utf8") + "\nhelper:\n  timeoutMinutes: 5\n  maxTurns: 25\n");
+// A fixed model and a short job; the smoke test itself waits up to 4 minutes.
+writeFileSync(join(repo, ".harness", "config.yaml"), `roles:
+  coder: { profile: smoke }
+profiles:
+  smoke: { backend: opencode-go, model: deepseek-v4.1-flash }
+helper: { timeoutMinutes: 5, maxTurns: 25 }
+`);
 // Commit the setup files (init edits tracked .gitignore and adds config) so merge is not DIRTY.
 git(repo, "add", "-A");
 git(repo, "commit", "-q", "-m", "harness setup");

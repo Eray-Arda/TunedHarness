@@ -11,6 +11,7 @@ import { keyStatus, launchEnv } from "./helper-mcp/keys.js";
 import { envKeyRefusal, modelKeySource, type ModelKeySource } from "./model-keys.js";
 import { getMode } from "./state.js";
 import { harnessHome } from "./paths.js";
+import { detectedTestsText } from "./auto-verify.js";
 import { verifySandboxAvailable } from "./verify.js";
 import { NATIVE_VERSION, resolveNativeInstallation } from "./runtime/native-launch.js";
 
@@ -158,7 +159,7 @@ export function doctorCmd(cwd: string, out: DoctorOut, opts: DoctorOptions = {})
       if (verifySandboxAvailable()) ok("verify", `sandbox available for '${cfg.verify.command}'`);
       else warn("verify", "no /usr/bin/sandbox-exec (macOS) or /usr/bin/bwrap or /bin/bwrap (Linux) found; verify.command will fail");
     } else {
-      ok("verify", "not configured");
+      ok("verify", detectedTestsText(root, cfg, env));
     }
     if (cfg.notify) {
       const events = cfg.notify.on.join(", ") || "none";

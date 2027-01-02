@@ -51,6 +51,29 @@ beforeEach(() => {
   mockTest.mockReset();
 });
 
+describe("where the model list comes from", () => {
+  const list = (baseUrl: string) => {
+    mockList.mockResolvedValueOnce({ ok: true, models: [{ id: "image", chat: false }, { id: "talk" }] });
+    const { ctx, delivered } = makeCtx();
+    runEffectSync({ type: "listModels", id: 1, draft: { profile: { backend: "custom", baseUrl, model: "m" } } }, ctx);
+    return delivered;
+  };
+
+  it("a known provider's own list address is used, and its entries that cannot chat are left out", async () => {
+    const delivered = list("https://api.moonshot.ai/anthropic");
+    await waitFor(() => delivered.length === 1);
+    expect(mockList.mock.calls[0]![1]).toMatchObject({ listUrl: "https://api.moonshot.ai/v1/models" });
+    expect(delivered[0]).toMatchObject({ result: { models: [{ id: "talk" }] } });
+  });
+
+  it("any other server keeps the default address and its whole list", async () => {
+    const delivered = list("http://h:8080");
+    await waitFor(() => delivered.length === 1);
+    expect(mockList.mock.calls[0]![1]!.listUrl).toBeUndefined();
+    expect(delivered[0]).toMatchObject({ result: { models: [{ id: "image" }, { id: "talk" }] } });
+  });
+});
+
 describe("model effect failures and cancellation", () => {
   it("delivers a failed list result when listModels rejects unexpectedly", async () => {
     mockList.mockRejectedValueOnce(new Error("boom with secret s3cr3t-key"));

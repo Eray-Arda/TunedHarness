@@ -1,0 +1,183 @@
+{
+ "data": [
+  {
+   "id": "deepseek-v4-pro",
+   "name": "DeepSeek V4 Pro",
+   "canonical_id": "deepseek/deepseek-v4-pro",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-04-24",
+   "limit": {
+    "context": 1000000,
+    "output": 384000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "glm-5.3",
+   "name": "GLM-5.3",
+   "canonical_id": "zhipuai/glm-5.3",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-08-14",
+   "limit": {
+    "context": 1000000,
+    "output": 131072
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "grok-4.7",
+   "name": "Grok 4.7",
+   "canonical_id": "xai/grok-4.7",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-09-21",
+   "limit": {
+    "context": 500000,
+    "output": 500000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "responses": {}
+   }
+  },
+  {
+   "id": "glm-5.3-flash",
+   "name": "GLM-5.3-Flash",
+   "canonical_id": "zhipuai/glm-5.3-flash",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-08-26",
+   "limit": {
+    "context": 1000000,
+    "output": 131072
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "gpt-5.6-luna",
+   "name": "GPT-5.6 Luna",
+   "canonical_id": "openai/gpt-5.6-luna",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-07-09",
+   "limit": {
+    "context": 1050000,
+    "input": 922000,
+    "output": 128000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "responses": {}
+   }
+  },
+  {
+   "id": "jev-1.14",
+   "name": "Jev 1.14",
+   "canonical_id": "typesafe/jev-1.14.0",
+   "type": "decision",
+   "created": 1798897050,
+   "release_date": "2026-10-14",
+   "limit": {
+    "context": 64000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": false
+    }
+   },
+   "api": {
+    "systemone": {}
+   }
+  },
+  {
+   "id": "gemini-decision-1",
+   "name": "Gemini Decision 1",
+   "canonical_id": "google/gemini-decision-1",
+   "type": "decision",
+   "created": 1798897050,
+   "release_date": "2026-11-11",
+   "limit": {
+    "context": 262144
+   },
+   "capabilities": {
+    "tools": {
+     "supported": false
+    }
+   },
+   "api": {
+    "systemone": {}
+   }
+  },
+  {
+   "id": "deepseek-v4.1-flash",
+   "name": "DeepSeek V4.1 Flash 1214",
+   "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-12-14",
+   "limit": {
+    "context": 1000000,
+    "output": 384000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  },
+  {
+   "id": "deepseek-v4.1-flash-fast",
+   "name": "DeepSeek V4.1 Flash 1214 Fast",
+   "canonical_id": "deepseek/deepseek-v4.1-flash-1214",
+   "type": "chat",
+   "created": 1798897050,
+   "release_date": "2026-12-15",
+   "limit": {
+    "context": 1000000,
+    "output": 384000
+   },
+   "capabilities": {
+    "tools": {
+     "supported": true
+    }
+   },
+   "api": {
+    "chat-completions": {}
+   }
+  }
+ ]
+}

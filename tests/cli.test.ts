@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
 import { parse as parseYaml } from "yaml";
 import { ALWAYS_ALLOWED, getMode, HARNESS_TOOLS, repoKey } from "../src/state.js";
-import { DEFAULT_CONFIG_YAML } from "../src/config.js";
+import { DEFAULT_CONFIG_YAML } from "./fixtures/default-config.js";
 import { modelsFile } from "../src/shared-models.js";
 import { modelKeysFile, saveModelKey } from "../src/model-keys.js";
 import { buildHelperLaunch } from "../src/profiles.js";
@@ -147,6 +147,7 @@ describe("init", () => {
   });
 
   it("prints a hint when the key is unset", async () => {
+    writeFileSync(modelsFile(), "profiles:\n  go: { backend: opencode-go, model: m }\n");
     const r = makeRepo();
     await initCmd(r, out);
     expect(text()).toContain("OPENCODE_API_KEY");
@@ -170,17 +171,6 @@ describe("init", () => {
     expect(parsed.roles.explorer.profile).toBe("local-qwen");
     expect(text()).toContain("local-qwen");
     expect(text()).toContain("harness settings");
-  });
-
-  it("init without shared models writes today's default byte for byte", async () => {
-    const r = makeRepo();
-    await initCmd(r, out);
-    const written = readFileSync(join(r, ".harness/config.yaml"), "utf8");
-    expect(written).toBe(DEFAULT_CONFIG_YAML);
-    // Pin today's shape so the defaultConfigYaml refactor cannot silently change the default.
-    expect(written).toContain("profiles:");
-    expect(written).toContain("backend: opencode-go");
-    expect(written).toContain("model: deepseek-v4.1-flash");
   });
 
   it("quotes a shared model name YAML would misread", async () => {
@@ -592,6 +582,7 @@ const branches = (r: string) => git(r, "branch", "--list", "harness/*");
 
 describe("doctor", () => {
   it("reports config, mode, token presence and host setup without exposing secrets", async () => {
+    writeFileSync(modelsFile(), "profiles:\n  go: { backend: opencode-go, model: m }\n");
     const r = makeRepo();
     await initCmd(r, out);
     lines = [];

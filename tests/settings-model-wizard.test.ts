@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { HarnessConfig, Profile } from "../src/config.js";
-import { MODEL_PRESETS, normalizeAddress, suggestKeyName, suggestName } from "../src/model-presets.js";
+import { modelPresets, normalizeAddress, suggestKeyName, suggestName } from "../src/model-presets.js";
+import { visibleProviders } from "../src/providers.js";
 import { generateKeyName } from "../src/settings/model-form.js";
 import { modelsTab, type ModelsState } from "../src/settings/tab-models.js";
 import type { WizardState } from "../src/settings/model-wizard.js";
@@ -134,7 +135,7 @@ function startAdd(data: SettingsData): ModelsState {
 }
 
 function choosePreset(state: ModelsState, data: SettingsData, id: string): ModelsState {
-  const target = MODEL_PRESETS.findIndex((p) => p.id === id);
+  const target = modelPresets().findIndex((p) => p.id === id);
   expect(target).toBeGreaterThanOrEqual(0);
   let s = state;
   let cursor = wizardOf(s).presetCursor;
@@ -1757,5 +1758,48 @@ describe("rendering", () => {
     expect(listText).toContain("No models yet. Press a to add one.");
     const wizard = startAdd(data);
     expect(wizardOf(wizard).step).toBe("preset");
+  });
+});
+
+describe("the providers of the setup", () => {
+  const before = process.env.HARNESS_ALL_PROVIDERS;
+  beforeEach(() => { process.env.HARNESS_ALL_PROVIDERS = "1"; });
+  afterEach(() => {
+    if (before === undefined) delete process.env.HARNESS_ALL_PROVIDERS;
+    else process.env.HARNESS_ALL_PROVIDERS = before;
+  });
+
+  it("offers the same providers as harness init", () => {
+    expect(modelPresets().map((p) => p.id)).toEqual(visibleProviders().map((p) => p.id));
+  });
+
+  it("keeps the DeepSeek runtime preset only while DeepSeek itself is not offered", () => {
+    expect(modelPresets({}).find((p) => p.id === "deepseek")).toMatchObject({ backend: "deepseek", runtime: "deepseek-harness" });
+    expect(modelPresets().filter((p) => p.backend === "deepseek")).toEqual([]);
+  });
+
+  it("fills in a provider's address and key name, and asks for neither", () => {
+    const data = makeData();
+    let s = choosePreset(startAdd(data), data, "openrouter");
+    expect(wizardOf(s).step).toBe("key");
+    const shown = modelsTab.view(s, data, { width: 100, height: 30 }).map((l) => renderLine(l, 100, false)).join("\n");
+    expect(shown).not.toContain("no key needed");
+    s = press(s, data, enter); // enter a key
+    s = typeText(s, data, "sk-typed");
+    const r = modelsTab.reduce(s, enter, data);
+    expect(wizardOf(r.state).step).toBe("model");
+    expect(r.effects).toEqual([expect.objectContaining({
+      type: "listModels",
+      draft: {
+        key: "sk-typed",
+        profile: expect.objectContaining({ backend: "custom", baseUrl: "https://openrouter.ai/api", tokenEnv: "OPENROUTER_API_KEY" }),
+      },
+    })]);
+  });
+
+  it("goes back from the key to the providers", () => {
+    const data = makeData();
+    const s = press(choosePreset(startAdd(data), data, "openrouter"), data, escape);
+    expect(wizardOf(s).step).toBe("preset");
   });
 });

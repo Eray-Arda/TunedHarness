@@ -5,7 +5,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CONFIG_YAML, loadConfig, type HarnessConfig } from "../src/config.js";
+import { loadConfig, type HarnessConfig } from "../src/config.js";
+import { DEFAULT_CONFIG_YAML } from "./fixtures/default-config.js";
 import { HarnessError } from "../src/errors.js";
 import { runConfiguredVerification, runVerification } from "../src/verify.js";
 import { MAX_VERIFY_CACHE_ENTRIES, verifyCacheDir, writeVerifyCache, type VerifyCacheContext } from "../src/verify-cache.js";

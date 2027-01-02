@@ -22,6 +22,16 @@ export const PRESETS: { id: string; title: string; note: string; entry: ServerEn
       env: ["CONTEXT7_API_KEY"],
     },
   },
+  {
+    id: "exa",
+    title: "Exa Search (no key)",
+    note: "Web search and page reading via Exa, without a key. Searches go to exa.ai; its free limit is not published.",
+    entry: {
+      command: "npx",
+      args: ["-y", "mcp-remote@0.21.1", "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa", "--no-oauth"],
+      cache: true,
+    },
+  },
 ];
 
 export function findPreset(

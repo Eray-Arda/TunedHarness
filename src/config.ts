@@ -3,6 +3,7 @@ import { join, posix } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { HarnessError } from "./errors.js";
+import { findPreset } from "./helper-mcp/presets.js";
 import { readSharedProfiles } from "./shared-models.js";
 
 export const BACKENDS = ["opencode-go", "anthropic", "custom", "deepseek"] as const;
@@ -128,6 +129,8 @@ export interface HarnessConfig {
     /** Auto-prune merged/cancelled/failed jobs whose endedAt is older than this many days; unset disables. */
     retainDays?: number;
   };
+  /** Find and use the repo's test command when there is no `verify`. */
+  detectTests: boolean;
   /** Optional sandboxed command run in the worktree after a helper changes files. */
   verify?: {
     command: string;
@@ -404,6 +407,8 @@ export const configSchema = z.object({
       timeoutSeconds: z.number().positive().default(10),
     })
     .optional(),
+  /** Without `verify`: find the repo's test command and use it as the check once it has passed on unchanged code. */
+  detectTests: z.boolean().default(true),
   verify: z
     .object({
       command: z.string().trim().min(1),
@@ -583,44 +588,26 @@ function yamlScalar(value: string): string {
   return plain ? value : JSON.stringify(value);
 }
 
-/**
- * The config text `harness init` writes. Without `sharedModel` it writes the default config with
- * the template comments below; the settings it sets are unchanged (only comments in the template
- * changed). With one, the config has no `profiles` section (models are shared and managed with
- * `harness settings`) and its three roles use the given shared model name.
- */
-export function defaultConfigYaml(sharedModel?: string): string {
-  const model = sharedModel === undefined ? "go-deepseek" : yamlScalar(sharedModel);
-  const profiles = sharedModel === undefined
-    ? `profiles:                   # how a helper is run; edit with \`harness settings\` (shared models live in $HARNESS_HOME/models.yaml)
-  go-deepseek:              # DeepSeek V4.1 Flash 1214
-    backend: opencode-go    # opencode-go | anthropic | custom
-    model: deepseek-v4.1-flash
-    # effort: high           # --effort high|max; role.effort and dispatch effort override; default high
-    # contextWindow: 1000000 # max context tokens for this model (claude-code: CLAUDE_CODE_MAX_CONTEXT_TOKENS; deepseek-harness: native.contextWindow)
-    # maxOutputTokens: 49152 # max output tokens, at most contextWindow
-`
-    : `# Models are shared: they live in $HARNESS_HOME/models.yaml and are managed with \`harness settings\`.
-`;
-  return `# Change these settings with \`harness settings\` in a terminal.
-maxParallel: 3
-roles:                      # what the orchestrator asks for
-  coder:    { profile: ${model} }
-  explorer: { profile: ${model}, readOnly: true }
-  reviewer: { profile: ${model}, readOnly: true }
-# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
-#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
-#   and effort: high|max (overrides the profile's effort)
-${profiles}# helper:
-#   timeoutMinutes: 30      # kill a helper that runs longer
+/** One model as the lines of a `profiles` entry. */
+function profileLines(name: string, p: Profile): string {
+  const fields: [string, string | number | undefined][] = [
+    ["backend", p.backend], ["model", p.model], ["baseUrl", p.baseUrl], ["tokenEnv", p.tokenEnv],
+    ["contextWindow", p.contextWindow], ["maxOutputTokens", p.maxOutputTokens],
+  ];
+  const text = fields.filter(([, v]) => v !== undefined)
+    .map(([k, v]) => `    ${k}: ${typeof v === "string" ? yamlScalar(v) : v}\n`).join("");
+  return `  ${yamlScalar(name)}:\n${text}`;
+}
+
+const HELPER_COMMENTS = `#   timeoutMinutes: 30      # kill a helper that runs longer
 #   stallMinutes: 15        # kill a helper that prints nothing for this long (hung process); long silent tool calls count
 #   maxTurns: 60            # cap on agentic turns (unset: no cap)
 #   maxBudgetUsd: 2         # --max-budget-usd cap (client-side estimate; optional)
 #   allowedDomains: []      # hosts sandboxed Bash may reach, e.g. registry.npmjs.org
 #   web: true               # WebFetch (and WebSearch on the anthropic backend only); false keeps helpers offline
 #   allowLocalBinding: false # true lets sandboxed Bash bind/connect to localhost (dev servers/tests)
-#   mcpServers:             # extra MCP servers given to every helper; manage with harness settings or harness mcp / harness mcp add ...; env lists variable NAMES
-#     brave:                # tools appear to the helper as mcp__brave__*; optional roles: [explorer, reviewer] limits it (absent = every role)
+`;
+const SERVER_COMMENTS = `#     brave:                # tools appear to the helper as mcp__brave__*; optional roles: [explorer, reviewer] limits it (absent = every role)
 #       command: npx
 #       args: ["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"]
 #       env: [BRAVE_API_KEY] # values come from harness settings (Keys tab), harness mcp key set BRAVE_API_KEY ($HARNESS_HOME/secrets.env) or the environment
@@ -630,6 +617,49 @@ ${profiles}# helper:
 #           brave_news_search: 2
 #           brave_summarizer: 0
 #         ignoreCaseArgs: [query] # arguments compared without letter case
+`;
+/** Move comment lines of a commented-out section into a real one: `#   x` becomes `  # x`. */
+const inside = (comments: string): string => comments.replace(/^#( +)/gm, (_, s: string) => `${s.slice(1)}# `);
+
+/**
+ * The config text `harness init` writes. Without `roles` no model is set up yet; without `profiles`
+ * the roles name shared models. It never contains a model of its own choosing.
+ */
+export function defaultConfigYaml(o: {
+  roles?: Record<"coder" | "explorer" | "reviewer", string>;
+  profiles?: Record<string, Profile>;
+  exa: boolean;
+}): string {
+  const roles = o.roles
+    ? `roles:                      # what the orchestrator asks for
+  coder:    { profile: ${yamlScalar(o.roles.coder)} }
+  explorer: { profile: ${yamlScalar(o.roles.explorer)}, readOnly: true }
+  reviewer: { profile: ${yamlScalar(o.roles.reviewer)}, readOnly: true }
+`
+    : "# No model is set up yet, so there are no roles: run `harness init` in a terminal.\n";
+  const profiles = o.profiles
+    ? `profiles:                   # how a helper is run; edit with \`harness settings\` (shared models live in $HARNESS_HOME/models.yaml)
+${Object.entries(o.profiles).map(([name, p]) => profileLines(name, p)).join("")}`
+    : "# Models are shared: they live in $HARNESS_HOME/models.yaml and are managed with `harness settings`.\n";
+  const servers = "mcpServers:             # extra MCP servers given to every helper; manage with harness settings or harness mcp / harness mcp add ...; env lists variable NAMES";
+  const exa = findPreset("exa")!.entry;
+  const helper = o.exa
+    ? `helper:
+${inside(HELPER_COMMENTS)}  ${servers}
+    exa:                    # web search without a key; searches go to exa.ai, whose free limit is not published
+      command: ${exa.command}
+      args: ${JSON.stringify(exa.args)}
+      cache: true           # answer repeated searches from a machine-wide cache
+${inside(SERVER_COMMENTS)}`
+    : `# helper:
+${HELPER_COMMENTS}#   ${servers}
+${SERVER_COMMENTS}`;
+  return `# Change these settings with \`harness settings\` in a terminal.
+maxParallel: 3
+${roles}# roles also accept: instructions: "..." (extra helper guidance), findings: true|false
+#   (structured JSON findings block; default: true for readOnly roles, false otherwise),
+#   and effort: high|max (overrides the profile's effort)
+${profiles}${helper}# detectTests: true         # without verify: find this repo's test command, try it once, and use it as the check if it passes (default true)
 # verify:                   # optional sandboxed check run after a helper commits changes
 #   command: npm test       # failure/timeout fails the job with the output tail
 #   timeoutMinutes: 10
@@ -649,5 +679,3 @@ ${profiles}# helper:
 #   retainDays: 30          # optional; auto-prune merged/cancelled/failed jobs ended longer ago (unset: nothing is auto-deleted)
 `;
 }
-
-export const DEFAULT_CONFIG_YAML = defaultConfigYaml();

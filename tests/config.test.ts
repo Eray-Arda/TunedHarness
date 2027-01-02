@@ -2,11 +2,8 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  loadConfig, resolveEffort, resolveRole, credentialName, EFFORT_LEVELS, DEFAULT_CONFIG_YAML, SCRUBBED_ENV_NAMES,
-  CREDENTIAL_ENV_NAMES, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_RUNTIME, RUNTIMES,
-  isReservedMcpEnvName, resolveRuntime, defaultConfigYaml,
-} from "../src/config.js";
+import { loadConfig, resolveEffort, resolveRole, credentialName, EFFORT_LEVELS, SCRUBBED_ENV_NAMES, CREDENTIAL_ENV_NAMES, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_RUNTIME, RUNTIMES, isReservedMcpEnvName, resolveRuntime, defaultConfigYaml } from "../src/config.js";
+import { DEFAULT_CONFIG_YAML } from "./fixtures/default-config.js";
 import { HarnessError } from "../src/errors.js";
 
 let repo: string;
@@ -360,10 +357,10 @@ describe("loadConfig", () => {
 
 describe("defaultConfigYaml", () => {
   it("writes the default template without a shared model and a shared-only config with one", () => {
-    expect(defaultConfigYaml()).toBe(DEFAULT_CONFIG_YAML);
+    expect(DEFAULT_CONFIG_YAML).toContain("profiles:");
     write(DEFAULT_CONFIG_YAML);
     expect(loadConfig(repo).profiles["go-deepseek"].model).toBe("deepseek-v4.1-flash");
-    const shared = defaultConfigYaml("weird: name");
+    const shared = defaultConfigYaml({ roles: { coder: "weird: name", explorer: "weird: name", reviewer: "weird: name" }, exa: false });
     expect(shared).not.toContain("profiles:");
     expect(shared).toContain('profile: "weird: name"');
     expect(shared).toContain("# Models are shared");

@@ -245,6 +245,66 @@ describe("listModels", () => {
   });
 });
 
+describe("listModels details", () => {
+  const listOf = async (data: unknown[]) => {
+    const { fetch } = capturingFetch(() => new Response(JSON.stringify({ data })));
+    const r = await listModels({ profile: customProfile("http://host.test") }, { env: homeEnv(), fetch });
+    if (!r.ok) throw new Error(r.message);
+    return r.models;
+  };
+
+  it("reads names, release dates and what a model can do", async () => {
+    expect(await listOf([
+      {
+        id: "a/b", name: "A: B", canonical_slug: "a/b-20261214", created: 5,
+        architecture: { output_modalities: ["text"] }, supported_parameters: ["tools"],
+      },
+      { id: "img", type: "image", created: 7, released: 6, tags: ["vision"] },
+      {
+        id: "zen", type: "chat", created: 9, release_date: "1970-01-02", canonical_id: "x/zen",
+        capabilities: { tools: { supported: false } }, api: { messages: {} }, limit: { context: 1000 },
+      },
+    ])).toEqual([
+      { id: "a/b", name: "A: B", canonicalId: "a/b-20261214", released: 5, chat: true, tools: true },
+      { id: "img", released: 6, chat: false, tools: false },
+      { id: "zen", canonicalId: "x/zen", released: 86400, chat: true, tools: false, messagesApi: true, contextWindow: 1000 },
+    ]);
+  });
+
+  it("reads a list in Anthropic's own format", async () => {
+    expect(await listOf([{ type: "model", id: "m-1", display_name: "Model One" }])).toEqual([{ id: "m-1", name: "Model One" }]);
+  });
+
+  it("removes control characters and the key from a display name", async () => {
+    const { fetch } = capturingFetch(() => new Response(JSON.stringify({ data: [{ id: "m", name: "\u001b[31mred sk-secret-1" }] })));
+    const r = await listModels({ profile: customProfile("http://host.test"), key: "sk-secret-1" }, { env: homeEnv(), fetch });
+    expect(r.ok && r.models[0]!.name).not.toMatch(/\u001b|sk-secret-1/);
+  });
+
+  it("uses a given list address on the same origin", async () => {
+    const { fetch, calls } = capturingFetch(() => new Response('{"data":[]}'));
+    await listModels({ profile: customProfile("https://host.test/anthropic") }, { env: homeEnv(), fetch, listUrl: "https://host.test/v1/models" });
+    expect(calls.map((c) => c.url)).toEqual(["https://host.test/v1/models"]);
+  });
+
+  it("refuses a list address on another origin and sends nothing", async () => {
+    const { fetch, calls } = capturingFetch(() => new Response('{"data":[]}'));
+    const r = await listModels(
+      { profile: customProfile("https://host.test"), key: "k" },
+      { env: homeEnv(), fetch, listUrl: "https://other.test/v1/models" },
+    );
+    expect(r).toEqual({ ok: false, message: "The model list address is not on the provider's own server." });
+    expect(calls).toEqual([]);
+  });
+
+  it("anonymous needs no key and sends no Authorization header", async () => {
+    const { fetch, calls } = capturingFetch(() => new Response('{"data":[{"id":"m"}]}'));
+    const r = await listModels({ profile: { backend: "opencode-go", model: "x" } }, { env: homeEnv(), fetch, anonymous: true });
+    expect(r).toEqual({ ok: true, models: [{ id: "m" }] });
+    expect(Object.keys(headersOf(calls[0])).map((h) => h.toLowerCase())).not.toContain("authorization");
+  });
+});
+
 describe("testModel", () => {
   it("reports each step and the time to first output for a streamed reply with a tool call", async () => {
     const r = await testModel({ profile: customProfile("https://example.invalid"), key: "sk-t-1" }, {

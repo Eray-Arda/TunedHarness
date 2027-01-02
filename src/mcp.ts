@@ -34,6 +34,7 @@ function taskPreview(task: string): string {
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
 const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
+  "auto-verify.js", "test-detect.js", "providers.js",
   "messages.js", "transcript.js", "text.js", "notify.js", "wake.js",
   "runtime/binding.js", "runtime/native-launch.js",
   "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
@@ -381,7 +382,7 @@ export function createServer(
     "result",
     {
       description:
-        "Get a finished job's summary, cost, verification result (when configured; `verification.runs: 2` with `ok: true` means it passed only on a second run, with the first failure in `verification.firstFailure`), a diff stat, the commits and a ready `diffCommand`. " +
+        "Get a finished job's summary, cost, verification result (from the configured `verify`, or from the repo's own test command, which the harness finds and tries by itself: `job.testNote` says what that gave, and a state other than `passes` means the job was not checked by tests; `verification.runs: 2` with `ok: true` means it passed only on a second run, with the first failure in `verification.firstFailure`), a diff stat, the commits and a ready `diffCommand`. " +
         "For a done job it also returns `mergeCheck` ({clean, conflicts, against}): a prediction of whether merging it into the current tree would conflict textually (clean does NOT mean the tests still pass; see `merge` dryRun with verify). " +
         "`against` is the short sha of the HEAD it was computed for: it goes stale when the main branch moves, so re-run `result` or `merge` dryRun right before merging. " +
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +
@@ -451,6 +452,7 @@ export function createServer(
         "If it fails the merge is REFUSED with reason VERIFY_FAILED (plus `verification` and a `hint`): nothing was merged, the job stays done, fix it with followUp. If it passes the merge proceeds and `verified:true`. " +
         "With verify.preMerge false the command runs on the merged result after merging instead (verify.postMerge); `verified:false` then means the merge is still in place (ok stays true): the job is merged, so followUp is unavailable; dispatch a new job to fix forward or call `revert`. " +
         "`verified` mirrors `verification.ok` (absent when no verification ran). " +
+        "`testNote` means the tests the harness found already fail on the main branch without this job, so they did not decide: tell the user to repair the main branch. " +
         "`verification.runs: 2` with `ok: true` (only with verify.secondRun) means the command failed once and then passed on the same code: tell the user which test is unreliable (see `verification.firstFailure`).",
       inputSchema: {
         jobId: z.string().describe("Job id."),
