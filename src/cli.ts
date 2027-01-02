@@ -37,6 +37,7 @@ import { runSettings } from "./settings/app.js";
 import { VERSION } from "./version.js";
 import { applyMode, checkInitFiles, oneLine, writeInitFiles, writeNewConfig, type Out } from "./init-files.js";
 import { offeredModels, pickDefaultModel, profileFor, providerById } from "./providers.js";
+import { runSetup } from "./setup/app.js";
 import { readSetupDefaults } from "./setup/defaults.js";
 export { doctorCmd } from "./doctor.js";
 
@@ -107,10 +108,16 @@ async function scriptedConfig(out: Out, fetchFn?: typeof fetch): Promise<string>
 
 export async function initCmd(
   cwd: string, out: Out = console.log,
-  o: { fetch?: typeof fetch } = {},
+  o: { noInput?: boolean; fetch?: typeof fetch; input?: NodeJS.ReadStream; output?: NodeJS.WriteStream } = {},
 ): Promise<void> {
   const root = repoRootOf(cwd);
   checkInitFiles(root);
+  const input = o.input ?? process.stdin;
+  const output = o.output ?? process.stdout;
+  if (!o.noInput && input.isTTY && output.isTTY) {
+    await runSetup({ root, input, output, fetch: o.fetch });
+    return;
+  }
   if (!existsSync(join(root, ".harness", "config.yaml"))) {
     const text = await scriptedConfig(out, o.fetch);
     writeNewConfig(root, text);
@@ -471,7 +478,9 @@ export function buildProgram(): Command {
     console.error(e instanceof HarnessError ? `Error: ${e.message} (${e.code})` : e);
     process.exitCode = 1;
   });
-  p.command("init").description("set up TunedHarness in this repo").action(() => run(() => initCmd(process.cwd())));
+  p.command("init").description("set up TunedHarness in this repo (opens the setup in a terminal)")
+    .option("--no-input", "ask nothing: use the models already set up on this computer and the default settings")
+    .action((o: { input: boolean }) => run(() => initCmd(process.cwd(), console.log, { noInput: !o.input })));
   p.command("mode").argument("[mode]", "supervised | autonomous").description("show or set the mode")
     .action((m?: string) => run(() => modeCmd(process.cwd(), m)));
   p.command("status").description("list jobs").action(() => run(() => statusCmd(process.cwd())));
