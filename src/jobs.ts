@@ -5,7 +5,8 @@ import {
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, sharedWorktreePaths, type Effort } from "./config.js";
+import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, sharedWorktreePaths, type Effort, type HarnessConfig } from "./config.js";
+import { withDetectedTests, type TestNote } from "./auto-verify.js";
 import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
@@ -104,6 +105,8 @@ export interface Job extends RuntimeBinding {
   permissionDenials?: number;
   /** Result of the configured sandboxed verification command, when one ran. */
   verification?: VerificationRecord;
+  /** What trying the repo's own test command gave, on the job that tried it (no `verify` configured). */
+  testNote?: TestNote;
   /** The merge (or squash) commit this job landed as; absent for jobs closed without their own commit. */
   mergeCommit?: string;
   mergedAt?: string;
@@ -636,13 +639,18 @@ export class JobManager {
     let slots = 3;
     try { slots = Math.max(3, 1 + this.listAll().filter((j) => j.state === "done").length); } catch { /* keep default */ }
     let giveUpMs = mergeLockGiveUpMs({}, slots);
-    try { giveUpMs = mergeLockGiveUpMs(loadConfig(this.repoRoot), slots); } catch { /* no usable config: keep the default */ }
+    try { giveUpMs = mergeLockGiveUpMs(this.checkedConfig(), slots); } catch { /* no usable config: keep the default */ }
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), fn, giveUpMs);
   }
 
   /** Run `fn` while holding the merge lock (same lock merges, follow-ups and restarts take). */
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
     return this.withMergeLock(fn);
+  }
+
+  /** The config with the check that applies to this repo: the configured one, or its own tests once they passed. */
+  private checkedConfig(): HarnessConfig {
+    return withDetectedTests(this.repoRoot, loadConfig(this.repoRoot));
   }
 
   private dir(id: string): string {
@@ -1247,7 +1255,7 @@ export class JobManager {
     if ((job.state === "cancelled" || job.state === "failed") && !this.isReadOnlyRole(job)) {
       try {
         let link: string[] = [];
-        try { link = sharedWorktreePaths(loadConfig(this.repoRoot).worktree); } catch { /* no usable config */ }
+        try { link = sharedWorktreePaths(this.checkedConfig().worktree); } catch { /* no usable config */ }
         nestedRepos = commitLeftovers(job.worktree, { branch: job.branch, link }).nestedRepos;
       } catch (e) {
         return {
@@ -1672,9 +1680,12 @@ export class JobManager {
         if (!check.clean) {
           return { ...base, hint: "The merge would conflict, so nothing was verified; resolve the conflicts first." };
         }
-        const cfg = loadConfig(this.repoRoot);
+        const cfg = this.checkedConfig();
         if (!cfg.verify) {
-          return { ...base, hint: "No verify command is configured in .harness/config.yaml, so there was nothing to run." };
+          return {
+            ...base,
+            hint: "No verify command is configured in .harness/config.yaml and no test command that passes was found, so there was nothing to run.",
+          };
         }
         const commit = predictMergeCommit(this.repoRoot, job.branch);
         if (!commit) {
@@ -1690,7 +1701,7 @@ export class JobManager {
         };
       }
       let link: string[] = [];
-      try { link = sharedWorktreePaths(loadConfig(this.repoRoot).worktree); } catch { /* the gate below fails closed */ }
+      try { link = sharedWorktreePaths(this.checkedConfig().worktree); } catch { /* the gate below fails closed */ }
       const unsafe = unsafeMergeEntries(this.repoRoot, job.branch, link);
       const problems = [
         ...(unsafe.gitlinks.length > 0 ? [`adds nested git repositories (${unsafe.gitlinks.join(", ")})`] : []),
@@ -1716,7 +1727,7 @@ export class JobManager {
       // Pre-merge gate: verify the predicted merge result and refuse, merging nothing, if it fails.
       // A conflicting (or unpredictable) merge skips the gate: the real merge below reports CONFLICT as always.
       // Fail closed when the config is missing or unreadable: we cannot know whether verification is required.
-      const gateCfg = loadConfig(this.repoRoot);
+      const gateCfg = this.checkedConfig();
       let predicted: string | undefined;
       let preVerification: VerificationRecord | undefined;
       if (gateCfg.verify?.preMerge) {
@@ -1811,6 +1822,7 @@ export class JobManager {
       linkWorktreePaths(this.repoRoot, wt, cfg.worktree.link);
       ({ record } = await runConfiguredVerification(verify, cfg.profiles, wt, {
         helper: cfg.helper,
+        link: sharedWorktreePaths(cfg.worktree),
         beforeSecondRun: () => copyWorktreePaths(this.repoRoot, wt, cfg.worktree.copy, { refresh: true }),
       }));
     } catch (e) {
@@ -1920,9 +1932,23 @@ export class JobManager {
       summary.prunedWorktrees = Math.max(0, before - after);
     } catch { /* best effort */ }
     try { this.pruneVerifyWorktrees(summary); } catch { /* best effort */ }
+    try { this.pruneDetectWorktrees(summary); } catch { /* best effort */ }
     try { this.pruneLockFiles(summary); } catch { /* best effort */ }
     try { await this.pruneRetainedJobs(summary); } catch { /* best effort */ }
     return summary;
+  }
+
+  /** `detect-<jobId>` is in use exactly while that job runs; afterwards it is left over from a crash. */
+  private pruneDetectWorktrees(summary: PruneSummary): void {
+    const wtRoot = join(this.repoRoot, ".harness", "worktrees");
+    if (!existsSync(wtRoot)) return;
+    const running = new Set(this.listAll().filter((j) => j.state === "running").map((j) => `detect-${j.id}`));
+    for (const e of readdirSync(wtRoot, { withFileTypes: true })) {
+      if (!e.name.startsWith("detect-") || running.has(e.name) || !(e.isDirectory() || e.isSymbolicLink())) continue;
+      const wt = join(wtRoot, e.name);
+      this.dropWorktree(wt);
+      if (!existsSync(wt)) summary.removedVerifyWorktrees.push(e.name);
+    }
   }
 
   private pruneVerifyWorktrees(summary: PruneSummary): void {

@@ -34,6 +34,7 @@ function taskPreview(task: string): string {
 // Modules this long-running process holds in memory. runner.js is left out: each job loads it afresh.
 const LOADED_MODULES = [
   "mcp.js", "jobs.js", "activity.js", "git.js", "config.js", "state.js", "lock.js", "profiles.js", "verify.js", "findings.js",
+  "auto-verify.js", "test-detect.js", "providers.js",
   "messages.js", "transcript.js", "text.js", "notify.js", "wake.js",
   "runtime/binding.js", "runtime/native-launch.js",
   "helper-mcp/cli-commands.js", "helper-mcp/config-edit.js", "helper-mcp/keys.js", "helper-mcp/presets.js",
@@ -381,7 +382,7 @@ export function createServer(
     "result",
     {
       description:
-        "Get a finished job's summary, cost, verification result (when configured; `verification.runs: 2` with `ok: true` means it passed only on a second run, with the first failure in `verification.firstFailure`), a diff stat, the commits and a ready `diffCommand`. " +
+        "Get a finished job's summary, cost, verification result (from the configured `verify`, or from the repo's own test command, which the harness finds and tries by itself: `job.testNote` says what that gave, and a state other than `passes` means the job was not checked by tests; `verification.runs: 2` with `ok: true` means it passed only on a second run, with the first failure in `verification.firstFailure`), a diff stat, the commits and a ready `diffCommand`. " +
         "For a done job it also returns `mergeCheck` ({clean, conflicts, against}): a prediction of whether merging it into the current tree would conflict textually (clean does NOT mean the tests still pass; see `merge` dryRun with verify). " +
         "`against` is the short sha of the HEAD it was computed for: it goes stale when the main branch moves, so re-run `result` or `merge` dryRun right before merging. " +
         "and `overlaps` ([{jobId, state, files}]): other done or running jobs that changed some of the same files; use it to choose the merge order and expect conflicts, together with `merge` dryRun. " +

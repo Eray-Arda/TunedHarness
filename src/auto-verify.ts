@@ -186,3 +186,16 @@ function dropWorktree(repoRoot: string, wt: string): void {
   try { rmSync(wt, { recursive: true, force: true }); } catch { /* ignore */ }
   try { pruneWorktrees(repoRoot); } catch { /* ignore */ }
 }
+
+/** One line for `harness doctor` on a repo without a configured `verify`. */
+export function detectedTestsText(repoRoot: string, cfg: HarnessConfig, env: NodeJS.ProcessEnv = process.env): string {
+  if (!cfg.detectTests) return "off (detectTests: false)";
+  const found = detectTests(repoRoot);
+  if (!found) return "no test command found";
+  const record = readTestRecord(repoRoot, env);
+  const state = record?.command !== found.command ? "not tried yet, the first job does that"
+    : record.state === "passes" ? "passes"
+      : record.state === "fails" ? "fails on the current code, so jobs are not checked"
+        : "takes too long, so jobs are not checked";
+  return `${found.command} (found automatically, ${state})`;
+}
