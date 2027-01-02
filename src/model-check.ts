@@ -269,7 +269,7 @@ function modelDetails(record: Record<string, unknown>, id: string, clean: (text:
   const details: Partial<ListedModel> = {};
   const text = (value: unknown): string | undefined =>
     typeof value === "string" && clean(value) !== "" ? clean(value) : undefined;
-  const name = text(record.name);
+  const name = text(record.name) ?? text(record.display_name);
   if (name !== undefined && name !== id) details.name = name;
   const canonical = text(record.canonical_id) ?? text(record.canonical_slug);
   if (canonical !== undefined && canonical !== id) details.canonicalId = canonical;
@@ -277,7 +277,8 @@ function modelDetails(record: Record<string, unknown>, id: string, clean: (text:
   const released = positiveInt(record.released) ?? positiveInt(day) ?? positiveInt(record.created);
   if (released !== undefined) details.released = released;
   const outputs = isRecord(record.architecture) ? record.architecture.output_modalities : undefined;
-  if (typeof record.type === "string") details.chat = record.type === "chat" || record.type === "language";
+  // Anthropic's format marks every entry with the type "model", which says nothing about its use.
+  if (typeof record.type === "string" && record.type !== "model") details.chat = record.type === "chat" || record.type === "language";
   else if (Array.isArray(outputs)) details.chat = outputs.includes("text");
   const ability = isRecord(record.capabilities) ? record.capabilities.tools : undefined;
   if (isRecord(ability) && typeof ability.supported === "boolean") {

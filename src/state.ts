@@ -31,11 +31,30 @@ export function getMode(repoRoot: string): Mode {
 }
 
 export function setMode(repoRoot: string, mode: Mode): void {
+  writeState(repoRoot, { mode });
+}
+
+/** Remember the mode a setup is about to set, until `setMode` is reached. The mode itself does not change. */
+export function setUnfinishedMode(repoRoot: string, mode: Mode): void {
+  writeState(repoRoot, { mode: getMode(repoRoot), unfinished: mode });
+}
+
+/** The mode of a setup that stopped before it was set. */
+export function unfinishedMode(repoRoot: string): Mode | undefined {
+  try {
+    const mode = JSON.parse(readFileSync(stateFile(repoRoot), "utf8"))?.unfinished;
+    return mode === "autonomous" || mode === "supervised" ? mode : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeState(repoRoot: string, state: { mode: Mode; unfinished?: Mode }): void {
   const file = stateFile(repoRoot);
   mkdirSync(join(harnessHome(), "state"), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify({ mode }) + "\n");
+    writeFileSync(tmp, JSON.stringify(state) + "\n");
     renameSync(tmp, file);
   } catch (e) {
     try { unlinkSync(tmp); } catch { /* best effort cleanup */ }

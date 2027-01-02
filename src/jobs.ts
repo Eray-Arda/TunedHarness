@@ -6,7 +6,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { EFFORT_LEVELS, loadConfig, resolveEffort, resolveRole, roleFindings, sharedWorktreePaths, type Effort, type HarnessConfig } from "./config.js";
-import { withDetectedTests, type TestNote } from "./auto-verify.js";
+import { alreadyFailing, withDetectedTests, type TestNote } from "./auto-verify.js";
 import { HarnessError } from "./errors.js";
 import type { Finding } from "./findings.js";
 import {
@@ -121,16 +121,21 @@ export interface Job extends RuntimeBinding {
   cancelledBy?: "user";
 }
 
+const FAILS_ON_MAIN = "The project's own tests already fail on the main branch without this job, so they say nothing about it. "
+  + "Repair the main branch; the tests count again from the first job that starts on code where they pass.";
+
 export type MergeResult =
   | {
     ok: true; merged: true; commit: string; noChanges?: true; alsoMerged?: string[];
     /** Present when verification ran (before the merge, or after it with preMerge off): whether it passed. */
     verified?: boolean;
     verification?: VerificationRecord; hint?: string;
+    /** The repo's own tests already fail on the main branch, so they did not decide about this merge. */
+    testNote?: TestNote;
   }
   | {
     ok: true; dryRun: true; merged: false; clean: boolean; conflicts: string[];
-    verified?: boolean; verification?: VerificationRecord; hint?: string;
+    verified?: boolean; verification?: VerificationRecord; hint?: string; testNote?: TestNote;
   }
   | {
     ok: false; reason: "DIRTY" | "CONFLICT" | "NOT_DONE" | "WORKTREE_DIRTY" | "VERIFY_FAILED"
@@ -639,7 +644,12 @@ export class JobManager {
     let slots = 3;
     try { slots = Math.max(3, 1 + this.listAll().filter((j) => j.state === "done").length); } catch { /* keep default */ }
     let giveUpMs = mergeLockGiveUpMs({}, slots);
-    try { giveUpMs = mergeLockGiveUpMs(this.checkedConfig(), slots); } catch { /* no usable config: keep the default */ }
+    try {
+      const cfg = this.checkedConfig();
+      // A found check that fails is run again on the main branch, so a merge can take twice as long.
+      const twice = cfg.verify && !loadConfig(this.repoRoot).verify;
+      giveUpMs = mergeLockGiveUpMs(twice ? { ...cfg, verify: { timeoutMinutes: cfg.verify!.timeoutMinutes * 2 } } : cfg, slots);
+    } catch { /* no usable config: keep the default */ }
     return withLock(join(jobsDir(this.repoRoot), ".merge.lock"), fn, giveUpMs);
   }
 
@@ -651,6 +661,16 @@ export class JobManager {
   /** The config with the check that applies to this repo: the configured one, or its own tests once they passed. */
   private checkedConfig(): HarnessConfig {
     return withDetectedTests(this.repoRoot, loadConfig(this.repoRoot));
+  }
+
+  /** The note to return when the failed check was found by the harness and fails on the main branch without this job too. */
+  private async failsOnMain(job: Job): Promise<TestNote | undefined> {
+    const cfg = loadConfig(this.repoRoot);
+    if (cfg.verify) return undefined;
+    return alreadyFailing({
+      repoRoot: this.repoRoot, cfg, commit: headSha(this.repoRoot), jobId: job.id, tree: `verify-${job.id}-main`,
+      signal: new AbortController().signal,
+    });
   }
 
   private dir(id: string): string {
@@ -1692,6 +1712,8 @@ export class JobManager {
           return { ...base, hint: "Could not build the predicted merge result, so nothing was verified." };
         }
         const verification = await this.verifyCommit(job, commit, cfg);
+        const testNote = verification.ok ? undefined : await this.failsOnMain(job);
+        if (testNote) return { ...base, testNote, hint: FAILS_ON_MAIN };
         return {
           ...base, verified: verification.ok, verification,
           ...(verification.ok ? {} : {
@@ -1727,14 +1749,19 @@ export class JobManager {
       // Pre-merge gate: verify the predicted merge result and refuse, merging nothing, if it fails.
       // A conflicting (or unpredictable) merge skips the gate: the real merge below reports CONFLICT as always.
       // Fail closed when the config is missing or unreadable: we cannot know whether verification is required.
-      const gateCfg = this.checkedConfig();
+      let gateCfg = this.checkedConfig();
+      let testNote: TestNote | undefined;
       let predicted: string | undefined;
       let preVerification: VerificationRecord | undefined;
       if (gateCfg.verify?.preMerge) {
         predicted = predictMergeCommit(this.repoRoot, job.branch);
         if (predicted) {
           preVerification = await this.verifyCommit(job, predicted, gateCfg);
-          if (!preVerification.ok) {
+          testNote = preVerification.ok ? undefined : await this.failsOnMain(job);
+          if (testNote) {
+            preVerification = undefined;
+            gateCfg = { ...gateCfg, verify: undefined };
+          } else if (!preVerification.ok) {
             const failed = preVerification;
             try { patchJob(this.dir(id), () => ({ mergeVerification: failed })); } catch { /* the result still carries it */ }
             return {
@@ -1781,6 +1808,7 @@ export class JobManager {
       return {
         ok: true as const, merged: true as const, commit: r.commit,
         ...(alsoMerged.length > 0 ? { alsoMerged } : {}),
+        ...(testNote ? { testNote, hint: FAILS_ON_MAIN } : {}),
         ...(verification ? { verification, verified: verification.ok } : {}),
         ...(verification && !verification.ok ? {
           hint:

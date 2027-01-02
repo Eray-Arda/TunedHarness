@@ -93,7 +93,7 @@ describe.skipIf(sandboxed)("jobs in a repo without a configured check", { timeou
     expect(await mgr.merge(job.id, "merge")).toMatchObject({ ok: true, merged: true });
   });
 
-  it("the second job does not try again, and a merge that would break the tests is refused", async () => {
+  it("the second job does not try again", async () => {
     const { repo, mgr } = setup(ADD);
     await run(mgr, repo);
     const checkedAt = readTestRecord(repo)!.checkedAt;
@@ -101,9 +101,60 @@ describe.skipIf(sandboxed)("jobs in a repo without a configured check", { timeou
     expect(second).toMatchObject({ state: "done", verification: { ok: true } });
     expect(second.testNote).toBeUndefined();
     expect(readTestRecord(repo)!.checkedAt).toBe(checkedAt);
+  });
+
+  it("a merge that would break the tests is refused", async () => {
+    const { repo, mgr } = setup(ADD, { test: "test $(ls | grep -c new-) -lt 2" });
+    const jobs = [await run(mgr, repo), await run(mgr, repo)];
+    expect(await mgr.merge(jobs[0]!.id, "merge")).toMatchObject({ ok: true, verified: true });
+    const refused = await mgr.merge(jobs[1]!.id, "merge");
+    expect(refused).toMatchObject({ ok: false, reason: "VERIFY_FAILED" });
+    expect(readTestRecord(repo)?.state).toBe("passes");
+  });
+
+  const breakMain = (repo: string): void => {
     writeFileSync(join(repo, "value.txt"), "bad\n");
     git(repo, "commit", "-qam", "break main");
-    expect(await mgr.merge(second.id, "merge")).toMatchObject({ ok: false, reason: "VERIFY_FAILED" });
+  };
+
+  it("tests that break on main later fail no job, and count again once main is repaired", async () => {
+    const { repo, mgr } = setup(ADD);
+    await run(mgr, repo);
+    breakMain(repo);
+    const job = await run(mgr, repo);
+    expect(job.error).toBeUndefined();
+    expect(job).toMatchObject({ state: "done", testNote: { state: "fails", command: "npm test" } });
+    expect(job.verification).toBeUndefined();
+    writeFileSync(join(repo, "value.txt"), "good\n");
+    git(repo, "commit", "-qam", "repair main");
+    expect(await run(mgr, repo)).toMatchObject({ state: "done", testNote: { state: "passes" }, verification: { ok: true } });
+  });
+
+  it("a merge is not refused for tests that already fail on main, and says so", async () => {
+    const { repo, mgr } = setup(ADD);
+    const jobs = [await run(mgr, repo), await run(mgr, repo)];
+    breakMain(repo);
+    const dry = await mgr.merge(jobs[0]!.id, "merge", { dryRun: true, verify: true });
+    expect(dry).toMatchObject({ ok: true, clean: true, testNote: { state: "fails" } });
+    expect(dry).not.toHaveProperty("verified");
+    writeFileSync(join(repo, "other.txt"), "newer\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "still broken");
+    const merged = await mgr.merge(jobs[1]!.id, "merge");
+    expect(merged).toMatchObject({ ok: true, merged: true });
+    expect(merged).not.toHaveProperty("verified");
+    expect(readdirSync(join(repo, ".harness", "worktrees")).filter((n) => n.startsWith("verify-"))).toEqual([]);
+  });
+
+  it("dependencies are not blamed for tests that already fail on main", async () => {
+    const { repo, mgr } = setup(ADD);
+    const jobs = [await run(mgr, repo), await run(mgr, repo)];
+    breakMain(repo);
+    const { jobId } = await mgr.dispatch({ role: "coder", task: "t", dependsOn: jobs.map((j) => j.id) });
+    await mgr.wait([jobId], 40);
+    const job = readJob(join(repo, ".harness", "jobs", jobId));
+    expect(job.error).toBeUndefined();
+    expect(job).toMatchObject({ state: "done", testNote: { state: "fails" } });
   });
 
   it("a read-only job and detectTests: false try nothing", async () => {

@@ -150,6 +150,16 @@ describe("a list that fails or comes late", () => {
     expect(saveOf(d)).toMatchObject({ roles: { coder: { kind: "saved", name: "flash" } } });
   });
 
+  it("Esc while the list loads or has failed goes back to the key, where another one can be typed", () => {
+    for (const d of [ON_SCREEN.loading(), ON_SCREEN.loading().listFails()]) {
+      d.send(ESC);
+      expect(d.state.screen).toBe("key");
+      expect(d.send("sk-2", ENTER)).toEqual([expect.objectContaining({
+        type: "list", provider: { id: "openrouter", key: { from: "typed", value: "sk-2" } },
+      })]);
+    }
+  });
+
   it("a list with nothing usable counts as failed", () => {
     expect(ON_SCREEN.loading().models([]).choices()).toContain("retry");
   });
@@ -188,11 +198,16 @@ describe("the key test", () => {
     expect(saveOf(d)).toBeDefined();
   });
 
-  it("a test that ends while Save runs changes no screen", () => {
+  it("a test that ends while Save runs, or after it, changes no screen but is remembered", () => {
     const d = ON_SCREEN.page();
     d.send(ENTER);
     d.receive({ type: "tested", id: d.id("test"), result: { steps: [{ step: "key", ok: false }] } });
     expect(d.state.screen).toBe("page");
+    expect(d.state.catalogs[0]?.test?.state).toBe("failed");
+    const done = ON_SCREEN.done();
+    done.receive({ type: "tested", id: done.id("test"), result: { steps: [{ step: "key", ok: true }] } });
+    expect(done.state.screen).toBe("done");
+    expect(done.state.catalogs[0]?.test?.state).toBe("ok");
   });
 });
 
@@ -268,6 +283,43 @@ describe("the page", () => {
     d.pick("opencode-go").send(ESC, ESC);
     expect(d.state.screen).toBe("page");
     expect(saveOf(d.row(6))).toMatchObject({ provider: { id: "openrouter" }, roles: allNew(FLASH) });
+  });
+});
+
+describe("changing the provider on the page", () => {
+  it("drops the other provider's new models, also when the model list is left with Esc", () => {
+    const d = ON_SCREEN.page().row(0);
+    d.send(ENTER);
+    d.pick("claude").send(ESC);
+    expect(d.state.screen).toBe("page");
+    expect(d.state.catalogs[0]?.provider.id).toBe("claude");
+    expect(saveOf(d.row(6))).toBeUndefined();
+    expect(d.state.notice).toContain("coder");
+    d.row(1).send(ENTER);
+    d.send("sonnet", ENTER);
+    d.send(DOWN, ENTER);
+    expect(saveOf(d.row(6))).toBeUndefined();
+    expect(d.state.notice).toContain("explorer");
+  });
+
+  it("gives a role its saved model back", () => {
+    const d = new Driver(configured({ newRepo: false }));
+    d.receive({ type: "models", id: d.id("listSaved"), result: { ok: true, models: LIST } });
+    d.row(3).send(ENTER);
+    d.send("glm", ENTER);
+    d.send(DOWN, ENTER);
+    d.row(0).send(ENTER);
+    d.pick("claude").send(ESC);
+    expect(saveOf(d.row(6))).toEqual({ roles: {} });
+  });
+
+  it("another key for the same provider keeps the chosen models", () => {
+    const d = ON_SCREEN.loading().models([GLM]);
+    d.send(ENTER);
+    d.receive({ type: "tested", id: d.id("test"), result: { steps: [{ step: "key", ok: false, detail: "HTTP 401" }] } });
+    d.send("sk-new", ENTER);
+    d.models([GLM]).send(ESC);
+    expect(saveOf(d)).toMatchObject({ provider: { key: { value: "sk-new" } }, roles: allNew(GLM) });
   });
 });
 

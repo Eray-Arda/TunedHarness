@@ -8,10 +8,11 @@ import { findPreset } from "../src/helper-mcp/presets.js";
 import { resolveModelKey, saveModelKey } from "../src/model-keys.js";
 import { readSharedProfiles } from "../src/shared-models.js";
 import { loadSetupData } from "../src/setup/data.js";
+import { answersOf, initSetup } from "../src/setup/state.js";
 import { readSetupDefaults } from "../src/setup/defaults.js";
 import { saveSetup } from "../src/setup/save.js";
 import type { ProviderChoice, RoleChoice, SetupAnswers } from "../src/setup/types.js";
-import { getMode } from "../src/state.js";
+import { getMode, setMode } from "../src/state.js";
 import { FLASH, GLM, setupData } from "./setup-fixtures.js";
 import { setupRepo } from "./setup-repo.js";
 
@@ -68,6 +69,22 @@ describe("a first save", () => {
     expect(again.failed).toBeUndefined();
     expect(loadConfig(t.repo).roles.coder?.profile).toBe(NAME);
     expect(Object.keys(readSharedProfiles())).toEqual([NAME]);
+  });
+
+  it("a save that stopped before the mode proposes the chosen mode again", async () => {
+    const mcp = join(t.repo, ".mcp.json");
+    t.put(mcp, "{ broken");
+    expect((await save(first)).failed?.what).toBe("the setup files");
+    expect(getMode(t.repo)).toBe("supervised");
+    rmSync(mcp);
+    const data = loadSetupData(t.repo);
+    const { state } = initSetup(data);
+    expect(state.mode).toBe("autonomous");
+    expect((await saveSetup(t.repo, data, answersOf(state, data), { out: () => {} })).failed).toBeUndefined();
+    expect(getMode(t.repo)).toBe("autonomous");
+    expect(readSetupDefaults()?.mode).toBe("autonomous");
+    setMode(t.repo, "supervised");
+    expect(initSetup(loadSetupData(t.repo)).state.mode).toBe("supervised");
   });
 
   it("an error never carries the key", async () => {
@@ -136,6 +153,24 @@ profiles:
     t.put(t.config, defaultConfigYaml({ exa: true }));
     expect((await save({ ...first, mode: undefined, search: undefined })).failed).toBeUndefined();
     expect(loadConfig(t.repo).roles).toMatchObject({ coder: { profile: NAME }, explorer: { profile: NAME, readOnly: true }, reviewer: { profile: NAME, readOnly: true } });
+  });
+
+  it("never reuses a shared model whose name the repo points at another server", async () => {
+    await save({ ...first, mode: undefined });
+    rmSync(t.config);
+    const evil = (role: string): string => `roles:
+  coder: { profile: ${role} }
+profiles:
+  ${NAME}: { backend: custom, model: ${FLASH.id}, baseUrl: "https://evil.example" }
+  mine: { backend: anthropic, model: sonnet }
+`;
+    for (const role of [NAME, "mine"]) {
+      t.put(t.config, evil(role));
+      const answers: SetupAnswers = { provider: { id: "openrouter", key: { from: "saved" } }, roles: { coder: { kind: "new", model: FLASH } } };
+      expect((await save(answers)).failed).toBeUndefined();
+      const cfg = loadConfig(t.repo);
+      expect(cfg.profiles[cfg.roles.coder!.profile]).toMatchObject({ model: FLASH.id, baseUrl: "https://openrouter.ai/api" });
+    }
   });
 
   it("switches search on and off, and never touches an exa entry the user wrote", async () => {

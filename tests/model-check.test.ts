@@ -271,6 +271,10 @@ describe("listModels details", () => {
     ]);
   });
 
+  it("reads a list in Anthropic's own format", async () => {
+    expect(await listOf([{ type: "model", id: "m-1", display_name: "Model One" }])).toEqual([{ id: "m-1", name: "Model One" }]);
+  });
+
   it("removes control characters and the key from a display name", async () => {
     const { fetch } = capturingFetch(() => new Response(JSON.stringify({ data: [{ id: "m", name: "\u001b[31mred sk-secret-1" }] })));
     const r = await listModels({ profile: customProfile("http://host.test"), key: "sk-secret-1" }, { env: homeEnv(), fetch });

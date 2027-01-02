@@ -7,7 +7,8 @@ import { applyMode, writeInitFiles, writeNewConfig, type Out } from "../init-fil
 import { destinationOf, saveModelKey } from "../model-keys.js";
 import { suggestKeyName, suggestName } from "../model-presets.js";
 import { readSharedProfiles } from "../shared-models.js";
-import { keyValue } from "./data.js";
+import { setUnfinishedMode } from "../state.js";
+import { isOurSearch, keyValue } from "./data.js";
 import { readSetupDefaults, writeSetupDefaults } from "./defaults.js";
 import { profileOf } from "./state.js";
 import type { ProviderChoice, SaveReport, SetupAnswers, SetupData } from "./types.js";
@@ -61,7 +62,9 @@ export async function saveSetup(
       if (!provider) throw new HarnessError("BAD_ARGS", "A new model needs a provider.");
       const profile = profileOf(provider, choice.model);
       const shared = readSharedProfiles(env);
-      const found = Object.entries(shared).find(([, p]) => sameModel(p, profile));
+      // A repo's own model of the same name hides the shared one, and may sit on any server.
+      const hidden = (name: string, p: Profile): boolean => data.saved[name] !== undefined && !deepEqual(data.saved[name].profile, p);
+      const found = Object.entries(shared).find(([name, p]) => sameModel(p, profile) && !hidden(name, p));
       if (found) {
         names[role] = found[0];
         continue;
@@ -72,6 +75,9 @@ export async function saveSetup(
       names[role] = name;
       saved.push(`the model ${name}`);
     }
+
+    step = "the mode";
+    if (a.mode !== undefined) setUnfinishedMode(root, a.mode);
 
     step = "the repo config";
     if (writeConfig(root, data, a, names, env, o.out)) saved.push(step);
@@ -137,7 +143,7 @@ function writeSearch(root: string, search: boolean | undefined, env: NodeJS.Proc
     return true;
   }
   if (!current) return false;
-  if (current.command !== preset.command || !deepEqual(current.args, preset.args) || (current.env ?? []).length > 0) {
+  if (!isOurSearch(current)) {
     out("Your own exa server was kept; change it with `harness settings`.");
     return false;
   }

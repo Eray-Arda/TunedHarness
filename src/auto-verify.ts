@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import { mcpEnvNames, type HarnessConfig } from "./config.js";
 import { HarnessError } from "./errors.js";
-import { addDetachedWorktree, copyWorktreePaths, linkWorktreePaths, pruneWorktrees, removeWorktree } from "./git.js";
+import { addDetachedWorktree, copyWorktreePaths, headSha, linkWorktreePaths, pruneWorktrees, removeWorktree } from "./git.js";
 import { releaseLock, tryAcquireLock } from "./lock.js";
 import { harnessHome } from "./paths.js";
 import { repoKey } from "./state.js";
@@ -99,8 +99,9 @@ export function withDetectedTests(
 }
 
 /** A record that answers the question for this commit without another run. */
-function settled(record: TestRecord | undefined, command: string, commit: string): TestNote | undefined {
+function settled(record: TestRecord | undefined, command: string, commit: string, recheck = false): TestNote | undefined {
   if (record?.command !== command) return undefined;
+  if (recheck && record.state === "passes" && record.commit !== commit) return undefined;
   // A failure may be fixed by a newer commit; a timeout would cost the full limit on every job.
   if (record.state === "fails" && record.commit !== commit) return undefined;
   return { state: record.state, command, ...(record.detail ? { detail: record.detail } : {}) };
@@ -122,6 +123,10 @@ export async function tryTests(o: {
   run?: typeof runVerification;
   sandbox?: () => boolean;
   timeoutMs?: number;
+  /** Look again although the tests passed on another commit: code outside the jobs may have broken them since. */
+  recheck?: boolean;
+  /** Name of the throwaway worktree. */
+  tree?: string;
 }): Promise<TestNote> {
   const env = o.env ?? process.env;
   const { repoRoot, cfg, commit } = o;
@@ -131,15 +136,15 @@ export async function tryTests(o: {
     const found = detectTests(repoRoot);
     if (!found) return { state: "none" };
     command = found.command;
-    const known = settled(readTestRecord(repoRoot, env), command, commit);
+    const known = settled(readTestRecord(repoRoot, env), command, commit, o.recheck);
     if (known) return known;
     if (!(o.sandbox ?? verifySandboxAvailable)()) return { state: "no-sandbox", command };
     const lock = testRecordFile(repoRoot, env).replace(/\.json$/, ".lock");
     await acquire(lock, o.signal);
     try {
-      const learned = settled(readTestRecord(repoRoot, env), command, commit);
+      const learned = settled(readTestRecord(repoRoot, env), command, commit, o.recheck);
       if (learned) return learned;
-      const wt = join(repoRoot, ".harness", "worktrees", `detect-${o.jobId}`);
+      const wt = join(repoRoot, ".harness", "worktrees", o.tree ?? `detect-${o.jobId}`);
       try {
         addDetachedWorktree(repoRoot, wt, commit);
         await copyWorktreePaths(repoRoot, wt, [...cfg.worktree.copy, ...missingCopies(cfg, found.copy)]);
@@ -154,9 +159,12 @@ export async function tryTests(o: {
         if (o.signal.aborted) return { state: "error", command, detail: "stopped before it finished" };
         const state: TestState = result.ok ? "passes" : result.timedOut ? "timed-out" : "fails";
         const detail = state === "passes" ? "" : result.output.split("\n").slice(-20).join("\n").slice(-2000);
-        writeTestRecord(repoRoot, {
-          command, state, commit, checkedAt: new Date().toISOString(), ...(detail ? { detail } : {}),
-        }, env);
+        // A second look at older code must not switch the check off for a main branch that is fine.
+        if (state === "passes" || !o.recheck || commit === headSha(repoRoot)) {
+          writeTestRecord(repoRoot, {
+            command, state, commit, checkedAt: new Date().toISOString(), ...(detail ? { detail } : {}),
+          }, env);
+        }
         return { state, command, ...(detail ? { detail } : {}) };
       } finally {
         dropWorktree(repoRoot, wt);
@@ -167,6 +175,15 @@ export async function tryTests(o: {
   } catch (e) {
     return { state: "error", ...(command !== undefined ? { command } : {}), detail: message(e) };
   }
+}
+
+/**
+ * After a found check failed: the note to finish with when it fails on `commit` too, the code without the
+ * job's work. Undefined when the job broke the tests, or when that could not be found out.
+ */
+export async function alreadyFailing(o: Omit<Parameters<typeof tryTests>[0], "recheck">): Promise<TestNote | undefined> {
+  const note = await tryTests({ ...o, recheck: true });
+  return note.state === "fails" || note.state === "timed-out" ? note : undefined;
 }
 
 /** Wait for the lock in steps, so a cancelled job stops waiting at once. */

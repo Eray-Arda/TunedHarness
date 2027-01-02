@@ -107,7 +107,7 @@ function pageView(s: SetupState, data: SetupData, size: Size): Line[] {
         const status = catalogStatus(source);
         return { text: `${providerTitle(source.provider)} · ${status.text}`, ...(status.style ? { style: status.style } : {}) };
       }
-      case "search": return { text: s.search ? "Exa (no key)" : "off" };
+      case "search": return { text: !s.search ? "off" : data.ownSearch ? "this repo's own exa server" : "Exa (no key)" };
       case "mode": return { text: s.mode === "autonomous" ? "autonomous: merges without asking you" : "ask me first (supervised)" };
       case "save": return { text: s.saving ? "Saving ..." : "Save" };
     }
@@ -180,11 +180,18 @@ function doneView(s: SetupState, data: SetupData, size: Size): Line[] {
   const report = s.report;
   const failed = report?.failed;
   const saved = report && report.saved.length > 0 ? `Saved: ${report.saved.join(", ")}.` : "Nothing was saved.";
+  const test = s.catalogs[0]?.test;
+  const name = safeText(data.repoName);
+  const result = test?.state === "running" ? { title: `${name} is saved`, notes: notes("The key is still being checked ...", size.width, "plain") }
+    : test?.state === "failed" ? {
+      title: `${name} is saved, but the test failed`,
+      notes: notes(`${test.message ?? "no reason given"}. To change the key, run harness init again and choose the provider.`, size.width, "err"),
+    } : { title: `${name} is ready`, notes: [] };
   return frame({
-    title: failed ? "Setup did not finish" : `${safeText(data.repoName)} is ready`,
+    title: failed ? "Setup did not finish" : result.title,
     notes: failed
       ? [...notes(`Could not save ${failed.what}: ${failed.message}`, size.width, "err"), ...notes(`${saved} Run harness init again to finish.`, size.width, "plain")]
-      : notes(saved, size.width, "plain"),
+      : [...result.notes, ...notes(saved, size.width, "plain")],
     rows: [], cursor: 0, hint: "Enter close",
   }, size);
 }

@@ -1,10 +1,12 @@
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
-import { credentialName, loadConfigWithSources, type Profile } from "../config.js";
+import { deepEqual } from "../config-editor.js";
+import { credentialName, loadConfigWithSources, type HarnessConfig, type Profile } from "../config.js";
+import { findPreset } from "../helper-mcp/presets.js";
 import { destinationOf, listModelKeys, modelKeySource, resolveModelKey } from "../model-keys.js";
 import { PROVIDERS, profileFor, providerById, providerForProfile, visibleProviders, type ProviderId } from "../providers.js";
 import { readSharedProfiles } from "../shared-models.js";
-import { getMode } from "../state.js";
+import { getMode, unfinishedMode } from "../state.js";
 import { readSetupDefaults } from "./defaults.js";
 import { profileOf } from "./state.js";
 import type { ProviderChoice, SavedModel, SetupData } from "./types.js";
@@ -47,6 +49,12 @@ export function keyValue(p: ProviderChoice, env: NodeJS.ProcessEnv): string | un
   }
 }
 
+/** True for the exa server setup adds; anything else under that name is the user's own. */
+export function isOurSearch(server: HarnessConfig["helper"]["mcpServers"][string]): boolean {
+  const { entry } = findPreset("exa")!;
+  return server.command === entry.command && deepEqual(server.args, entry.args) && (server.env ?? []).length === 0;
+}
+
 export function loadSetupData(root: string, env: NodeJS.ProcessEnv = process.env): SetupData {
   const shared = readSharedProfiles(env);
   const newRepo = !existsSync(join(root, ".harness", "config.yaml"));
@@ -72,9 +80,12 @@ export function loadSetupData(root: string, env: NodeJS.ProcessEnv = process.env
   const roles = configured.length > 0
     ? Object.fromEntries(configured)
     : Object.fromEntries(["coder", "explorer", "reviewer"].map((r) => [r, newRepo ? startingModel(r) : undefined]));
+  const exa = loaded?.config.helper.mcpServers.exa;
+  const unfinished = newRepo ? undefined : unfinishedMode(root);
   return {
     repoName: basename(root), newRepo, saved, roles,
-    search: loaded ? Object.hasOwn(loaded.config.helper.mcpServers, "exa") : true,
+    search: !loaded || exa !== undefined, ownSearch: exa !== undefined && !isOurSearch(exa),
+    ...(unfinished ? { unfinishedMode: unfinished } : {}),
     mode: newRepo ? defaults?.mode ?? "autonomous" : getMode(root),
     keys: foundKeys(env), providers: visibleProviders(env), warnings: [],
   };

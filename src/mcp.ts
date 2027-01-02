@@ -452,6 +452,7 @@ export function createServer(
         "If it fails the merge is REFUSED with reason VERIFY_FAILED (plus `verification` and a `hint`): nothing was merged, the job stays done, fix it with followUp. If it passes the merge proceeds and `verified:true`. " +
         "With verify.preMerge false the command runs on the merged result after merging instead (verify.postMerge); `verified:false` then means the merge is still in place (ok stays true): the job is merged, so followUp is unavailable; dispatch a new job to fix forward or call `revert`. " +
         "`verified` mirrors `verification.ok` (absent when no verification ran). " +
+        "`testNote` means the tests the harness found already fail on the main branch without this job, so they did not decide: tell the user to repair the main branch. " +
         "`verification.runs: 2` with `ok: true` (only with verify.secondRun) means the command failed once and then passed on the same code: tell the user which test is unreliable (see `verification.firstFailure`).",
       inputSchema: {
         jobId: z.string().describe("Job id."),

@@ -100,6 +100,7 @@ describe("a first run", () => {
     expect(after).toContain("Initialised TunedHarness");
     expect(after).toMatch(/commit \.gitignore/);
     expect(after).toMatch(/claude.*codex/);
+    expect(after).toContain("The test failed: ");
     expect(s.output.text).not.toContain(KEY);
     for (const r of requests) expect(new URL(r.url).origin).toBe("https://openrouter.ai");
 

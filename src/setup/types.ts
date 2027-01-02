@@ -46,7 +46,11 @@ export interface SetupData {
   /** Role to saved model name. */
   roles: Record<string, string | undefined>;
   search: boolean;
+  /** The repo has an `exa` server of its own, not the one setup adds. */
+  ownSearch?: boolean;
   mode: Mode;
+  /** The mode chosen in a setup that stopped before it was set. */
+  unfinishedMode?: Mode;
   keys: Partial<Record<ProviderId, "saved" | "env" | "other">>;
   providers: Provider[];
   warnings: string[];

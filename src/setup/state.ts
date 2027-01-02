@@ -188,15 +188,18 @@ function savedProvider(profile: Profile): ProviderChoice | undefined {
   };
 }
 
+/** The saved model each role starts with. */
+const startRoles = (data: SetupData): SetupState["roles"] =>
+  Object.fromEntries(Object.entries(data.roles).map(([role, name]) =>
+    [role, name !== undefined ? { kind: "saved" as const, name } : undefined]));
+
 export function initSetup(data: SetupData): SetupStep {
   const names = Object.values(data.roles).filter((n): n is string => n !== undefined && data.saved[n]?.usable === true);
   const state: SetupState = {
     screen: names.length > 0 ? "page" : "picker", back: [], nextId: 1,
     picker: 0, address: { text: "", found: [], cursor: 0 }, keyForm: { text: "", cursor: 0 }, loadingCursor: 0,
     page: pageRows(data).length - 1, forAll: 0, catalogs: [], pick: initialPick(),
-    roles: Object.fromEntries(Object.entries(data.roles).map(([role, name]) =>
-      [role, name !== undefined ? { kind: "saved" as const, name } : undefined])),
-    search: data.search, mode: data.mode, saving: false,
+    roles: startRoles(data), search: data.search, mode: data.unfinishedMode ?? data.mode, saving: false,
   };
   const effects: SetupEffect[] = [];
   const asked = new Set<string>();
@@ -226,7 +229,9 @@ function goBack(s: SetupState): SetupStep {
   const cancel: SetupEffect[] = s.screen === "loading" && s.draft?.state === "loading" ? [{ type: "cancel", id: s.draft.id }] : [];
   const screen = s.back.at(-1);
   if (screen === undefined) return step(s, ...cancel, { type: "quit" });
-  const draft = s.screen === "loading" ? undefined : s.draft;
+  // The key screen needs to know whose key it asks for; the address and the picker start over.
+  const draft = s.screen !== "loading" || !s.draft ? s.draft
+    : screen === "key" ? { ...s.draft, id: 0, state: "failed" as const } : undefined;
   return step({ ...s, screen, back: s.back.slice(0, -1), draft, keyForm: { text: "", cursor: 0 }, notice: undefined }, ...cancel);
 }
 
@@ -249,7 +254,7 @@ function openKey(s: SetupState, provider: ProviderChoice, error?: string): Setup
 
 function chooseProvider(s: SetupState, p: Provider, data: SetupData): SetupStep {
   if (p.id === "claude") {
-    return commit(s, {
+    return commit(s, data, {
       provider: { id: "claude", key: { from: "login" } }, id: 0, state: "ok", models: CLAUDE_ALIASES.map((id) => ({ id })),
     });
   }
@@ -270,11 +275,17 @@ function chooseAddress(s: SetupState, baseUrl: string, data: SetupData): SetupSt
 }
 
 /** Use the entered provider: its default model fills every role, or the list opens once. */
-function commit(s: SetupState, entered: Catalog): SetupStep {
-  const old = s.catalogs[0]?.test;
+function commit(s: SetupState, data: SetupData, entered: Catalog): SetupStep {
+  const before = s.catalogs[0];
+  const old = before?.test;
   const cancel: SetupEffect[] = old?.state === "running" ? [{ type: "cancel", id: old.id }] : [];
+  const same = before?.provider.id === entered.provider.id && before.provider.baseUrl === entered.provider.baseUrl;
+  // A new model is saved as the chosen provider's, so none of another provider's may stay.
+  const start = startRoles(data);
+  const roles = same ? s.roles
+    : Object.fromEntries(Object.entries(s.roles).map(([role, c]) => [role, c?.kind === "new" ? start[role] : c]));
   const next: SetupState = {
-    ...toSave(s), draft: undefined, catalogs: [entered, ...s.catalogs.filter((c) => c.saved !== undefined)],
+    ...toSave(s), roles, draft: undefined, catalogs: [entered, ...s.catalogs.filter((c) => c.saved !== undefined)],
   };
   const model = pickDefaultModel(offeredModels(providerById(entered.provider.id)!, entered.models));
   if (!model) return step(openModels(next), ...cancel);
@@ -349,7 +360,7 @@ export function reduceSetup(s: SetupState, key: Key, data: SetupData): SetupStep
       if (!choice || !s.draft) return step(s);
       if (choice.id === "retry") return load(s, s.draft.provider);
       if (choice.id === "key") return step(openKey(s, s.draft.provider));
-      if (choice.id === "type") return commit(s, s.draft);
+      if (choice.id === "type") return commit(s, data, s.draft);
       return step(openModels(s));
     }
     case "page": return reducePage(s, key, data);
@@ -454,7 +465,7 @@ export function receiveSetup(s: SetupState, e: SetupEvent, data: SetupData): Set
       if (s.draft?.state === "loading" && s.draft.id === e.id) {
         const draft: Catalog = { ...s.draft, ...list };
         if (draft.state === "failed") return step({ ...s, draft });
-        if (offeredModels(providerById(draft.provider.id)!, draft.models).length > 0) return commit(s, draft);
+        if (offeredModels(providerById(draft.provider.id)!, draft.models).length > 0) return commit(s, data, draft);
         return step({ ...s, draft: { ...draft, state: "failed", message: "The list has no usable models." } });
       }
       if (!s.catalogs.some((c) => c.id === e.id && c.state === "loading")) return step(s);
@@ -466,13 +477,13 @@ export function receiveSetup(s: SetupState, e: SetupEvent, data: SetupData): Set
     }
     case "tested": {
       const [first, ...rest] = s.catalogs;
-      if (!first?.test || first.test.id !== e.id || s.saving || s.screen === "done") return step(s);
+      if (!first?.test || first.test.id !== e.id) return step(s);
       const failed = e.result.steps.find((x) => !x.ok);
       const message = failed ? failed.detail ?? `failed at: ${failed.step}` : undefined;
       const test = { id: e.id, state: failed ? "failed" as const : "ok" as const, message };
       const next = { ...s, catalogs: [{ ...first, test }, ...rest] };
       // Interrupting another screen would lose what the user is doing there; the page row still says it.
-      if (failed?.step !== "key" || first.provider.id === "claude" || s.screen !== "page") return step(next);
+      if (failed?.step !== "key" || first.provider.id === "claude" || s.screen !== "page" || s.saving) return step(next);
       return step(openKey(next, first.provider, message));
     }
   }

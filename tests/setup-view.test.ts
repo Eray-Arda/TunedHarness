@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { displayWidth } from "../src/text.js";
 import { viewSetup } from "../src/setup/view.js";
 import { renderLine } from "../src/watch-format.js";
-import { ALL_SCREENS, configured, DOWN, Driver, ENTER, ON_SCREEN, setupData } from "./setup-fixtures.js";
+import { ALL_SCREENS, configured, DOWN, Driver, ENTER, ESC, ON_SCREEN, setupData } from "./setup-fixtures.js";
 
 const show = (d: Driver, width = 100, height = 30): string[] =>
   viewSetup(d.state, d.data, { width, height }).map((l) => renderLine(l, width, false));
@@ -51,13 +51,34 @@ describe("viewSetup", () => {
 
   it("shows warnings, and what Save did or could not do", () => {
     expect(text(new Driver(configured({ warnings: ["claude is not installed"] })))).toContain("claude is not installed");
-    expect(text(ON_SCREEN.done())).toContain("is ready");
+    const tested = (ok: boolean): string => {
+      const done = ON_SCREEN.done();
+      expect(text(done)).toContain("still being checked");
+      expect(text(done)).not.toContain("is ready");
+      done.receive({ type: "tested", id: done.id("test"), result: { steps: [{ step: "key", ok, detail: "HTTP 401" }] } });
+      return text(done);
+    };
+    expect(tested(true)).toContain("my-app is ready");
+    expect(tested(false)).toContain("HTTP 401");
+    expect(tested(false)).not.toContain("is ready");
     const d = ON_SCREEN.page();
     d.send(ENTER);
     expect(text(d)).toContain("Saving");
     d.receive({ type: "saved", report: { saved: ["the key"], failed: { what: "the model", message: "disk full" } } });
     expect(text(d)).toContain("the key");
     expect(text(d)).toContain("disk full");
+  });
+
+  it.each(ALL_SCREENS)("every screen Esc leads to from %s can be drawn", (screen) => {
+    const d = ON_SCREEN[screen]();
+    for (let i = 0; i < 6; i++) {
+      d.send(ESC);
+      expect(text(d)).not.toBe("");
+    }
+  });
+
+  it("calls a search server the repo wrote its own", () => {
+    expect(text(new Driver(configured({ newRepo: false, ownSearch: true })))).toContain("this repo's own exa server");
   });
 
   it.each(ALL_SCREENS)("%s fits 40x10 and keeps the cursor row and Save visible", (screen) => {

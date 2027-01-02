@@ -74,6 +74,21 @@ describe("tryTests", () => {
     expect(withDetectedTests(repo, config(), env).verify).toBeUndefined();
   });
 
+  it("a second look tries again what passed on other code, and keeps what it learns about the current code only", async () => {
+    const first = commit(testScript("true"));
+    await attempt(first);
+    const run = vi.fn(async () => failing);
+    expect((await attempt(first, { run, recheck: true })).state).toBe("passes");
+    expect(run).not.toHaveBeenCalled();
+    const broken = commit({ "b.txt": "b" });
+    const head = commit({ "c.txt": "c" });
+    expect(await attempt(broken, { run, recheck: true })).toEqual({ state: "fails", command: "npm test", detail: "1 failed" });
+    expect(readTestRecord(repo, env)?.state).toBe("passes");
+    expect((await attempt(head, { run, recheck: true })).state).toBe("fails");
+    expect(readTestRecord(repo, env)).toMatchObject({ state: "fails", commit: head });
+    expect(leftovers()).toEqual([]);
+  });
+
   it("a configured check or detectTests: false runs nothing", async () => {
     const sha = commit(testScript("true"));
     const run = vi.fn(async () => result());

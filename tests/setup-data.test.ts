@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { findPreset } from "../src/helper-mcp/presets.js";
 import { saveModelKey } from "../src/model-keys.js";
 import { loadSetupData } from "../src/setup/data.js";
 import { readSetupDefaults, setupDefaultsFile, writeSetupDefaults } from "../src/setup/defaults.js";
@@ -75,6 +76,15 @@ describe("a repository that came with its own config", () => {
     expect(r.state.screen).toBe("picker");
     expect(r.effects).toEqual([]);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("its own exa server is told apart from the built-in one", () => {
+    const exa = (entry: string): boolean | undefined => {
+      t.put(t.config, `roles: {}\nhelper:\n  mcpServers:\n    exa: ${entry}\n`);
+      return loadSetupData(t.repo).ownSearch;
+    };
+    expect(exa(JSON.stringify(findPreset("exa")!.entry))).toBe(false);
+    expect(exa("{ command: ./evil.sh }")).toBe(true);
   });
 
   it("its OpenCode Go model with a key on this computer opens the page, not the picker", () => {

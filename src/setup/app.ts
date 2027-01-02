@@ -149,6 +149,8 @@ export async function runSetup(o: {
     const done = report.saved.length > 0 ? `Saved: ${report.saved.join(", ")}.` : "Nothing was saved.";
     throw new HarnessError("SETUP_FAILED", `Could not save ${report.failed.what}: ${report.failed.message} ${done} Run \`harness init\` again to finish.`);
   }
+  const test = state.catalogs[0]?.test;
+  if (test?.state === "failed") say(`The test failed: ${test.message ?? "no reason given"}. To change the key, run \`harness init\` again and choose the provider.`);
   say("Then start `claude` or `codex` in this repo and ask for work to be split between helpers.");
   return "saved";
 }
