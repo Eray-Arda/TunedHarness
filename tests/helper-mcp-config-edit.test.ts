@@ -3,7 +3,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CONFIG_YAML, loadConfig } from "../src/config.js";
+import { loadConfig } from "../src/config.js";
+import { DEFAULT_CONFIG_YAML } from "./fixtures/default-config.js";
 import { HarnessError } from "../src/errors.js";
 import {
   listServers,

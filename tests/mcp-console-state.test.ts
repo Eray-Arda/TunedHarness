@@ -58,6 +58,7 @@ function customAtCommand(): ConsoleState {
   let s = initialConsoleState([], ["coder", "explorer"]);
   s = reduce(s, ch("a"), unset).state;
   s = reduce(s, down, unset).state;
+  s = reduce(s, down, unset).state;
   s = reduce(s, down, unset).state; // Custom command
   s = reduce(s, enter, unset).state;
   s = typeKeys(s, "ok-server");
@@ -110,6 +111,7 @@ describe("console add flow", () => {
     s = reduce(s, ch("a"), unset).state;
     s = reduce(s, down, unset).state;
     s = reduce(s, down, unset).state;
+    s = reduce(s, down, unset).state;
     s = reduce(s, enter, unset).state;
     expect(s.screen).toMatchObject({ kind: "wizard", flow: "add", step: "name" });
     if (s.screen.kind === "wizard") expect(s.screen.presetId).toBeUndefined();
@@ -127,6 +129,7 @@ describe("console add flow", () => {
     h = reduce(h, ch("a"), unset).state;
     h = reduce(h, down, unset).state;
     h = reduce(h, down, unset).state;
+    h = reduce(h, down, unset).state;
     h = reduce(h, enter, unset).state;
     h = typeKeys(h, "harness");
     const hr = reduce(h, enter, unset);
@@ -137,6 +140,7 @@ describe("console add flow", () => {
   it("rejects a duplicate custom name on add", () => {
     let s = initialConsoleState([server("taken", { command: "npx" })], ["coder"]);
     s = reduce(s, ch("a"), unset).state;
+    s = reduce(s, down, unset).state;
     s = reduce(s, down, unset).state;
     s = reduce(s, down, unset).state;
     s = reduce(s, enter, unset).state;

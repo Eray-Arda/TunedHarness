@@ -2,9 +2,8 @@ import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  loadConfig, loadConfigWithSources, parseProfiles, DEFAULT_CONFIG_YAML, resolveRole,
-} from "../src/config.js";
+import { loadConfig, loadConfigWithSources, parseProfiles, resolveRole } from "../src/config.js";
+import { DEFAULT_CONFIG_YAML } from "./fixtures/default-config.js";
 import { modelsFile, readSharedProfiles } from "../src/shared-models.js";
 import { upsertServer } from "../src/helper-mcp/config-edit.js";
 import { HarnessError } from "../src/errors.js";

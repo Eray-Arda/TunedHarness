@@ -231,6 +231,7 @@ describe("resize keeps typed text", () => {
     active.push({ input, promise });
     input.emitData("a"); // add wizard -> preset
     input.emitData(K.down);
+    input.emitData(K.down);
     input.emitData(K.down); // Custom command
     input.emitData(K.enter); // -> name step
     input.emitData("keepme");
@@ -254,6 +255,7 @@ describe("saves and failures", () => {
     active.push({ input, promise });
     // Add a custom server with no env so there is no key-entry step.
     input.emitData("a"); // preset
+    input.emitData(K.down);
     input.emitData(K.down);
     input.emitData(K.down); // Custom command
     input.emitData(K.enter); // -> name
